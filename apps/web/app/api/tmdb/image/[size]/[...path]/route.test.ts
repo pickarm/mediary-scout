@@ -262,6 +262,109 @@ describe("GET /api/tmdb/image/[size]/[...path]", () => {
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
+  it("rejects HTML payload disguised with Content-Type image/jpeg and falls back to proxy", async () => {
+    const filename = uniqueName("jpg");
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.startsWith("https://image.tmdb.org/")) {
+        return new Response("<html><body>GFW Hijack</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      }
+      if (url === `https://tmdb-proxy.example.com/img/t/p/w342/${filename}`) {
+        return new Response(JPEG_BYTES, {
+          status: 200,
+          headers: { "Content-Type": "application/octet-stream" },
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const GET = await loadFreshGet();
+    const res = await GET(...makeRequest("w342", [filename]));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/jpeg");
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(JPEG_BYTES);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("caches authoritative 404 responses for 5 minutes and re-fetches after cooldown", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-11-30T00:00:00Z"));
+
+    const filename = uniqueName("jpg");
+    const fetchMock = vi.fn().mockImplementation(async () => new Response("not found", { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const GET = await loadFreshGet();
+    const res1 = await GET(...makeRequest("w342", [filename]));
+    expect(res1.status).toBe(404);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 冷却期内再次请求命中 404 负缓存，不再向 TMDB 发起请求。
+    vi.advanceTimersByTime(60_000);
+    const res2 = await GET(...makeRequest("w342", [filename]));
+    expect(res2.status).toBe(404);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 5 分钟冷却到期后恢复重新探测。
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    const res3 = await GET(...makeRequest("w342", [filename]));
+    expect(res3.status).toBe(404);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("maps w780/original/w92 onto proxy-allowed sizes and does not cooldown direct on oversized rejection", async () => {
+    const file780 = uniqueName("jpg");
+    const fileOk = uniqueName("jpg");
+    let oversizedCancelled = false;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+      cancel() {
+        oversizedCancelled = true;
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url === `https://image.tmdb.org/t/p/w780/${file780}`) {
+        return new Response("direct fail", { status: 502 });
+      }
+      if (url === `https://tmdb-proxy.example.com/img/t/p/w1280/${file780}`) {
+        return new Response(JPEG_BYTES, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      }
+      if (url === `https://image.tmdb.org/t/p/original/${fileOk}`) {
+        return new Response(oversizedStream, {
+          status: 200,
+          headers: { "Content-Type": "image/jpeg" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const GET = await loadFreshGet();
+    // 1. 先验证流式超 8 MiB 被取消拒绝且直接返回 502（不触发代理，也不开启直连冷却）。
+    const rejectedRes = await GET(...makeRequest("original", [fileOk]));
+    expect(rejectedRes.status).toBe(502);
+    expect(oversizedCancelled).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 2. 下一个请求依然先走直连，直连 502 后回退代理并把 w780 映射为 w1280。
+    const mappedRes = await GET(...makeRequest("w780", [file780]));
+    expect(mappedRes.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(`https://image.tmdb.org/t/p/w780/${file780}`);
+    expect(fetchMock.mock.calls[2]?.[0]).toBe(`https://tmdb-proxy.example.com/img/t/p/w1280/${file780}`);
+  });
+
   it.each([
     ["invalid size", "w999", ["poster.jpg"]],
     ["size traversal", "..", ["poster.jpg"]],
