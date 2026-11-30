@@ -1,11 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  confirmIdentity, loadIdentificationPage, parseIdentityCandidate, setSeasonAutoAcquire,
+  confirmIdentity, extractInitialSeasonEpisode, loadIdentificationPage, parseIdentityCandidate, setSeasonAutoAcquire,
   startIdentification, validateEpisodeNumbers,
 } from "./library-identification-client";
 
 const originalFetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = originalFetch; vi.restoreAllMocks(); });
+
+describe("extractInitialSeasonEpisode", () => {
+  it("prefills season and episodes from the episode_code evidence (S03E024 -> 3 / 24)", () => {
+    expect(extractInitialSeasonEpisode({ seasonNumber: null, episodeCodes: [], evidence: [{ kind: "episode_code", value: "S03E24", source: "filename" }] })).toEqual({ season: "3", episodes: "24" });
+    expect(extractInitialSeasonEpisode({ seasonNumber: null, episodeCodes: [], evidence: [{ kind: "episode_code", value: "S01E01+E02", source: "filename" }] })).toEqual({ season: "1", episodes: "1, 2" });
+  });
+  it("prefers stored season/episode codes and falls back to season 1 with empty episodes", () => {
+    expect(extractInitialSeasonEpisode({ seasonNumber: 2, episodeCodes: ["S02E05", "S02E06"], evidence: [] })).toEqual({ season: "2", episodes: "5, 6" });
+    expect(extractInitialSeasonEpisode({ seasonNumber: null, episodeCodes: [], evidence: [] })).toEqual({ season: "1", episodes: "" });
+  });
+});
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });

@@ -156,11 +156,28 @@ export class QuarkStorageExecutor implements StorageExecutor {
     return { items, nextPage: hasMore ? input.page + 1 : null };
   }
 
+  /** 完整分页读取目录子项，避免父目录超过单页上限时漏判已存在目录而重复创建。 */
+  private async listAllItems(directoryId: string): Promise<QuarkItem[]> {
+    const paged = (this.client as { listItemsPage?: QuarkCookieClient["listItemsPage"] }).listItemsPage;
+    if (typeof paged !== "function") {
+      return this.client.listItems({ directoryId });
+    }
+    const pageSize = 100;
+    const all: QuarkItem[] = [];
+    for (let page = 1; page <= 1_000; page += 1) {
+      const result = await paged.call(this.client, { directoryId, page, size: pageSize });
+      all.push(...result.items);
+      const finished = result.total === null ? result.items.length < pageSize : page * pageSize >= result.total;
+      if (finished || result.items.length === 0) break;
+    }
+    return all;
+  }
+
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
     const safeParentId = await this.assertWithinWriteScope(input.parentId, "create directory");
     // Find-or-create: seasons of one title initialize at different times and must
     // land under the SAME show directory (the family happily makes duplicate folders).
-    const items = await this.client.listItems({ directoryId: safeParentId });
+    const items = await this.listAllItems(safeParentId);
     for (const item of items) {
       if (isDirectory(item) && nameOf(item) === input.name) {
         const existingId = idOf(item);
@@ -186,7 +203,7 @@ export class QuarkStorageExecutor implements StorageExecutor {
       // is too early. Short bounded poll, then give up loudly.
       for (let attempt = 0; attempt < NAME_CONFLICT_RETRIES; attempt++) {
         await this.sleepFn(NAME_CONFLICT_RETRY_DELAY_MS);
-        const after = await this.client.listItems({ directoryId: safeParentId });
+        const after = await this.listAllItems(safeParentId);
         const adopted = after.find((item) => isDirectory(item) && nameOf(item) === input.name);
         const adoptedId = adopted ? idOf(adopted) : "";
         if (adoptedId) {

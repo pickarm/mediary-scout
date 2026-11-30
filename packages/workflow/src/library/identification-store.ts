@@ -104,6 +104,21 @@ export interface ReusableFileBinding {
   readonly quality: string | null;
 }
 
+export type PendingConfirmationFilter = "all" | "pending" | "failed" | "ignored";
+
+export interface PendingConfirmationItem extends StoredIdentification {
+  taskId: string;
+  file: IdentificationScanFact | null;
+}
+
+export interface PendingConfirmationPage {
+  items: PendingConfirmationItem[];
+  counts: { pending: number; failed: number; ignored: number; total: number };
+  latestTaskId: string | null;
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
 export class IdentificationStoreScopeError extends Error {
   constructor(message: string) { super(message); this.name = "IdentificationStoreScopeError"; }
 }
@@ -488,6 +503,197 @@ export class PostgresIdentificationStore {
     return result.rows.map((row) => ({ fileId: row.file_id, status: row.status, reason: row.reason, evidence: jsonArray(row.evidence), candidates: jsonArray(row.candidates), mediaType: row.media_type, tmdbId: row.tmdb_id, seasonNumber: row.season_number, episodeCodes: jsonStringArray(row.episode_codes), importStatus: row.import_status, manual: row.manual, updatedAt: row.updated_at }));
   }
 
+  /** 按当前账号与网盘聚合所有未入库的待确认/失败/已忽略识别记录（按文件 ID 取最新扫描任务结果并去重）。 */
+  async listPendingConfirmations(
+    scope: ScanScope,
+    input: { limit: number; status?: PendingConfirmationFilter; cursor?: string },
+  ): Promise<PendingConfirmationPage> {
+    this.checkPage(input.limit);
+    await this.ensureSchema();
+    const filter: PendingConfirmationFilter = input.status ?? "pending";
+    const [cursorUpdatedAt, cursorFileId] = parseCompositeCursor(input.cursor);
+    const statuses: readonly StoredIdentificationStatus[] = filter === "all" ? ["pending", "failed", "ignored"] : [filter];
+
+    const [countsResult, rowsResult, latestTaskResult] = await Promise.all([
+      this.pool.query<{ status: string; count: string }>(
+        `WITH latest_per_file AS (
+           SELECT DISTINCT ON (i.file_id)
+                  i.file_id, i.status
+             FROM library_scan_identifications i
+             JOIN library_scan_tasks t
+               ON t.account_id=i.account_id AND t.connected_storage_id=i.connected_storage_id AND t.task_id=i.task_id
+            WHERE i.account_id=$1 AND i.connected_storage_id=$2
+              AND t.config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+            ORDER BY i.file_id, i.updated_at DESC, i.task_id DESC
+         )
+         SELECT status, count(*)::text AS count
+           FROM latest_per_file l
+          WHERE NOT EXISTS (
+            SELECT 1 FROM library_file_bindings b
+             WHERE b.account_id=$1 AND b.connected_storage_id=$2 AND b.file_id=l.file_id
+          )
+          GROUP BY status`,
+        [scope.accountId, scope.connectedStorageId],
+      ),
+      this.pool.query<{
+        task_id: string;
+        file_id: string;
+        status: StoredIdentificationStatus;
+        reason: string;
+        evidence: unknown;
+        candidates: unknown;
+        media_type: string | null;
+        tmdb_id: number | null;
+        season_number: number | null;
+        episode_codes: unknown;
+        import_status: IdentificationImportStatus;
+        manual: boolean;
+        updated_at: string;
+        parent_directory_id: string | null;
+        file_name: string | null;
+        is_directory: boolean | null;
+        size_bytes: string | number | null;
+        file_path: string | null;
+        modified_at: string | null;
+      }>(
+        `WITH latest_per_file AS (
+           SELECT DISTINCT ON (i.file_id)
+                  i.task_id, i.file_id, i.status, i.reason, i.evidence, i.candidates,
+                  i.media_type, i.tmdb_id, i.season_number, i.episode_codes,
+                  i.import_status, i.manual, i.updated_at
+             FROM library_scan_identifications i
+             JOIN library_scan_tasks t
+               ON t.account_id=i.account_id AND t.connected_storage_id=i.connected_storage_id AND t.task_id=i.task_id
+            WHERE i.account_id=$1 AND i.connected_storage_id=$2
+              AND t.config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+              AND t.status IN ('completed','partial')
+            ORDER BY i.file_id, i.updated_at DESC, i.task_id DESC
+         )
+         SELECT l.*, f.parent_directory_id, f.name AS file_name, f.is_directory,
+                f.size_bytes, f.path AS file_path, f.modified_at
+           FROM latest_per_file l
+           LEFT JOIN library_scan_task_files f
+             ON f.account_id=$1 AND f.connected_storage_id=$2 AND f.task_id=l.task_id AND f.file_id=l.file_id
+          WHERE l.status = ANY($3::text[])
+            AND NOT EXISTS (
+              SELECT 1 FROM library_file_bindings b
+               WHERE b.account_id=$1 AND b.connected_storage_id=$2 AND b.file_id=l.file_id
+            )
+            AND ($4::text IS NULL OR l.updated_at < $4 OR (l.updated_at = $4 AND l.file_id > $5))
+          ORDER BY l.updated_at DESC, l.file_id ASC
+          LIMIT $6`,
+        [scope.accountId, scope.connectedStorageId, statuses, cursorUpdatedAt, cursorFileId, input.limit + 1],
+      ),
+      this.pool.query<{ task_id: string }>(
+        `SELECT task_id FROM library_scan_tasks
+          WHERE account_id=$1 AND connected_storage_id=$2 AND config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+            AND status IN ('completed','partial')
+          ORDER BY updated_at DESC, task_id DESC LIMIT 1`,
+        [scope.accountId, scope.connectedStorageId],
+      ),
+    ]);
+
+    const counts = { pending: 0, failed: 0, ignored: 0, total: 0 };
+    for (const row of countsResult.rows) {
+      const count = Number(row.count);
+      if (row.status === "pending") counts.pending += count;
+      else if (row.status === "failed") counts.failed += count;
+      else if (row.status === "ignored") counts.ignored += count;
+    }
+    counts.total = counts.pending + counts.failed;
+
+    const hasMore = rowsResult.rows.length > input.limit;
+    const slice = rowsResult.rows.slice(0, input.limit);
+    const items: PendingConfirmationItem[] = slice.map((row) => ({
+      taskId: row.task_id,
+      fileId: row.file_id,
+      status: row.status,
+      reason: row.reason,
+      evidence: jsonArray(row.evidence),
+      candidates: jsonArray(row.candidates),
+      mediaType: row.media_type,
+      tmdbId: row.tmdb_id,
+      seasonNumber: row.season_number,
+      episodeCodes: jsonStringArray(row.episode_codes),
+      importStatus: row.import_status,
+      manual: row.manual,
+      updatedAt: row.updated_at,
+      file: row.file_name !== null && row.parent_directory_id !== null
+        ? {
+            fileId: row.file_id,
+            parentDirectoryId: row.parent_directory_id,
+            name: row.file_name,
+            isDirectory: row.is_directory === true,
+            sizeBytes: row.size_bytes === null ? null : Number(row.size_bytes),
+            path: row.file_path ?? row.file_name,
+            modifiedAt: row.modified_at,
+          }
+        : null,
+    }));
+    const last = items[items.length - 1];
+    return {
+      items,
+      counts,
+      latestTaskId: latestTaskResult.rows[0]?.task_id ?? null,
+      nextCursor: hasMore && last ? `${last.updatedAt}\u0000${last.fileId}` : null,
+      hasMore,
+    };
+  }
+
+  /** 将当前网盘最新未确认/失败项重置回队列，使升级后的规则与 AI 介入重跑识别（不影响已确认和手工忽略项）。 */
+  async requeuePendingWithAi(scope: ScanScope, now = new Date().toISOString(), fileIds?: readonly string[]): Promise<{ resetFiles: number; taskIds: string[] }> {
+    await this.ensureSchema();
+    const targets = fileIds && fileIds.length > 0 ? [...new Set(fileIds)] : null;
+    return this.withTransaction(async (client) => {
+      const candidates = await client.query<{ task_id: string; file_id: string }>(
+        `WITH latest_per_file AS (
+           SELECT DISTINCT ON (i.file_id)
+                  i.task_id, i.file_id, i.status, i.manual
+             FROM library_scan_identifications i
+             JOIN library_scan_tasks t
+               ON t.account_id=i.account_id AND t.connected_storage_id=i.connected_storage_id AND t.task_id=i.task_id
+            WHERE i.account_id=$1 AND i.connected_storage_id=$2
+              AND t.config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+              AND t.status IN ('completed','partial')
+            ORDER BY i.file_id, i.updated_at DESC, i.task_id DESC
+         )
+         SELECT l.task_id, l.file_id
+           FROM latest_per_file l
+          WHERE l.status IN ('pending','failed')
+            AND l.manual = false
+            AND ($3::text[] IS NULL OR l.file_id = ANY($3::text[]))
+            AND NOT EXISTS (
+              SELECT 1 FROM library_file_bindings b
+               WHERE b.account_id=$1 AND b.connected_storage_id=$2 AND b.file_id=l.file_id
+            )`,
+        [scope.accountId, scope.connectedStorageId, targets],
+      );
+      if (candidates.rows.length === 0) return { resetFiles: 0, taskIds: [] };
+
+      const byTask = new Map<string, string[]>();
+      for (const row of candidates.rows) {
+        const list = byTask.get(row.task_id) ?? [];
+        list.push(row.file_id);
+        byTask.set(row.task_id, list);
+      }
+
+      for (const [taskId, ids] of byTask) {
+        await client.query(
+          "DELETE FROM library_scan_identifications WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 AND file_id=ANY($4::text[]) AND status IN ('pending','failed') AND manual=false",
+          [scope.accountId, scope.connectedStorageId, taskId, ids],
+        );
+        await client.query(
+          "INSERT INTO library_identification_jobs (account_id,connected_storage_id,task_id,status,after_file_id,attempts,last_error,created_at,updated_at) " +
+          "VALUES ($1,$2,$3,'pending',NULL,0,NULL,$4,$4) " +
+          "ON CONFLICT (account_id,connected_storage_id,task_id) DO UPDATE SET status='pending',lease_id=NULL,lease_expires_at=NULL,after_file_id=NULL,last_error=NULL,updated_at=EXCLUDED.updated_at " +
+          "WHERE library_identification_jobs.status IN ('completed','failed','cancelled','waiting','pending')",
+          [scope.accountId, scope.connectedStorageId, taskId, now],
+        );
+      }
+      return { resetFiles: candidates.rows.length, taskIds: [...byTask.keys()] };
+    });
+  }
+
   async getSummary(scope: ScanScope, taskId: string): Promise<{ job: IdentificationJob | null; total: number; confirmed: number; pending: number; ignored: number; failed: number; imported: number; reused: number }> {
     await this.ensureSchema();
     const job = await this.withTransaction((client) => this.selectJob(client, scope, taskId));
@@ -538,6 +744,12 @@ export class PostgresIdentificationStore {
 
 function jsonArray(value: unknown): unknown[] { return Array.isArray(value) ? value : []; }
 function jsonStringArray(value: unknown): string[] { return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []; }
+function parseCompositeCursor(cursor: string | undefined): [string | null, string | null] {
+  if (!cursor) return [null, null];
+  const sep = cursor.indexOf("\u0000");
+  if (sep <= 0) return [null, null];
+  return [cursor.slice(0, sep), cursor.slice(sep + 1)];
+}
 
 function normalizeTitlePayload(value: unknown): MediaTitle | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

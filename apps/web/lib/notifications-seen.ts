@@ -1,7 +1,13 @@
-/** Per-browser "last seen notifications" watermark (the 按浏览器消费 model). A
- *  single timestamp drives both the 通知 nav unread badge and the per-card NEW
- *  marks; opening the 通知 page advances it, clearing both. */
 export const LAST_SEEN_KEY = "mt_notifications_last_seen";
+export const NOTIFICATIONS_SEEN_EVENT = "mt-notifications-seen-changed";
+
+export function maxIsoTimestamp(left: string | null | undefined, right: string | null | undefined): string {
+  const a = left?.trim() ?? "";
+  const b = right?.trim() ?? "";
+  if (!a) return b;
+  if (!b) return a;
+  return a > b ? a : b;
+}
 
 export function getLastSeen(): string {
   try {
@@ -13,8 +19,13 @@ export function getLastSeen(): string {
 
 export function setLastSeen(value: string): void {
   try {
-    localStorage.setItem(LAST_SEEN_KEY, value);
+    const current = localStorage.getItem(LAST_SEEN_KEY) ?? "";
+    const next = maxIsoTimestamp(current, value);
+    localStorage.setItem(LAST_SEEN_KEY, next);
   } catch {
     // storage unavailable (private mode) — degrade silently
+  }
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(NOTIFICATIONS_SEEN_EVENT, { detail: value }));
   }
 }

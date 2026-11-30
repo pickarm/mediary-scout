@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { describe, expect, it } from "vitest";
 import {
   createGuangYaRequestScheduler,
@@ -108,6 +109,21 @@ describe("GuangYa request scheduler", () => {
     const passed = scheduler.schedule(async () => "continued");
     await expect(rejected).rejects.toThrow("sleep failed");
     await expect(passed).resolves.toBe("continued");
+  });
+
+  it("runs each queued operation inside its own caller's async context even when another caller started the drain loop", async () => {
+    const als = new AsyncLocalStorage<string>();
+    const scheduler = createGuangYaRequestScheduler({ accountKey: "als-context", minIntervalMs: 0, ...fakeTime() });
+    let releaseScan!: () => void;
+    const scanGate = new Promise<void>((resolve) => { releaseScan = resolve; });
+    const seen: Array<string | undefined> = [];
+    // 无上下文的只读扫描先启动队列循环并挂起
+    const scan = scheduler.schedule(async () => { seen.push(als.getStore()); await scanGate; }, "scan-read");
+    await Promise.resolve();
+    const write = als.run("write-lock", () => scheduler.schedule(async () => { seen.push(als.getStore()); }, "write"));
+    releaseScan();
+    await Promise.all([scan, write]);
+    expect(seen).toEqual([undefined, "write-lock"]);
   });
 
   it("validates the environment interval and parses Retry-After values", () => {

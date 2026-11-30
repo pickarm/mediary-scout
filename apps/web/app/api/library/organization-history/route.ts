@@ -3,6 +3,7 @@ import { DEFAULT_MAX_CONSECUTIVE_FAILURES, type OrganizationHistoryStatusFilter 
 import { apiErrorResponse, libraryAccount, LibraryApiError, parseLimit, readJson, requireString } from "../../../../lib/library-api";
 import {
   getLibraryOrganizationService,
+  getStorageActiveOrganizationWork,
   LibraryOrganizationRuntimeError,
   stopLibraryOrganizationForStorage,
 } from "../../../../lib/library-organization-runtime";
@@ -11,16 +12,6 @@ import { getLibraryReadOrganizationService } from "../../../../lib/library-read-
 import { getLibraryReadServices } from "../../../../lib/library-runtime";
 
 const ALLOWED_STATUSES = new Set<OrganizationHistoryStatusFilter>(["all", "active", "planned", "running", "verified", "failed"]);
-
-interface LatestScanRow {
-  task_id: string;
-  config_id: string;
-  status: string;
-  directories_done: number;
-  directories_discovered: number;
-  files_discovered: number;
-  updated_at: string;
-}
 
 export async function GET(request: NextRequest): Promise<Response> {
   try {
@@ -48,48 +39,23 @@ export async function GET(request: NextRequest): Promise<Response> {
       getLibraryReadServices({ accountId, connectedStorageId: storageId }),
     ]);
 
-    const [historyPage, scanTaskResult, activePlansResult, haltNotice] = await Promise.all([
+    const [historyPage, activeWork, haltNotice] = await Promise.all([
       store.listOperationHistory(scope, { page, pageSize, status }),
-      pool.query<LatestScanRow>(
-        `SELECT task_id, config_id, status, directories_done, directories_discovered, files_discovered, updated_at
-           FROM library_scan_tasks
-          WHERE account_id=$1 AND connected_storage_id=$2 AND config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
-          ORDER BY updated_at DESC, task_id DESC
-          LIMIT 1`,
-        [scope.accountId, scope.connectedStorageId],
-      ),
-      pool.query<{ active_count: string }>(
-        `SELECT COUNT(*)::text AS active_count
-           FROM library_organization_plans
-          WHERE account_id=$1 AND connected_storage_id=$2
-            AND (status='running' OR (execute_requested=true AND status IN ('planned','paused')))`,
-        [scope.accountId, scope.connectedStorageId],
-      ),
+      getStorageActiveOrganizationWork(pool, scope),
       store.getLatestHaltState(scope, DEFAULT_MAX_CONSECUTIVE_FAILURES),
     ]);
 
-    const latestScan = scanTaskResult.rows[0]
-      ? {
-          taskId: scanTaskResult.rows[0].task_id,
-          configId: scanTaskResult.rows[0].config_id,
-          status: scanTaskResult.rows[0].status,
-          directoriesDone: Number(scanTaskResult.rows[0].directories_done),
-          directoriesDiscovered: Number(scanTaskResult.rows[0].directories_discovered),
-          filesDiscovered: Number(scanTaskResult.rows[0].files_discovered),
-          updatedAt: scanTaskResult.rows[0].updated_at,
-        }
-      : null;
-
-    const activePlanCount = Number(activePlansResult.rows[0]?.active_count ?? 0);
-    const scanRunning = Boolean(latestScan && ["queued", "running", "cancelling"].includes(latestScan.status));
-    const hasActiveWork = scanRunning || activePlanCount > 0 || historyPage.counts.running > 0;
+    const hasActiveWork = activeWork.hasActiveWork || historyPage.counts.running > 0;
+    const stage = hasActiveWork && activeWork.stage === "idle" ? "organizing" : activeWork.stage;
 
     return Response.json({
       ...historyPage,
       activeSummary: {
         hasActiveWork,
-        latestScanTask: latestScan,
-        activePlanCount,
+        stage,
+        latestScanTask: activeWork.latestScanTask,
+        activePlanCount: activeWork.activePlanCount,
+        pendingConfirmCount: activeWork.pendingConfirmCount,
         haltNotice,
       },
     });

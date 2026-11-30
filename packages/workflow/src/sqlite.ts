@@ -1323,6 +1323,28 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     return row !== undefined;
   }
 
+  async appendStandaloneNotification(input: {
+    accountId: string;
+    connectedStorageId?: string | null;
+    notification: NotificationEvent;
+  }): Promise<boolean> {
+    const scope = normalizeScope({
+      accountId: input.accountId,
+      connectedStorageId: input.connectedStorageId ?? null,
+    });
+    const stored: NotificationEvent = {
+      ...input.notification,
+      accountId: scope.accountId,
+      ...(scope.connectedStorageId !== null ? { connectedStorageId: scope.connectedStorageId } : {}),
+    };
+    const result = this.db
+      .prepare(
+        "INSERT OR IGNORE INTO notifications (id, workflow_run_id, ordinal, payload) VALUES (?, ?, 0, ?)",
+      )
+      .run(stored.id, stored.workflowRunId, JSON.stringify(stored));
+    return result.changes === 1;
+  }
+
   async listNotifications(input?: {
     limit?: number;
     accountId?: string;
@@ -1334,21 +1356,16 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         ? undefined
         : { accountId: input.accountId, connectedStorageId: input.connectedStorageId ?? null },
     );
-    // Push the (account, storage) scope + `since` cutoff into SQL — matching Postgres —
-    // so we don't scan every account's notifications and filter in JS. A concrete-storage
-    // scope compares the raw column (an unscoped/sentinel row can't match a concrete drive);
-    // an account-only scope passes null → the `? IS NULL` arm matches all of the account's
-    // drives. ISO-8601 UTC sorts lexicographically = chronologically, so string `>=` on
-    // json_extract(createdAt) is a correct inclusive recency cutoff.
     const since = input?.since ?? null;
     const rows = this.db
       .prepare(
-        "SELECT n.payload AS payload, wr.connected_storage_id AS connected_storage_id FROM notifications n " +
-          "JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
-          "WHERE wr.account_id = ? AND (? IS NULL OR wr.connected_storage_id = ?) " +
+        "SELECT n.payload AS payload, COALESCE(wr.connected_storage_id, json_extract(n.payload, '$.connectedStorageId')) AS connected_storage_id " +
+          "FROM notifications n LEFT JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
+          "WHERE COALESCE(wr.account_id, json_extract(n.payload, '$.accountId'), ?) = ? " +
+          "AND (? IS NULL OR COALESCE(wr.connected_storage_id, json_extract(n.payload, '$.connectedStorageId')) = ?) " +
           "AND (? IS NULL OR json_extract(n.payload, '$.createdAt') >= ?)",
       )
-      .all(scope.accountId, scope.connectedStorageId, scope.connectedStorageId, since, since) as Array<{
+      .all(DEFAULT_ACCOUNT_ID, scope.accountId, scope.connectedStorageId, scope.connectedStorageId, since, since) as Array<{
       payload: string;
       connected_storage_id: string | null;
     }>;
@@ -1377,13 +1394,14 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const hiddenPlaceholders = HIDDEN_NOTIFICATION_KINDS.map(() => "?").join(", ");
     const rows = this.db
       .prepare(
-        "SELECT n.payload AS payload, wr.account_id AS account_id, wr.connected_storage_id AS connected_storage_id " +
-          "FROM notifications n JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
+        "SELECT n.payload AS payload, COALESCE(wr.account_id, json_extract(n.payload, '$.accountId'), ?) AS account_id, " +
+          "COALESCE(wr.connected_storage_id, json_extract(n.payload, '$.connectedStorageId')) AS connected_storage_id " +
+          "FROM notifications n LEFT JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
           "WHERE (? IS NULL OR json_extract(n.payload, '$.createdAt') >= ?) " +
           `AND COALESCE(json_extract(n.payload, '$.kind'), '') NOT IN (${hiddenPlaceholders}) ` +
           "ORDER BY json_extract(n.payload, '$.createdAt') DESC LIMIT ?",
       )
-      .all(since, since, ...HIDDEN_NOTIFICATION_KINDS, limit) as Array<{
+      .all(DEFAULT_ACCOUNT_ID, since, since, ...HIDDEN_NOTIFICATION_KINDS, limit) as Array<{
       payload: string;
       account_id: string;
       connected_storage_id: string | null;

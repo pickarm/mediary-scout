@@ -258,8 +258,8 @@ export class PostgresOrganizedIndexStore {
       await client.query("BEGIN");
       await this.assertStorage(client, input.scope);
 
-      const taskResult = await client.query<{ status: string; configuration: unknown }>(
-        `SELECT t.status, c.configuration
+      const taskResult = await client.query<{ status: string; created_at: string; configuration: unknown }>(
+        `SELECT t.status, t.created_at, c.configuration
            FROM library_scan_tasks t
            JOIN library_scan_configs c
              ON c.account_id=t.account_id
@@ -350,6 +350,33 @@ export class PostgresOrganizedIndexStore {
         [input.scope.accountId, input.scope.connectedStorageId],
       );
       const indexByFileId = new Map(indexRows.rows.map((row) => [row.file_id, row]));
+      const observedTaskIds = cleanIds(indexRows.rows.map((row) => row.observed_task_id ?? ""));
+      const observedCreatedAtByTask = new Map<string, string>();
+      if (observedTaskIds.length > 0) {
+        const obsRows = await client.query<{ task_id: string; created_at: string }>(
+          `SELECT task_id, created_at
+             FROM library_scan_tasks
+            WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=ANY($3::text[])`,
+          [input.scope.accountId, input.scope.connectedStorageId, observedTaskIds],
+        );
+        for (const obsRow of obsRows.rows) {
+          observedCreatedAtByTask.set(obsRow.task_id, obsRow.created_at);
+        }
+      }
+      const currentTaskCreatedMs = toEpochMs(taskRow.created_at);
+      const isStaleAgainstEntry = (row: IndexRow): boolean => {
+        if (currentTaskCreatedMs === null) return false;
+        const organizedMs = toEpochMs(row.organized_at);
+        if (organizedMs !== null && organizedMs > currentTaskCreatedMs) return true;
+        if (row.observed_task_id && row.observed_task_id !== input.taskId) {
+          const observedMs = toEpochMs(observedCreatedAtByTask.get(row.observed_task_id));
+          if (observedMs !== null) {
+            if (observedMs > currentTaskCreatedMs) return true;
+            if (observedMs === currentTaskCreatedMs && row.observed_task_id > input.taskId) return true;
+          }
+        }
+        return false;
+      };
 
       let cleanSkipped = 0;
       let drifted = 0;
@@ -366,6 +393,14 @@ export class PostgresOrganizedIndexStore {
 
         const identity = parseIdentity(entry.identity);
         if (!identity) continue;
+        if (isStaleAgainstEntry(entry)) {
+          skipIdentificationRows.push({
+            fileId: file.fileId,
+            reason: "命中整理索引，已由较新扫描或整理记录覆盖",
+            identity,
+          });
+          continue;
+        }
         const configuredTargetRoot = identity.mediaType === "movie"
           ? (movieTargetRoot ?? entry.target_root_id)
           : (tvTargetRoot ?? entry.target_root_id);
@@ -537,6 +572,7 @@ export class PostgresOrganizedIndexStore {
         const deletedIds: string[] = [];
         for (const row of indexRows.rows) {
           if (seenAllIds.has(row.file_id)) continue;
+          if (isStaleAgainstEntry(row)) continue;
           const lastParent = row.observed_parent_directory_id ?? row.parent_directory_id;
           if (doneDirectories.has(lastParent) || doneDirectories.has(row.parent_directory_id)) {
             deletedIds.push(row.file_id);
@@ -1169,4 +1205,10 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+function toEpochMs(value: Date | string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
 }

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check, ChevronLeft, ChevronRight, CircleAlert, Folder, LoaderCircle,
-  Pause, Play, Plus, RefreshCw, RotateCcw, Save, Sparkles, Square, X,
+  Play, Plus, RefreshCw, RotateCcw, Save, Sparkles, Square, X,
 } from "lucide-react";
 import type { NamingTemplateKind } from "@media-track/workflow/library";
 import {
@@ -17,7 +17,6 @@ import styles from "./library-scan-settings.module.css";
 import { LibraryNamingTemplates } from "./library-naming-templates";
 import { stopOrganizations } from "./library-organization-client";
 import {
-  controlLibraryScan,
   loadAllScanConfigurations,
   loadDirectoryPage,
   loadScanTaskPage,
@@ -36,7 +35,7 @@ type PickedRoot = LibraryScanRoot & { selectionToken?: string };
 type ExtraSourceRoot = PickedRoot & { checked: boolean };
 type PickerKind = "extra" | "movie" | "tv";
 type SelectionChange = { storageId: string | null; configId: string | null; taskId: string | null; dirty: boolean };
-export type LibraryWorkspaceTab = "organize" | "pending";
+export type LibraryWorkspaceTab = "organize" | "confirm" | "missing";
 const TEMPLATE_KINDS = ["movieDirectory", "movieFile", "tvDirectory", "seasonDirectory", "episodeFile"] as const;
 const CONCURRENCY_OPTIONS = Array.from(
   { length: MAX_ORGANIZE_CONCURRENCY - MIN_ORGANIZE_CONCURRENCY + 1 },
@@ -48,6 +47,8 @@ export function LibraryScanSettings({
   defaultTemplates,
   settingsHref,
   activeTab = "organize",
+  controlledStorageId,
+  hideStoragePills = false,
   hasActiveWork = false,
   onStopWork,
   onSwitchTab,
@@ -58,6 +59,8 @@ export function LibraryScanSettings({
   defaultTemplates: TemplateSet;
   settingsHref: string;
   activeTab?: LibraryWorkspaceTab;
+  controlledStorageId?: string | null;
+  hideStoragePills?: boolean;
   hasActiveWork?: boolean;
   onStopWork?: () => void;
   onSwitchTab?: (tab: LibraryWorkspaceTab) => void;
@@ -65,13 +68,12 @@ export function LibraryScanSettings({
   onSelectionChange?: (selection: SelectionChange) => void;
 }) {
   const initialStorage = storages.find((storage) => storage.status === "active") ?? storages[0] ?? null;
-  const [storageId, setStorageId] = useState<string | null>(initialStorage?.id ?? null);
+  const [internalStorageId, setInternalStorageId] = useState<string | null>(initialStorage?.id ?? null);
+  const storageId = controlledStorageId !== undefined ? controlledStorageId : internalStorageId;
   const storage = storages.find((item) => item.id === storageId) ?? null;
 
   const [configurations, setConfigurations] = useState<LibraryScanConfiguration[]>([]);
   const [tasks, setTasks] = useState<LibraryScanTask[]>([]);
-  const [taskCursor, setTaskCursor] = useState<string | null>(null);
-  const [taskHasMore, setTaskHasMore] = useState(false);
   const [selectedConfigId, setSelectedConfigId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
@@ -91,7 +93,6 @@ export function LibraryScanSettings({
   const [saving, setSaving] = useState(false);
   const [starting, setStarting] = useState(false);
   const [stoppingWork, setStoppingWork] = useState(false);
-  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
@@ -110,6 +111,7 @@ export function LibraryScanSettings({
   const mainController = useRef<AbortController | null>(null);
   const selectionVersion = useRef(0);
   const draftSignatureRef = useRef("");
+  const prevHasActiveWorkRef = useRef(hasActiveWork);
   const isCurrentScope = useCallback((id: string, scopeGeneration: number, signal: AbortSignal): boolean =>
     generation.current === scopeGeneration && storageId === id && !signal.aborted, [storageId]);
   const activeTaskId = tasks.find((task) => task.status === "running" || task.status === "queued" || task.status === "cancelling")?.taskId ?? null;
@@ -179,6 +181,7 @@ export function LibraryScanSettings({
   const dirty = JSON.stringify(draftShape) !== JSON.stringify(savedShape) || !templatesEqual(templates, savedTemplates);
   const templatesInvalid = Object.values(templates).some((template) => validateNamingTemplate(template).length > 0);
   const draftSignature = JSON.stringify({ ...draftShape, templates: TEMPLATE_KINDS.map((kind) => templates[kind]) });
+  const isOrganizingActive = hasActiveWork || Boolean(activeTaskId) || starting;
   const formDisabled = storage?.status !== "active" || saving || starting;
   useEffect(() => { draftSignatureRef.current = draftSignature; }, [draftSignature]);
 
@@ -254,8 +257,6 @@ export function LibraryScanSettings({
     setConfigurations([]);
     setTasks([]);
     setSelectedTaskId(null);
-    setTaskCursor(null);
-    setTaskHasMore(false);
     applyConfiguration(null, targetStorage);
     try {
       const [allConfigs, nextTasks] = await Promise.all([
@@ -268,8 +269,6 @@ export function LibraryScanSettings({
       const primaryConfig = visibleConfigs[0] ?? null;
       setConfigurations(visibleConfigs);
       setTasks(nextTasks.items);
-      setTaskCursor(nextTasks.nextCursor);
-      setTaskHasMore(nextTasks.hasMore);
       applyConfiguration(primaryConfig, targetStorage);
       const preferredTask = (primaryConfig
         ? nextTasks.items.find((task) => task.configId === primaryConfig.configId)
@@ -294,7 +293,6 @@ export function LibraryScanSettings({
     setLoading(false);
     setSaving(false);
     setStarting(false);
-    setBusyTaskId(null);
     setDirectoryLoading(false);
     setScanNotice(null);
     setSaveNotice(null);
@@ -314,6 +312,35 @@ export function LibraryScanSettings({
       pickerController.current?.abort();
     };
   }, [storageId, loadStorageData]);
+
+  const loadMoreSafeRefresh = useCallback(async (id: string, scopeGeneration: number, signal?: AbortSignal) => {
+    if (!signal || generation.current !== scopeGeneration || storageId !== id || signal.aborted) return;
+    try {
+      const nextPage = await loadScanTaskPage(id, null, signal);
+      if (generation.current !== scopeGeneration || storageId !== id || signal.aborted) return;
+      setTasks(nextPage.items);
+    } catch {
+      // 忽略刷新任务列表时的次要异常
+    }
+  }, [storageId]);
+
+  useEffect(() => {
+    const wasActive = prevHasActiveWorkRef.current;
+    prevHasActiveWorkRef.current = hasActiveWork;
+    if (!wasActive || hasActiveWork) return;
+    setTasks((current) =>
+      current.some((task) => task.status === "running" || task.status === "queued" || task.status === "cancelling")
+        ? current.map((task) =>
+            task.status === "running" || task.status === "queued" || task.status === "cancelling"
+              ? { ...task, status: "cancelled" }
+              : task,
+          )
+        : current,
+    );
+    if (storageId) {
+      void loadMoreSafeRefresh(storageId, generation.current, mainController.current?.signal);
+    }
+  }, [hasActiveWork, storageId, loadMoreSafeRefresh]);
 
   useEffect(() => {
     if (!storageId || !activeTaskId) return;
@@ -354,7 +381,7 @@ export function LibraryScanSettings({
     if (id === storageId) return;
     selectionVersion.current += 1;
     const targetStorage = storages.find((item) => item.id === id) ?? null;
-    setStorageId(id);
+    if (controlledStorageId === undefined) setInternalStorageId(id);
     setScanNotice(null);
     setSaveNotice(null);
     applyConfiguration(null, targetStorage);
@@ -388,7 +415,6 @@ export function LibraryScanSettings({
     const currentGeneration = ++generation.current;
     setSaving(false);
     setStarting(false);
-    setBusyTaskId(null);
     void loadStorageData(storageId, controller.signal, currentGeneration);
   };
 
@@ -532,7 +558,7 @@ export function LibraryScanSettings({
   };
 
   const start = async () => {
-    if (!storageId || !canEdit || templatesInvalid || selectedSourceRoots.length < 1 || saving || starting) return;
+    if (!storageId || !canEdit || templatesInvalid || selectedSourceRoots.length < 1 || saving || isOrganizingActive) return;
     const selectionAtStart = selectionVersion.current;
     const id = storageId;
     const scopeGeneration = generation.current;
@@ -561,29 +587,6 @@ export function LibraryScanSettings({
     }
   };
 
-  const controlTask = async (task: LibraryScanTask, action: "pause" | "resume" | "cancel" | "retry") => {
-    if (!storageId || !canEdit || busyTaskId) return;
-    const id = storageId;
-    const scopeGeneration = generation.current;
-    const signal = mainController.current?.signal;
-    if (!signal) return;
-    setBusyTaskId(task.taskId);
-    setPageError(null);
-    try {
-      const updated = await controlLibraryScan(id, task.taskId, action, signal);
-      if (!isCurrentScope(id, scopeGeneration, signal)) return;
-      setTasks((current) => isCurrentScope(id, scopeGeneration, signal)
-        ? current.map((item) => item.taskId === updated.taskId ? updated : item) : current);
-      selectTask(updated);
-    } catch (error) {
-      if (isCurrentScope(id, scopeGeneration, signal)) {
-        setPageError(error instanceof Error ? error.message : "扫描操作失败。");
-      }
-    } finally {
-      if (isCurrentScope(id, scopeGeneration, signal)) setBusyTaskId(null);
-    }
-  };
-
   const handleStopWork = async () => {
     if (!storageId || stoppingWork) return;
     const id = storageId;
@@ -609,52 +612,11 @@ export function LibraryScanSettings({
     }
   };
 
-  const loadMoreSafeRefresh = async (id: string, scopeGeneration: number, signal?: AbortSignal) => {
-    if (!signal || !isCurrentScope(id, scopeGeneration, signal)) return;
-    try {
-      const page = await loadScanTaskPage(id, null, signal);
-      if (!isCurrentScope(id, scopeGeneration, signal)) return;
-      setTasks(page.items);
-      setTaskCursor(page.nextCursor);
-      setTaskHasMore(page.hasMore);
-    } catch {
-      // 忽略刷新任务列表时的次要异常
-    }
-  };
-
-  const loadMoreTasks = async () => {
-    if (!storageId || !taskCursor || loading) return;
-    const id = storageId;
-    const scopeGeneration = generation.current;
-    const cursor = taskCursor;
-    const scopeSignal = mainController.current?.signal;
-    if (!scopeSignal) return;
-    const controller = new AbortController();
-    const abortOnScopeChange = () => controller.abort();
-    scopeSignal.addEventListener("abort", abortOnScopeChange, { once: true });
-    setLoading(true);
-    setPageError(null);
-    try {
-      const page = await loadScanTaskPage(id, cursor, controller.signal);
-      if (!isCurrentScope(id, scopeGeneration, controller.signal)) return;
-      setTasks((current) => isCurrentScope(id, scopeGeneration, controller.signal)
-        ? [...current, ...page.items.filter((item) => !current.some((known) => known.taskId === item.taskId))] : current);
-      setTaskCursor(page.nextCursor);
-      setTaskHasMore(page.hasMore);
-    } catch (error) {
-      if (isCurrentScope(id, scopeGeneration, controller.signal)) {
-        setPageError(error instanceof Error ? error.message : "加载更多任务失败。");
-      }
-    } finally {
-      scopeSignal.removeEventListener("abort", abortOnScopeChange);
-      if (isCurrentScope(id, scopeGeneration, controller.signal)) setLoading(false);
-    }
-  };
-
   const defaultMovie = storage?.defaultMovieDirectory ?? null;
   const defaultTv = storage?.defaultTvDirectory ?? null;
   const movieIsCustom = Boolean(defaultMovie && movieTarget?.directoryId !== defaultMovie.directoryId);
   const tvIsCustom = Boolean(defaultTv && tvTarget?.directoryId !== defaultTv.directoryId);
+  const showToolbar = !hideStoragePills || configurations.length > 1;
 
   const emptyStorages = storages.length === 0;
   return (
@@ -663,46 +625,50 @@ export function LibraryScanSettings({
         <strong>还没有连接可用网盘</strong>
         <p>连接网盘后即可配置入库整理规则并发起单次存量整理。</p>
         <Link className="primary-button" href={settingsHref}>前往设置连接</Link>
-      </section> : <>
-        {/* 顶部：纯胶囊网盘切换（去掉重复下拉框）+ 入库整理与并发控制条 */}
+      </section> : activeTab === "organize" ? <>
+        {/* 顶栏（可选隐藏网盘胶囊以避免重复）+ 入库整理与并发控制条 */}
         <section className={`panel ${styles.panel}`}>
-          <div className={styles.toolbar}>
-            <div className={styles.storagePills} role="group" aria-label="当前网盘">
-              {storages.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-testid={`storage-pill-${item.id}`}
-                  aria-pressed={item.id === storageId}
-                  className={`${styles.storagePill} ${item.id === storageId ? styles.storagePillActive : ""}`}
-                  onClick={() => changeStorage(item.id)}
-                >
-                  <span>{item.label}</span>
-                  {item.status === "frozen" && <span className={styles.pillFrozen}>已冻结</span>}
-                </button>
-              ))}
-            </div>
-
-            {configurations.length > 1 && (
-              <label className={styles.inlineSelectField}>
-                <span>历史规则</span>
-                <select
-                  aria-label="历史规则"
-                  value={selectedConfigId ?? ""}
-                  onChange={(event) => selectConfiguration(event.target.value)}
-                  disabled={formDisabled}
-                >
-                  {configurations.map((item, index) => (
-                    <option key={item.configId} value={item.configId}>
-                      规则 {configurations.length - index}
-                    </option>
+          {showToolbar && (
+            <div className={styles.toolbar}>
+              {!hideStoragePills && (
+                <div className={styles.storagePills} role="group" aria-label="当前网盘">
+                  {storages.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`storage-pill-${item.id}`}
+                      aria-pressed={item.id === storageId}
+                      className={`${styles.storagePill} ${item.id === storageId ? styles.storagePillActive : ""}`}
+                      onClick={() => changeStorage(item.id)}
+                    >
+                      <span>{item.label}</span>
+                      {item.status === "frozen" && <span className={styles.pillFrozen}>已冻结</span>}
+                    </button>
                   ))}
-                </select>
-              </label>
-            )}
-          </div>
+                </div>
+              )}
 
-          <div className={`${styles.autoHero} ${autoOrganize ? "" : styles.autoHeroPaused}`} style={{ marginTop: 14 }}>
+              {configurations.length > 1 && (
+                <label className={styles.inlineSelectField}>
+                  <span>历史规则</span>
+                  <select
+                    aria-label="历史规则"
+                    value={selectedConfigId ?? ""}
+                    onChange={(event) => selectConfiguration(event.target.value)}
+                    disabled={formDisabled}
+                  >
+                    {configurations.map((item, index) => (
+                      <option key={item.configId} value={item.configId}>
+                        规则 {configurations.length - index}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          )}
+
+          <div className={`${styles.autoHero} ${autoOrganize ? "" : styles.autoHeroPaused}`} style={showToolbar ? { marginTop: 14 } : undefined}>
             <div className={styles.heroLeft}>
               <div className={styles.heroIcon}><Sparkles size={20} /></div>
               <div className={styles.heroCopy}>
@@ -778,11 +744,20 @@ export function LibraryScanSettings({
                 type="button"
                 data-testid="btn-start-scan"
                 onClick={() => void start()}
-                disabled={formDisabled || templatesInvalid || selectedSourceRoots.length === 0}
+                disabled={formDisabled || isOrganizingActive || templatesInvalid || selectedSourceRoots.length === 0}
               >
-                <Play size={15} />{starting ? "启动中…" : "开始单次整理"}
+                {isOrganizingActive ? (
+                  <>
+                    <LoaderCircle size={15} className={styles.spin} />
+                    {starting ? "启动中…" : "正在整理中…"}
+                  </>
+                ) : (
+                  <>
+                    <Play size={15} />开始单次整理
+                  </>
+                )}
               </button>
-              {(hasActiveWork || Boolean(activeTaskId)) && (
+              {isOrganizingActive && !starting && (
                 <button
                   className={styles.stopButton}
                   type="button"
@@ -799,14 +774,13 @@ export function LibraryScanSettings({
           {storage?.status === "frozen" && <div className={styles.notice} style={{ marginTop: 12 }}>该网盘连接已冻结，可查看历史整理记录；恢复连接后才能修改设置或开始整理。</div>}
           {pageError && <div className={styles.error} role="alert" style={{ marginTop: 12 }}><CircleAlert size={17} /><span>{pageError}</span><button className="secondary-button" onClick={reload}><RefreshCw size={14} />重试</button></div>}
           {saveNotice && <div className={styles.successNotice} role="status" style={{ marginTop: 12 }}><span>{saveNotice}</span></div>}
-          {scanNotice && <div className={styles.successNotice} role="status" style={{ marginTop: 12 }}><span>{scanNotice}</span>{onSwitchTab && activeTab !== "pending" && <button className="secondary-button" type="button" onClick={() => onSwitchTab("pending")}>查看待确认与任务明细</button>}</div>}
+          {scanNotice && <div className={styles.successNotice} role="status" style={{ marginTop: 12 }}><span>{scanNotice}</span>{onSwitchTab && <button className="secondary-button" type="button" onClick={() => onSwitchTab("confirm")}>查看待手动确认</button>}</div>}
           {dirty && <div className={styles.notice} role="status" style={{ marginTop: 12 }}>设置或命名规则尚未保存；点击「保存设置」或「开始单次整理」即可生效。</div>}
           {loading && configurations.length === 0 && <div className={styles.loading}><LoaderCircle size={18} className={styles.spin} />正在读取网盘设置…</div>}
         </section>
 
-        {/* 标签一：勾选整理目录 + 极简命名方案 */}
-        {activeTab === "organize" && (
-          <section className={`panel ${styles.panel}`}>
+        {/* 目录勾选 + 命名方案 */}
+        <section className={`panel ${styles.panel}`}>
             <div className={styles.panelHeader}>
               <div>
                 <h2>整理目录与命名规则</h2>
@@ -896,37 +870,7 @@ export function LibraryScanSettings({
               tvRootLabel={tvTarget?.name ?? "剧集目标"}
             />
           </section>
-        )}
-
-        {/* 标签二：待确认与扫描任务明细 */}
-        {activeTab === "pending" && (
-          <section className={`panel ${styles.panel}`}>
-            <div className={styles.panelHeader}>
-              <div><h2>扫描任务</h2><p>每次「开始单次整理」会生成一条扫描任务记录；点击任务可查看待确认片名与按批预览。</p></div>
-              <button className="secondary-button" type="button" onClick={reload} disabled={loading}><RefreshCw size={14} />刷新</button>
-            </div>
-            {tasks.length === 0 && !loading ? <div className={styles.emptyTasks}>还没有扫描任务。回到「库整理」勾选目录后点击「开始单次整理」，任务会显示在这里。</div> : <div className={styles.taskList}>
-              {tasks.map((task) => <article className={`${styles.task} ${selectedTaskId === task.taskId ? styles.selectedTask : ""}`} key={task.taskId}>
-                <button type="button" className={styles.taskSelect} aria-label={`查看${statusLabel(task.status)}任务的识别结果 ${task.taskId}`} onClick={() => selectTask(task)}>
-                  <span className={`${styles.statusDot} ${styles[`status_${task.status}`] ?? ""}`} />
-                  <span className={styles.taskTitle}>{statusLabel(task.status)}</span>
-                  <span className={styles.taskTime}>{formatDate(task.updatedAt)}</span>
-                </button>
-                <div className={styles.taskStats}><span>已扫描目录 <b>{task.directoriesDone}</b> / {task.directoriesDiscovered}</span><span>发现文件 <b>{task.filesDiscovered}</b></span><span>失败 <b>{task.failures.length}</b></span></div>
-                {task.failures.length > 0 && <details className={styles.failures}><summary>失败摘要（{task.failures.length}）</summary><ul>{task.failures.slice(0, 5).map((failure, index) => <li key={`${failure.directoryId}:${failure.page}:${index}`}>目录 {failure.directoryId} · 第 {failure.page + 1} 页：{failure.message}</li>)}</ul></details>}
-                <div className={styles.taskActions}>
-                  {task.status === "running" && <button className="secondary-button" type="button" onClick={() => void controlTask(task, "pause")} disabled={!canEdit || busyTaskId !== null}><Pause size={14} />暂停</button>}
-                  {task.status === "paused" && <button className="secondary-button" type="button" onClick={() => void controlTask(task, "resume")} disabled={!canEdit || busyTaskId !== null}><Play size={14} />继续</button>}
-                  {(task.status === "running" || task.status === "queued" || task.status === "paused") && <button className="secondary-button" type="button" onClick={() => void controlTask(task, "cancel")} disabled={!canEdit || busyTaskId !== null}><Square size={13} />取消</button>}
-                  {(task.status === "failed" || task.status === "partial") && <button className="secondary-button" type="button" onClick={() => void controlTask(task, "retry")} disabled={!canEdit || busyTaskId !== null}><RefreshCw size={14} />重试失败项</button>}
-                  {busyTaskId === task.taskId && <span className={styles.busyLabel}><LoaderCircle size={14} className={styles.spin} />正在提交…</span>}
-                </div>
-              </article>)}
-            </div>}
-            {taskHasMore && <button className="secondary-button" type="button" style={{ marginTop: 12 }} onClick={() => void loadMoreTasks()} disabled={loading}>{loading ? "加载中…" : "加载更多任务"}<ChevronRight size={14} /></button>}
-          </section>
-        )}
-      </>}
+      </> : null}
 
       {pickerKind && <div className={styles.backdrop} role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPickerKind(null); }}>
         <section className={`${styles.picker} panel`} role="dialog" aria-modal="true" aria-labelledby="directory-picker-title">
@@ -1008,16 +952,6 @@ function clampConcurrency(value: number | undefined): number {
     return value;
   }
   return DEFAULT_ORGANIZE_CONCURRENCY;
-}
-
-function statusLabel(status: LibraryScanTask["status"]): string {
-  const labels: Record<LibraryScanTask["status"], string> = { queued: "排队中", running: "扫描中", paused: "已暂停", cancelling: "正在取消", cancelled: "已取消", completed: "已完成", partial: "部分完成", failed: "失败" };
-  return labels[status];
-}
-
-function formatDate(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" }).format(date);
 }
 
 function templatesEqual(left: Readonly<Record<string, string>>, right: Readonly<Record<string, string>>): boolean {

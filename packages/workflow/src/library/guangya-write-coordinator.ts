@@ -27,7 +27,10 @@ interface StorageWriteMetadata {
   coordinator: GuangYaWriteCoordinatorHandle;
 }
 
-const writeContext = new AsyncLocalStorage<WriteContext>();
+const WRITE_CONTEXT_KEY = Symbol.for("media-track.guangya-write-context.v1");
+type WriteContextGlobal = typeof globalThis & { [WRITE_CONTEXT_KEY]?: AsyncLocalStorage<WriteContext> };
+/** 跨 chunk / 重复模块副本共享同一个 AsyncLocalStorage，避免写锁上下文分裂。 */
+const writeContext: AsyncLocalStorage<WriteContext> = ((globalThis as WriteContextGlobal)[WRITE_CONTEXT_KEY] ??= new AsyncLocalStorage<WriteContext>());
 const STORAGE_ACCOUNT_KEY = Symbol.for("media-track.guangya-storage-account-key");
 
 export function setStorageWriteAccountKey(

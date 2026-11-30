@@ -1,4 +1,5 @@
 /** Process-local, account-scoped pacing for GuangYa HTTP requests. */
+import { AsyncResource } from "node:async_hooks";
 
 export type GuangYaRequestPriority = "write" | "read" | "scan-read";
 
@@ -68,8 +69,11 @@ export function createGuangYaRequestScheduler(
 
   return {
     schedule<T>(operation: () => Promise<T>, priority: GuangYaRequestPriority = "write"): Promise<T> {
+      // 绑定调用方自己的异步上下文：队列循环可能由另一个（例如只读扫描）调用方启动，
+      // 若不绑定，写操作的 beforeWrite/assertHeld 会在错误的 AsyncLocalStorage 上下文里执行而误报缺少写锁。
+      const boundOperation = AsyncResource.bind(operation);
       return new Promise<T>((resolve, reject) => {
-        state.queue.push({ operation, priority, sequence: state.nextSequence++, resolve, reject } as QueuedRequest);
+        state.queue.push({ operation: boundOperation, priority, sequence: state.nextSequence++, resolve, reject } as QueuedRequest);
         void drainQueue(state);
       });
     },

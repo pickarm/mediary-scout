@@ -18,6 +18,7 @@ import {
   type OrganizationStorage,
 } from "@media-track/workflow/library";
 import { getLibraryPool, getLibraryReadServices } from "./library-runtime";
+import { emitLibraryOrganizationSummaryNotification } from "./library-organization-notifier";
 import { getLibraryStorageExecutor, getWorkflowRepository } from "./workflow-runtime";
 import { createGuangYaAuthHooks } from "./guangya-auth-runtime";
 import { isDemoMode } from "./demo-mode";
@@ -98,6 +99,43 @@ export class OrganizationRuntimeService {
       await this.recordVerifiedIndexEntries(latestPlan, templateFingerprint);
       if (execution.circuitBreaker) {
         await this.markAutoOrganizationHalted(taskId, operationKey, execution.circuitBreaker);
+        if (this.pool === getLibraryPool()) {
+          await emitLibraryOrganizationSummaryNotification(
+            {
+              accountId: this.scope.accountId,
+              connectedStorageId: this.scope.connectedStorageId,
+              taskId,
+              trigger: taskId.startsWith("daily:") ? "scheduled" : "user",
+              outcome: "halted",
+              haltReason: execution.circuitBreaker.lastError,
+            },
+            this.pool,
+          );
+        }
+      } else if (latestPlan.status === "completed" && this.pool === getLibraryPool()) {
+        const autoPending = await this.pool
+          .query<{ found: boolean }>(
+            `SELECT EXISTS(
+               SELECT 1 FROM library_auto_organization_tasks
+                WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3
+                  AND status IN ('idle','planning','requested')
+             ) AS found`,
+            [this.scope.accountId, this.scope.connectedStorageId, taskId],
+          )
+          .catch(() => ({ rows: [{ found: false }] }));
+        if (!autoPending.rows[0]?.found) {
+          await emitLibraryOrganizationSummaryNotification(
+            {
+              accountId: this.scope.accountId,
+              connectedStorageId: this.scope.connectedStorageId,
+              taskId,
+              trigger: taskId.startsWith("daily:") ? "scheduled" : "user",
+              outcome: "completed",
+              dedupeKey: latestPlan.operationKey,
+            },
+            this.pool,
+          );
+        }
       }
       return latestPlan;
     });
@@ -342,6 +380,149 @@ function connectionMarker(payload: unknown): string {
   return meta && typeof meta === "object" && !Array.isArray(meta) && typeof (meta as Record<string,unknown>).connectedAt === "string" ? String((meta as Record<string,unknown>).connectedAt).trim() : "";
 }
 
+export type OrganizationWorkStage = "scanning" | "identifying" | "organizing" | "idle";
+
+export interface ActiveScanTaskSummary {
+  taskId: string;
+  configId: string;
+  status: string;
+  directoriesDone: number;
+  directoriesDiscovered: number;
+  filesDiscovered: number;
+  updatedAt: string;
+}
+
+export interface ActiveOrganizationWorkSummary {
+  hasActiveWork: boolean;
+  stage: OrganizationWorkStage;
+  latestScanTask: ActiveScanTaskSummary | null;
+  activePlanCount: number;
+  activeIdentificationCount: number;
+  activeAutoTaskCount: number;
+  pendingConfirmCount: number;
+}
+
+interface LatestScanRow {
+  task_id: string;
+  config_id: string;
+  status: string;
+  directories_done: number;
+  directories_discovered: number;
+  files_discovered: number;
+  updated_at: string;
+}
+
+/** 统一判定当前账号与网盘下是否存在活跃的扫描、识别、自动整理或手动整理计划，并统计待手动确认数量。 */
+export async function getStorageActiveOrganizationWork(
+  pool: Pool,
+  scope: OrganizationScope,
+  options?: { ensureSchemas?: boolean },
+): Promise<ActiveOrganizationWorkSummary> {
+  if (options?.ensureSchemas) {
+    await Promise.all([
+      new PostgresScanStore(pool).ensureSchema(),
+      new PostgresIdentificationStore(pool).ensureSchema(),
+      new PostgresOrganizationStore(pool).ensureSchema(),
+      new PostgresAutoOrganizationStore(pool).ensureSchema(),
+      new PostgresLibraryStore(pool).ensureSchema(),
+    ]);
+  }
+
+  const [scanTaskResult, activePlansResult, activeIdResult, activeAutoResult, pendingResult] = await Promise.all([
+    pool.query<LatestScanRow>(
+      `SELECT task_id, config_id, status, directories_done, directories_discovered, files_discovered, updated_at
+         FROM library_scan_tasks
+        WHERE account_id=$1 AND connected_storage_id=$2 AND config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+        ORDER BY updated_at DESC, task_id DESC
+        LIMIT 1`,
+      [scope.accountId, scope.connectedStorageId],
+    ),
+    pool.query<{ active_count: string }>(
+      `SELECT COUNT(*)::text AS active_count
+         FROM library_organization_plans
+        WHERE account_id=$1 AND connected_storage_id=$2
+          AND (status='running' OR (execute_requested=true AND status IN ('planned','paused')))`,
+      [scope.accountId, scope.connectedStorageId],
+    ),
+    pool.query<{ active_count: string }>(
+      `SELECT COUNT(*)::text AS active_count
+         FROM library_identification_jobs
+        WHERE account_id=$1 AND connected_storage_id=$2
+          AND task_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+          AND status IN ('waiting','pending','running')`,
+      [scope.accountId, scope.connectedStorageId],
+    ).catch(() => ({ rows: [{ active_count: "0" }] })),
+    pool.query<{ active_count: string }>(
+      `SELECT COUNT(*)::text AS active_count
+         FROM library_auto_organization_tasks
+        WHERE account_id=$1 AND connected_storage_id=$2
+          AND status IN ('planning','requested')`,
+      [scope.accountId, scope.connectedStorageId],
+    ).catch(() => ({ rows: [{ active_count: "0" }] })),
+    pool.query<{ pending_count: string }>(
+      `WITH latest_per_file AS (
+         SELECT DISTINCT ON (i.file_id)
+                i.file_id, i.status
+           FROM library_scan_identifications i
+           JOIN library_scan_tasks t
+             ON t.account_id = i.account_id
+            AND t.connected_storage_id = i.connected_storage_id
+            AND t.task_id = i.task_id
+          WHERE i.account_id = $1
+            AND i.connected_storage_id = $2
+            AND t.config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+          ORDER BY i.file_id, i.updated_at DESC, i.task_id DESC
+       )
+       SELECT COUNT(*) FILTER (WHERE l.status IN ('pending','failed'))::text AS pending_count
+         FROM latest_per_file l
+        WHERE NOT EXISTS (
+          SELECT 1 FROM library_file_bindings b
+           WHERE b.account_id = $1
+             AND b.connected_storage_id = $2
+             AND b.file_id = l.file_id
+        )`,
+      [scope.accountId, scope.connectedStorageId],
+    ).catch(() => ({ rows: [{ pending_count: "0" }] })),
+  ]);
+
+  const latestScanTask = scanTaskResult.rows[0]
+    ? {
+        taskId: scanTaskResult.rows[0].task_id,
+        configId: scanTaskResult.rows[0].config_id,
+        status: scanTaskResult.rows[0].status,
+        directoriesDone: Number(scanTaskResult.rows[0].directories_done),
+        directoriesDiscovered: Number(scanTaskResult.rows[0].directories_discovered),
+        filesDiscovered: Number(scanTaskResult.rows[0].files_discovered),
+        updatedAt: scanTaskResult.rows[0].updated_at,
+      }
+    : null;
+
+  const activePlanCount = Number(activePlansResult.rows[0]?.active_count ?? 0);
+  const activeIdentificationCount = Number(activeIdResult.rows[0]?.active_count ?? 0);
+  const activeAutoTaskCount = Number(activeAutoResult.rows[0]?.active_count ?? 0);
+  const pendingConfirmCount = Number(pendingResult.rows[0]?.pending_count ?? 0);
+
+  const scanRunning = Boolean(latestScanTask && ["queued", "running", "cancelling"].includes(latestScanTask.status));
+  const hasActiveWork = scanRunning || activePlanCount > 0 || activeIdentificationCount > 0 || activeAutoTaskCount > 0;
+  const stage: OrganizationWorkStage = scanRunning
+    ? "scanning"
+    : activePlanCount > 0 || activeAutoTaskCount > 0
+      ? "organizing"
+      : activeIdentificationCount > 0
+        ? "identifying"
+        : "idle";
+
+  return {
+    hasActiveWork,
+    stage,
+    latestScanTask,
+    activePlanCount,
+    activeIdentificationCount,
+    activeAutoTaskCount,
+    pendingConfirmCount,
+  };
+}
+
 export interface StopLibraryOrganizationResult {
   stoppedPlans: number;
   stoppedScanTasks: number;
@@ -378,7 +559,7 @@ export async function stopLibraryOrganizationForStorage(
   }
 
   const [autoResult, scanResult, identificationResult] = await Promise.all([
-    pool.query(
+    pool.query<{ task_id: string }>(
       `UPDATE library_auto_organization_tasks
           SET status='paused',
               lease_id=NULL,
@@ -387,10 +568,11 @@ export async function stopLibraryOrganizationForStorage(
               updated_at=$4
         WHERE account_id=$1
           AND connected_storage_id=$2
-          AND status IN ('planning','requested')`,
+          AND status IN ('planning','requested')
+       RETURNING task_id`,
       [accountId, connectedStorageId, "用户已手动停止整理。", now],
     ),
-    pool.query(
+    pool.query<{ task_id: string }>(
       `UPDATE library_scan_tasks
           SET status='cancelled',
               lease_id=NULL,
@@ -399,7 +581,8 @@ export async function stopLibraryOrganizationForStorage(
         WHERE account_id=$1
           AND connected_storage_id=$2
           AND config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
-          AND status IN ('queued','running','cancelling')`,
+          AND status IN ('queued','running','cancelling')
+       RETURNING task_id`,
       [accountId, connectedStorageId, now],
     ),
     pool.query(
@@ -420,11 +603,31 @@ export async function stopLibraryOrganizationForStorage(
   const stoppedAutoTasks = autoResult.rowCount ?? 0;
   const stoppedScanTasks = scanResult.rowCount ?? 0;
   const stoppedIdentificationJobs = identificationResult.rowCount ?? 0;
+  const stopped = stoppedPlans + stoppedScanTasks + stoppedIdentificationJobs + stoppedAutoTasks > 0;
+  if (stopped && !poolOverride) {
+    const taskIds = new Set<string>([
+      ...activePlans.map((plan) => plan.taskId),
+      ...autoResult.rows.map((row) => row.task_id),
+      ...scanResult.rows.map((row) => row.task_id),
+    ]);
+    for (const stoppedTaskId of taskIds) {
+      await emitLibraryOrganizationSummaryNotification(
+        {
+          accountId,
+          connectedStorageId,
+          taskId: stoppedTaskId,
+          trigger: stoppedTaskId.startsWith("daily:") ? "scheduled" : "user",
+          outcome: "stopped",
+        },
+        pool,
+      );
+    }
+  }
   return {
     stoppedPlans,
     stoppedScanTasks,
     stoppedIdentificationJobs,
     stoppedAutoTasks,
-    stopped: stoppedPlans + stoppedScanTasks + stoppedIdentificationJobs + stoppedAutoTasks > 0,
+    stopped,
   };
 }

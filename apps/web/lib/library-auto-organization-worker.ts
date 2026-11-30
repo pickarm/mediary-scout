@@ -1,5 +1,6 @@
 import { isDemoMode } from "./demo-mode";
 import { getLibraryAutoOrganizationScheduler } from "./library-auto-organization";
+import { notifyCompletedAutoOrganizationTasks } from "./library-organization-notifier";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
 
 const POLL_MS = boundedEnv("MEDIA_TRACK_LIBRARY_AUTO_ORGANIZATION_WORKER_POLL_MS", 5_000, 1_000, 300_000);
@@ -23,6 +24,9 @@ export function startLibraryAutoOrganizationWorker(): void {
       await whileInFlight(async () => {
         if (isUpdateHoldActive(Date.now())) return;
         const result = await getLibraryAutoOrganizationScheduler().tick();
+        if (result.processed || result.recovered) {
+          await notifyCompletedAutoOrganizationTasks();
+        }
         if (result.processed || result.recovered || result.cancelled) {
           console.log(`[library-auto-organization-worker] processed=${result.processed} recovered=${result.recovered} cancelled=${result.cancelled}`);
         }

@@ -94,10 +94,13 @@ async function main() {
   let adminPool = null;
   let pool = null;
   let webProcess = null;
+  let wslKeepAlive = null;
   let browser = null;
+  const serverLogs = [];
 
   try {
     console.log("[E2E] 1/6 启动本机 WSL PostgreSQL 18.6 临时容器...");
+    wslKeepAlive = spawn("wsl", ["-e", "sleep", "600"], { stdio: "ignore", windowsHide: true });
     await runCmd("wsl", [
       "-e",
       "bash",
@@ -247,7 +250,6 @@ async function main() {
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const serverLogs = [];
     webProcess.stdout?.on("data", (chunk) => serverLogs.push(String(chunk)));
     webProcess.stderr?.on("data", (chunk) => serverLogs.push(String(chunk)));
 
@@ -313,11 +315,24 @@ async function main() {
     assert((await page.inputValue('[data-testid="select-organize-concurrency"]')) === "5", "刷新后并发数应为 5");
 
     const cfgRows = await scanStore.listConfigurations(scope, 5);
-    const activeConfig = cfgRows[0];
-    assert(Boolean(activeConfig), "数据库应已持久化扫描配置");
-    assert(activeConfig.dailyScheduleEnabled === true && activeConfig.dailyScheduleTime === "04:30", "数据库应保存每日定时扫描配置");
+    const savedConfig = cfgRows[0];
+    assert(Boolean(savedConfig), "数据库应已持久化扫描配置");
+    assert(savedConfig.dailyScheduleEnabled === true && savedConfig.dailyScheduleTime === "04:30", "数据库应保存每日定时扫描配置");
 
-    // 场景 3：验证「停止整理」按钮
+    // 关闭定时扫描并清理墙钟触发的 daily-* 任务，避免后台定时任务干扰场景 3-9 的互斥与停止断言
+    const activeConfig = { ...savedConfig, dailyScheduleEnabled: false };
+    await scanStore.saveConfiguration(activeConfig);
+    await pool.query("DELETE FROM library_auto_organization_tasks WHERE task_id LIKE 'daily-%'");
+    await pool.query("DELETE FROM library_identification_jobs WHERE task_id LIKE 'daily-%'");
+    await pool.query("DELETE FROM library_scan_tasks WHERE task_id LIKE 'daily-%'");
+    await page.reload();
+    await page.waitForSelector('[data-testid="btn-start-scan"]');
+    await waitFor(
+      async () => !(await page.textContent("body"))?.includes("正在读取网盘设置"),
+      { label: "关闭定时后设置读取完成" },
+    );
+
+    // 场景 3：验证「停止整理」按钮、防重复启动互斥与单一网盘栏（无旧整理管理卡片）
     await scanStore.createTask({
       taskId: "scan-stop-test",
       scope,
@@ -328,6 +343,22 @@ async function main() {
     await page.click('[data-testid="btn-refresh-history"]');
     await page.waitForSelector('[data-testid="btn-stop-organize-top"]');
     await page.waitForSelector('[data-testid="btn-stop-organize-history"]');
+    await waitFor(
+      async () => await page.isDisabled('[data-testid="btn-start-scan"]'),
+      { label: "有活跃任务时开始单次整理按钮自动禁用" },
+    );
+    const busyStartText = await page.textContent('[data-testid="btn-start-scan"]');
+    assert(busyStartText?.includes("正在整理中"), `活跃任务期间新建按钮应显示「正在整理中」，实际为：${busyStartText}`);
+    assert((await page.locator(`[data-testid="storage-pill-${STORAGE_ID}"]`).count()) === 1, "顶部网盘栏胶囊只应渲染一份，不能重复");
+    const organizeBodyText = await page.textContent("body");
+    assert(!organizeBodyText?.includes("已导入文件批次"), "旧版无用的「整理管理」卡片应已移除");
+
+    const dupScanRes = await page.request.post(`${BASE_URL}/api/library/scans`, {
+      headers: { origin: BASE_URL },
+      data: { storageId: STORAGE_ID, configId: activeConfig.configId },
+    });
+    assert(dupScanRes.status() === 409, `已有任务进行中时 POST /api/library/scans 应返回 409，实际为 ${dupScanRes.status()}`);
+
     await page.click('[data-testid="btn-stop-organize-history"]');
     await waitFor(
       async () => (await page.textContent("body"))?.includes("已停止当前网盘的扫描与整理任务"),
@@ -335,15 +366,30 @@ async function main() {
     );
     const stoppedTask = await scanStore.getTask(scope, "scan-stop-test");
     assert(stoppedTask?.status === "cancelled", "点击停止后数据库扫描任务应转为 cancelled，并解除配置修改锁定");
-    assert((await page.locator('[data-testid="btn-stop-organize-top"]').count()) === 0, "停止后顶部停止按钮应消失");
+    await waitFor(
+      async () => (await page.locator('[data-testid="btn-stop-organize-top"]').count()) === 0,
+      { label: "停止后顶部停止按钮消失" },
+    );
+    await waitFor(
+      async () => !(await page.isDisabled('[data-testid="btn-start-scan"]')),
+      { label: "停止任务后开始单次整理按钮恢复可用" },
+    );
+    assert((await page.textContent('[data-testid="btn-start-scan"]'))?.includes("开始单次整理"), "恢复后新建按钮文案应还原为开始单次整理");
 
     // 场景 4：触发连续 5 次失败熔断横幅 + 点击「重试失败项」完成全量整理
     const batchScanId = "scan-breaker-batch";
+    const breakerConfig = {
+      ...activeConfig,
+      configId: "cfg-breaker-manual",
+      autoOrganize: false,
+      organizeConcurrency: 1,
+    };
+    await scanStore.saveConfiguration(breakerConfig);
     await scanStore.createTask({
       taskId: batchScanId,
       scope,
-      configuration: activeConfig,
-      roots: activeConfig.sourceRoots,
+      configuration: breakerConfig,
+      roots: breakerConfig.sourceRoots,
       now: new Date().toISOString(),
     });
     const fakeScannerExecutor = createFileBackedFakeStorageExecutor(statePath);
@@ -387,9 +433,7 @@ async function main() {
       });
     }
 
-    // 设置整理并发为 1 并注入 10 次写入失败，触发连续 5 次熔断
-    const breakerConfig = { ...activeConfig, organizeConcurrency: 1 };
-    await scanStore.saveConfiguration(breakerConfig);
+    // 注入 10 次写入失败后单独执行熔断计划，避免与后台自动整理竞争后再通过界面触发重试
     const planInput = await orgStore.derivePlanInput(scope, batchScanId, {
       fileIds: Array.from({ length: 6 }, (_, idx) => `file-batch-${idx + 1}`),
       limit: 10,
@@ -398,7 +442,6 @@ async function main() {
     const orgStorage = createStorageOrganizationStorage(fakeScannerExecutor);
     const organizer = new LibraryOrganizer({ store: orgStore, storage: orgStorage });
     await organizer.plan({ ...planInput, operationKey: "e2e-breaker-plan" });
-    await orgStore.requestExecution(scope, batchScanId, "e2e-breaker-plan", new Date().toISOString());
 
     const stFault = readFakeState(statePath);
     stFault.failWritesRemaining = 10;
@@ -507,11 +550,187 @@ async function main() {
     await page.click('[data-testid="btn-toggle-live-refresh"]');
     await page.click('[data-testid="btn-toggle-live-refresh"]');
 
+    // 场景 7：待手动确认卡片与 S03E24 季/集号预填
+    const pendingTaskId = "scan-pending-ui";
+    const pendingFileId = "file-enterprise-s03e24";
+    const pendingFilePath = "Mediary Scout/TV/星际迷航：进取号 (2001) {tmdb-314}/Season 03/企业号.S03E024.mp4";
+    const pendingTs = new Date().toISOString();
+    await scanStore.createTask({
+      taskId: pendingTaskId,
+      scope,
+      configuration: breakerConfig,
+      roots: breakerConfig.sourceRoots,
+      now: pendingTs,
+    });
+    await scanStore.claimTask(scope, pendingTaskId, "pending-lease", pendingTs, new Date(Date.now() + 60_000).toISOString());
+    await pool.query(
+      `INSERT INTO library_scan_files(account_id,connected_storage_id,file_id,parent_directory_id,name,is_directory,size_bytes,path,modified_at)
+       VALUES($1,$2,$3,'dir-tv','企业号.S03E024.mp4',false,123456789,$4,$5)
+       ON CONFLICT (account_id,connected_storage_id,file_id) DO NOTHING`,
+      [ACCOUNT_ID, STORAGE_ID, pendingFileId, pendingFilePath, pendingTs],
+    );
+    await pool.query(
+      `INSERT INTO library_scan_task_files(account_id,connected_storage_id,task_id,file_id,parent_directory_id,name,is_directory,size_bytes,path,modified_at)
+       VALUES($1,$2,$3,$4,'dir-tv','企业号.S03E024.mp4',false,123456789,$5,$6)
+       ON CONFLICT (account_id,connected_storage_id,task_id,file_id) DO NOTHING`,
+      [ACCOUNT_ID, STORAGE_ID, pendingTaskId, pendingFileId, pendingFilePath, pendingTs],
+    );
+    await scanStore.finishTask({
+      scope,
+      taskId: pendingTaskId,
+      leaseId: "pending-lease",
+      status: "completed",
+      now: pendingTs,
+    });
+    await idStore.saveManualResult(scope, pendingTaskId, {
+      fileId: pendingFileId,
+      status: "pending",
+      reason: "待人工确认示例",
+      evidence: [
+        { kind: "tmdb_marker", value: "generic:314", source: "directory" },
+        { kind: "episode_code", value: "S03E24", source: "filename" },
+      ],
+      candidates: [{
+        tmdbId: 314,
+        mediaType: "tv",
+        title: "星际迷航：进取号",
+        originalTitle: "Star Trek: Enterprise",
+        year: 2001,
+        reason: "目录包含 tmdb-314 标记",
+      }],
+      mediaType: null,
+      tmdbId: null,
+      seasonNumber: null,
+      episodeCodes: [],
+      importStatus: "not_applicable",
+      manual: true,
+      updatedAt: pendingTs,
+    });
+
+    await page.click('[data-testid="btn-refresh-history"]');
+    await page.waitForSelector('[data-testid="tab-confirm-badge"]');
+    assert((await page.textContent('[data-testid="tab-confirm-badge"]'))?.trim() === "1", "待手动确认角标应显示为 1");
+
+    await page.click('[data-testid="tab-confirm"]');
+    await page.waitForSelector('[data-testid="confirm-panel"]');
+    await page.waitForSelector('[data-testid="btn-ai-reidentify"]');
+    assert((await page.locator(`[data-testid="storage-pill-${STORAGE_ID}"]`).count()) === 1, "切换到待确认卡片后顶部网盘栏仍应唯一");
+    await waitFor(
+      async () => (await page.textContent('[data-testid="confirm-panel"]'))?.includes("企业号.S03E024.mp4"),
+      { label: "待确认卡片加载目标文件名" },
+    );
+    const seasonInputValue = await page.locator('[data-testid="confirm-panel"] label:has-text("季号") input').inputValue();
+    const episodeInputValue = await page.locator('[data-testid="confirm-panel"] label:has-text("集号") input').inputValue();
+    assert(seasonInputValue === "3", `季号应自动预填为 3，实际为 ${seasonInputValue}`);
+    assert(episodeInputValue === "24", `集号应自动预填为 24，实际为 ${episodeInputValue}`);
+
+    await page.click('[data-testid="pending-filter-failed"]');
+    await page.click('[data-testid="pending-filter-all"]');
+    await page.click('[data-testid="pending-filter-pending"]');
+
+    // 场景 8：剧集补缺卡片与单季自动补缺开关持久化
+    await libraryStore.importExistingMedia({
+      accountId: ACCOUNT_ID,
+      connectedStorageId: STORAGE_ID,
+      title: {
+        id: "tmdb_tv_99001",
+        tmdbId: 99001,
+        type: "tv",
+        title: "演练剧集",
+        originalTitle: "DrillSeries",
+        year: 2025,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_tv_99001_s1",
+        mediaTitleId: "tmdb_tv_99001",
+        seasonNumber: 1,
+        status: "active",
+        qualityPreference: "",
+        storageDirectoryId: "dir-tv-99001",
+        totalEpisodes: 10,
+        latestAiredEpisode: 10,
+        latestAiredSource: "tmdb",
+      },
+      episodes: Array.from({ length: 10 }, (_, idx) => ({
+        trackedSeasonId: "tmdb_tv_99001_s1",
+        episodeCode: `S01E${String(idx + 1).padStart(2, "0")}`,
+        airDate: null,
+        title: `Episode ${idx + 1}`,
+        airStatus: "aired",
+        obtained: false,
+        metadataStatus: "confirmed",
+        verifiedFileIds: [],
+      })),
+      files: [{ fileId: "file-tv-99001-e01", parentDirectoryId: "dir-tv-99001", episodeCode: "S01E01" }],
+      directories: [
+        { directoryId: "dir-tv", parentDirectoryId: null },
+        { directoryId: "dir-tv-99001", parentDirectoryId: "dir-tv" },
+      ],
+      now: new Date().toISOString(),
+    });
+
+    await page.click('[data-testid="tab-missing"]');
+    await page.waitForSelector('[data-testid="missing-panel"]');
+    await page.waitForSelector('[data-testid="missing-row-tmdb_tv_99001_s1"]');
+    const missingRowText = await page.textContent('[data-testid="missing-row-tmdb_tv_99001_s1"]');
+    assert(missingRowText?.includes("缺 9 集") && missingRowText?.includes("S01E02"), `剧集补缺行应展示缺集数量与集号芯片，实际为：${missingRowText}`);
+
+    await page.click('[data-testid="toggle-missing-auto-tmdb_tv_99001_s1"]');
+    await waitFor(
+      async () => (await page.textContent('[data-testid="missing-panel"]'))?.includes("已开启「演练剧集 第 1 季」自动补缺"),
+      { label: "自动补缺开启成功提示" },
+    );
+    await page.click('[data-testid="missing-filter-auto"]');
+    await page.waitForSelector('[data-testid="missing-row-tmdb_tv_99001_s1"]');
+    await page.reload();
+    await page.click('[data-testid="tab-missing"]');
+    await page.waitForSelector('[data-testid="toggle-missing-auto-tmdb_tv_99001_s1"]');
+    assert(await page.isChecked('[data-testid="toggle-missing-auto-tmdb_tv_99001_s1"]'), "刷新页面后自动补缺开关状态应保持勾选");
+
+    // 场景 9：库整理结果汇总通知与「一键已读」
+    await waitFor(
+      async () => {
+        const res = await pool.query(
+          "SELECT id, payload->>'body' AS body FROM notifications WHERE id LIKE 'lib_org_scan-breaker-batch%'",
+        );
+        return res.rows.some((row) => String(row.body ?? "").includes("共处理 6 个文件：成功 6 个，失败 0 个"));
+      },
+      { timeoutMs: 15_000, intervalMs: 300, label: "库整理完成汇总通知写入数据库" },
+    );
+
+    await page.goto(`${BASE_URL}/notifications`);
+    await page.waitForSelector('[data-testid="btn-mark-all-read"]');
+    await waitFor(
+      async () => (await page.textContent("body"))?.includes("共处理 6 个文件：成功 6 个，失败 0 个"),
+      { label: "通知中心展示库整理处理数量统计" },
+    );
+    await waitFor(
+      async () => (await page.locator("[data-created-at].is-new").count()) >= 1 && (await page.locator('[data-testid="notifications-unread-badge"]').count()) >= 1,
+      { label: "通知卡片呈现未读 NEW 标记与侧栏未读角标" },
+    );
+
+    await page.click('[data-testid="btn-mark-all-read"]');
+    await page.waitForSelector('[data-testid="mark-all-read-status"]');
+    await waitFor(
+      async () => (await page.locator("[data-created-at].is-new").count()) === 0 && (await page.locator('[data-testid="notifications-unread-badge"]').count()) === 0,
+      { label: "一键已读后立即清除所有 NEW 标记与未读红点" },
+    );
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="btn-mark-all-read"]');
+    await waitFor(
+      async () => (await page.textContent("body"))?.includes("共处理 6 个文件：成功 6 个，失败 0 个"),
+      { label: "刷新后通知列表重新加载完成" },
+    );
+    assert((await page.locator("[data-created-at].is-new").count()) === 0, "刷新后通知页不应再恢复 NEW 未读标记");
+    assert((await page.locator('[data-testid="notifications-unread-badge"]').count()) === 0, "刷新后侧边栏未读角标应保持清零状态");
+
     assert(consoleErrors.length === 0, `浏览器存在控制台报错: ${consoleErrors.join(" | ")}`);
     assert(pageErrors.length === 0, `浏览器存在未捕获异常: ${pageErrors.join(" | ")}`);
-    assert(serverErrors.length === 0, `服务端出现 5xx 响应: ${serverErrors.join(" | ")}`);
+    assert(serverErrors.length === 0, `服务端出现 4xx/5xx 响应: ${serverErrors.join(" | ")}`);
 
-    console.log("[E2E] 5/6 全部 6 大交互场景、无头按钮与真库状态断言通过！");
+    console.log("[E2E] 5/6 全部 9 大交互场景、无头按钮与真库状态断言通过！");
   } catch (error) {
     if (pool) {
       const safeQuery = async (sql) => {
@@ -525,10 +744,22 @@ async function main() {
       const idx = await safeQuery("SELECT * FROM library_organized_index");
       const plans = await safeQuery("SELECT * FROM library_organization_plans ORDER BY updated_at DESC LIMIT 5");
       const ops = await safeQuery("SELECT * FROM library_organization_operations ORDER BY updated_at DESC LIMIT 8");
+      const scans = await safeQuery("SELECT task_id, config_id, status, updated_at FROM library_scan_tasks ORDER BY updated_at DESC LIMIT 6");
+      const idJobs = await safeQuery("SELECT task_id, status, updated_at FROM library_identification_jobs ORDER BY updated_at DESC LIMIT 6");
+      const autoTasks = await safeQuery("SELECT task_id, status, updated_at FROM library_auto_organization_tasks ORDER BY updated_at DESC LIMIT 6");
+      console.error("[E2E-DEBUG] scans=", JSON.stringify(scans.rows));
+      console.error("[E2E-DEBUG] idJobs=", JSON.stringify(idJobs.rows));
+      console.error("[E2E-DEBUG] autoTasks=", JSON.stringify(autoTasks.rows));
       console.error("[E2E-DEBUG] index=", JSON.stringify(idx.rows));
       console.error("[E2E-DEBUG] plans=", JSON.stringify(plans.rows));
       console.error("[E2E-DEBUG] ops=", JSON.stringify(ops.rows));
     }
+    try {
+      const topBarText = await page?.locator('[data-testid="btn-start-scan"]').innerText().catch(() => "");
+      const stopTopCount = await page?.locator('[data-testid="btn-stop-organize-top"]').count().catch(() => -1);
+      const stopHistCount = await page?.locator('[data-testid="btn-stop-organize-history"]').count().catch(() => -1);
+      console.error("[E2E-DEBUG] uiButtons=", JSON.stringify({ topBarText, stopTopCount, stopHistCount }));
+    } catch { /* ignore */ }
     try {
       const driftText = await page?.locator('[data-testid="drift-panel"]').innerText().catch(() => "");
       console.error("[E2E-DEBUG] driftPanel=", JSON.stringify(driftText));
@@ -536,6 +767,9 @@ async function main() {
     try {
       console.error("[E2E-DEBUG] fakeFile=", JSON.stringify(readFileSync(statePath, "utf8")));
     } catch { /* ignore */ }
+    if (serverLogs.length > 0) {
+      console.error("[E2E-DEBUG] serverLogsTail=", serverLogs.slice(-40).join(""));
+    }
     throw error;
   } finally {
     console.log("[E2E] 6/6 清理临时进程、假盘文件与 WSL Docker 容器...");
@@ -545,6 +779,7 @@ async function main() {
     await adminPool?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => undefined);
     await adminPool?.end().catch(() => undefined);
     await runCmd("wsl", ["-e", "bash", "-lc", `docker rm -f ${PG_CONTAINER} 2>/dev/null || true`]).catch(() => undefined);
+    await killProcessTree(wslKeepAlive?.pid);
     rmSync(workDir, { recursive: true, force: true });
   }
 }

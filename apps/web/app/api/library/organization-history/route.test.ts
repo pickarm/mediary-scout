@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   listFailedPlans: vi.fn(),
   requestExecution: vi.fn(),
   getOrgService: vi.fn(),
+  getActiveWork: vi.fn(),
   stopOrgForStorage: vi.fn(),
   wakeOrgWorker: vi.fn(),
 }));
@@ -33,6 +34,7 @@ vi.mock("../../../../lib/library-organization-runtime", async (importOriginal) =
   return {
     ...actual,
     getLibraryOrganizationService: mocks.getOrgService,
+    getStorageActiveOrganizationWork: mocks.getActiveWork,
     stopLibraryOrganizationForStorage: mocks.stopOrgForStorage,
   };
 });
@@ -97,21 +99,23 @@ describe("organization history API", () => {
       totalPages: 3,
       counts: { all: 42, running: 1, planned: 2, verified: 38, failed: 1 },
     });
-    mocks.query
-      .mockResolvedValueOnce({
-        rows: [
-          {
-            task_id: "scan-1",
-            config_id: "cfg-1",
-            status: "running",
-            directories_done: 1,
-            directories_discovered: 3,
-            files_discovered: 15,
-            updated_at: "2026-11-27T12:00:00.000Z",
-          },
-        ],
-      })
-      .mockResolvedValueOnce({ rows: [{ active_count: "2" }] });
+    mocks.getActiveWork.mockResolvedValueOnce({
+      hasActiveWork: true,
+      stage: "scanning",
+      latestScanTask: {
+        taskId: "scan-1",
+        configId: "cfg-1",
+        status: "running",
+        directoriesDone: 1,
+        directoriesDiscovered: 3,
+        filesDiscovered: 15,
+        updatedAt: "2026-11-27T12:00:00.000Z",
+      },
+      activePlanCount: 2,
+      activeIdentificationCount: 0,
+      activeAutoTaskCount: 0,
+      pendingConfirmCount: 4,
+    });
 
     const response = await GET(new NextRequest("https://app.example/api/library/organization-history?storageId=storage-a&page=2&pageSize=20&status=verified"));
     expect(response.status).toBe(200);
@@ -126,7 +130,9 @@ describe("organization history API", () => {
       counts: { all: 42, running: 1, planned: 2, verified: 38, failed: 1 },
       activeSummary: {
         hasActiveWork: true,
+        stage: "scanning",
         activePlanCount: 2,
+        pendingConfirmCount: 4,
         latestScanTask: { taskId: "scan-1", status: "running", directoriesDone: 1, directoriesDiscovered: 3, filesDiscovered: 15 },
       },
     });
@@ -185,9 +191,15 @@ describe("organization history API", () => {
       totalPages: 1,
       counts: { all: 8, running: 0, planned: 3, verified: 0, failed: 5 },
     });
-    mocks.query
-      .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [{ active_count: "0" }] });
+    mocks.getActiveWork.mockResolvedValueOnce({
+      hasActiveWork: false,
+      stage: "idle",
+      latestScanTask: null,
+      activePlanCount: 0,
+      activeIdentificationCount: 0,
+      activeAutoTaskCount: 0,
+      pendingConfirmCount: 0,
+    });
     mocks.getLatestHaltState.mockResolvedValueOnce({
       taskId: "scan-1",
       operationKey: "org-1",

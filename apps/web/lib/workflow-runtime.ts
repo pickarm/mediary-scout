@@ -35,6 +35,7 @@ import {
   isBlankEnvValue,
   llmConfigError,
   resolveRuntimeSelectionPreference,
+  buildNotifyMessage,
   formatDailyDigestPushText,
   scheduledDigestItems,
   getTrackedSeasonStatusView,
@@ -151,6 +152,7 @@ import {
 import { isDemoMode } from "./demo-mode";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
 import { DEFAULT_AUTO_UPDATE_TIME, isAutoUpdateTime, shouldAutoUpdate } from "./auto-update-schedule";
+import { sendMessagingNotifications } from "./messaging/proactive-notify";
 
 /** Checked by the workflow package right before each claim or patrol reservation, not
  *  only at entry: the updater can take the hold while a tick is still setting up. */
@@ -2378,6 +2380,21 @@ async function pushNotificationsSince(
             `[media-track] push for ${notification.id} failed: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+        try {
+          const imPayload = notification.report
+            ? buildNotifyMessage(notification.report, { ...(sourceLabel ? { sourceLabel } : {}) })
+            : { title: notification.title, text: notification.body };
+          await sendMessagingNotifications({
+            accountId,
+            title: imPayload.title,
+            text: imPayload.text,
+            ...(imPayload.url ? { url: imPayload.url } : {}),
+          });
+        } catch (error) {
+          console.error(
+            `[media-track] IM notify for ${notification.id} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
 
       if (scheduled.length > 0) {
@@ -2395,6 +2412,17 @@ async function pushNotificationsSince(
         } catch (error) {
           console.error(
             `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+        try {
+          await sendMessagingNotifications({
+            accountId,
+            title: digest.title,
+            text: digest.body,
+          });
+        } catch (error) {
+          console.error(
+            `[media-track] IM digest notify failed: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
       }

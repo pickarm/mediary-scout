@@ -253,6 +253,14 @@ describe.skipIf(!adminUrl)("library organized index and drift lifecycle (Postgre
       const drifts5 = await indexStore.listDrifts(scope, { status: "drifted", page: 1, pageSize: 10 });
       expect(drifts5.items[0]?.driftReason).toBe("命名模板已更新");
 
+      // 5b. 较旧扫描 (scan-2) 晚于较新扫描 (scan-5) 到达调和时，不得回滚覆盖 observedTaskId / observedName / driftReason
+      const staleRec = await indexStore.reconcileScanTask({ scope, taskId: "scan-2", now: "2026-11-28T00:03:30.000Z" });
+      expect(staleRec).toEqual({ cleanSkipped: 0, drifted: 0, ignored: 0, removed: 0, indexedTotal: 1 });
+      const driftsAfterStale = await indexStore.listDrifts(scope, { status: "drifted", page: 1, pageSize: 10 });
+      expect(driftsAfterStale.items[0]?.observedTaskId).toBe("scan-5");
+      expect(driftsAfterStale.items[0]?.observedName).toBe("沙丘_第三次修改.mkv");
+      expect(driftsAfterStale.items[0]?.driftReason).toBe("命名模板已更新");
+
       // 6. 网盘文件删除后完成扫库 -> 索引自动清理
       currentFileName = null;
       const sum6 = await runScan("scan-6", updatedCfg);

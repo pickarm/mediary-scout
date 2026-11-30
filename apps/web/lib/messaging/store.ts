@@ -278,6 +278,27 @@ export class PostgresMessagingStore {
     return result.rows[0]?.reply_token ?? null;
   }
 
+  /** 读取当前账号在某条消息机器人连接上最近一次本人会话标识与微信 context_token，供主动通知推送使用。 */
+  async loadLatestOwnerConversation(
+    accountId: string,
+    connectionId: string,
+    requireReplyToken = false,
+  ): Promise<{ conversationId: string; replyToken: string | null } | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<{ conversation_id: string; reply_token: string | null }>(
+      `SELECT conversation_id, reply_token
+       FROM messaging_jobs
+       WHERE account_id = $1
+         AND connection_id = $2
+         AND ($3::boolean = false OR reply_token IS NOT NULL)
+       ORDER BY received_seq DESC
+       LIMIT 1`,
+      [accountId, connectionId, requireReplyToken],
+    );
+    const row = result.rows[0];
+    return row ? { conversationId: row.conversation_id, replyToken: row.reply_token } : null;
+  }
+
   async expirePending(
     accountId: string,
     connectionId: string,

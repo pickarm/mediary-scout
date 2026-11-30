@@ -367,10 +367,18 @@ export function createFeishuTransport(
         return;
       }
 
+      const receiveId = reply.conversationId.trim();
+      const receiveIdType = receiveId.startsWith("ou_")
+        ? "open_id"
+        : receiveId.startsWith("on_")
+          ? "union_id"
+          : receiveId.startsWith("oc_")
+            ? "chat_id"
+            : "user_id";
       const response = await client.im.message.create({
-        params: { receive_id_type: "chat_id" },
+        params: { receive_id_type: receiveIdType },
         data: {
-          receive_id: reply.conversationId,
+          receive_id: receiveId,
           ...data,
         },
       });

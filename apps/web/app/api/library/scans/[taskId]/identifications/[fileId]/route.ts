@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import { IdentificationConflictError, IdentificationInputError, IdentificationStoreScopeError, ScanScopeError, ScanStorageScopeError, ScanStoreInputError, LibraryImportConflictError, LibraryStorageScopeError } from "@media-track/workflow/library";
 import { apiErrorResponse, LibraryApiError, libraryAccount, readJson, requireString } from "../../../../../../../lib/library-api";
+import { wakeLibraryAutoOrganizationWorker } from "../../../../../../../lib/library-auto-organization-worker";
 import { getLibraryIdentificationService } from "../../../../../../../lib/library-identification-runtime";
 
 type RouteContext = { params: Promise<{ taskId: string; fileId: string }> };
@@ -35,6 +36,7 @@ export async function POST(request: NextRequest, context: RouteContext): Promise
       ...(body.seasonNumber === undefined ? {} : { seasonNumber: body.seasonNumber as number }),
       ...(body.episodeNumbers === undefined ? {} : { episodeNumbers: body.episodeNumbers as number[] }),
     });
+    wakeLibraryAutoOrganizationWorker();
     return Response.json(result);
   } catch (error) { return mapError(error); }
 }

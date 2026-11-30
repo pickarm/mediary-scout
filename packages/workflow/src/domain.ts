@@ -366,7 +366,9 @@ export interface NotificationEvent {
   /** Absent on legacy/foreign-work events; generators set it going forward. */
   trigger?: NotificationTrigger;
   report?: NotificationReport;
-  /** Connected storage ID of the workflow run that generated this notification (populated on read). */
+  /** Account ID for standalone system notifications persisted outside workflow_runs. */
+  accountId?: string | null;
+  /** Connected storage ID of the workflow run or standalone task that generated this notification. */
   connectedStorageId?: string | null;
 }
 

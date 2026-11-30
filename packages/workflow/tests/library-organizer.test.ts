@@ -146,7 +146,7 @@ describe("safe library organizer", () => {
     const store = new MemoryStore(); const storage = new MemoryStorage();
     storage.items.set("v1",{fileId:"v1",parentId:"src",name:"raw.mkv",isDirectory:false});
     storage.moveEffect = "timeout-after-success";
-    const organizer = new LibraryOrganizer({store,storage,idFactory:() => "stable",now:() => "2026-11-14T00:00:00.000Z"});
+    const organizer = new LibraryOrganizer({sleep:async()=>{},store,storage,idFactory:() => "stable",now:() => "2026-11-14T00:00:00.000Z"});
     await organizer.plan(input([confirmed("v1","src","raw.mkv")]));
     const result = await organizer.execute(scope,"task","organize-1");
     expect(result.plan.operations[0]?.status).toBe("verified");
@@ -157,7 +157,7 @@ describe("safe library organizer", () => {
     const store = new MemoryStore(); const storage = new MemoryStorage();
     storage.items.set("v1",{fileId:"v1",parentId:"src",name:"raw.mkv",isDirectory:false});
     storage.moveEffect = "timeout-before-success";
-    const organizer = new LibraryOrganizer({store,storage,idFactory:() => "stable"});
+    const organizer = new LibraryOrganizer({sleep:async()=>{},store,storage,idFactory:() => "stable"});
     await organizer.plan(input([confirmed("v1","src","raw.mkv")]));
     const result = await organizer.execute(scope,"task","organize-1");
     expect(result.plan.operations[0]?.status).toBe("failed");
@@ -167,10 +167,50 @@ describe("safe library organizer", () => {
     const store = new MemoryStore(); const storage = new MemoryStorage();
     storage.items.set("v1",{fileId:"v1",parentId:"src",name:"raw.mkv",isDirectory:false});
     storage.moveEffect = "lie";
-    const organizer = new LibraryOrganizer({store,storage,idFactory:() => "stable"});
+    const organizer = new LibraryOrganizer({sleep:async()=>{},store,storage,idFactory:() => "stable"});
     await organizer.plan(input([confirmed("v1","src","raw.mkv")]));
     const result = await organizer.execute(scope,"task","organize-1");
     expect(result.plan.operations[0]?.status).toBe("failed");
+  });
+
+  it("retries eventually-consistent readback after creating a directory and after moving a file", async () => {
+    const store = new MemoryStore();
+    class LaggyStorage extends MemoryStorage {
+      hiddenListings = 2;
+      transientDuplicateReads = 1;
+      override async list(parentId:string) {
+        const listed = await super.list(parentId);
+        if (this.hiddenListings > 0 && listed.some((item) => item.isDirectory)) { this.hiddenListings -= 1; return listed.filter((item) => !item.isDirectory); }
+        return listed;
+      }
+      override async read(fileId:string, parents:readonly string[]) {
+        if (this.transientDuplicateReads > 0 && [...this.items.values()].some((item) => item.fileId === fileId && item.parentId !== "src")) {
+          this.transientDuplicateReads -= 1;
+          throw new Error("按已知父目录回读到重复provider ID，无法确定文件位置");
+        }
+        return super.read(fileId, parents);
+      }
+    }
+    const storage = new LaggyStorage();
+    storage.items.set("v1",{fileId:"v1",parentId:"src",name:"raw.mkv",isDirectory:false});
+    const sleeps: number[] = [];
+    const organizer = new LibraryOrganizer({sleep:async (ms:number) => { sleeps.push(ms); },store,storage,idFactory:() => "lag"});
+    await organizer.plan(input([confirmed("v1","src","raw.mkv")]));
+    const result = await organizer.execute(scope,"task","organize-1");
+    expect(result.plan.operations[0]?.status).toBe("verified");
+    expect(sleeps.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("still fails after the bounded readback retries are exhausted", async () => {
+    const store = new MemoryStore(); const storage = new MemoryStorage();
+    storage.items.set("v1",{fileId:"v1",parentId:"src",name:"raw.mkv",isDirectory:false});
+    storage.moveEffect = "lie";
+    const sleeps: number[] = [];
+    const organizer = new LibraryOrganizer({sleep:async (ms:number) => { sleeps.push(ms); },readbackRetryDelaysMs:[1,2],store,storage,idFactory:() => "exhaust"});
+    await organizer.plan(input([confirmed("v1","src","raw.mkv")]));
+    const result = await organizer.execute(scope,"task","organize-1");
+    expect(result.plan.operations[0]?.status).toBe("failed");
+    expect(sleeps).toEqual([1,2]);
   });
 
   it("checks the real GuangYa adapter listing after the client reports a move", async () => {
@@ -189,7 +229,7 @@ describe("safe library organizer", () => {
       async renameFile() {},
       moveFiles,
     };
-    const organizer = new LibraryOrganizer({store,storage:createGuangYaOrganizationStorage(client),idFactory:() => "lease"});
+    const organizer = new LibraryOrganizer({sleep:async()=>{},store,storage:createGuangYaOrganizationStorage(client),idFactory:() => "lease"});
     await organizer.plan(input([confirmed("v1","src","raw.mkv")]));
     const result = await organizer.execute(scope,"task","organize-1");
     expect(moveFiles).toHaveBeenCalledWith(["v1"],"dir-1");
@@ -202,7 +242,7 @@ describe("safe library organizer", () => {
     await store.createOrGet({plan:buildOrganizationPlan(input([confirmed("v1","src","raw.mkv")]),() => "op"),operationKey:"organize-1"});
     store.planValue!.operations[0]!.status = "running";
     const move = vi.spyOn(storage,"move");
-    const organizer = new LibraryOrganizer({store,storage,idFactory:() => "lease"});
+    const organizer = new LibraryOrganizer({sleep:async()=>{},store,storage,idFactory:() => "lease"});
     const result = await organizer.resume(scope,"task","organize-1");
     expect(result.plan.operations[0]?.status).toBe("verified");
     expect(move).not.toHaveBeenCalled();
@@ -213,7 +253,7 @@ describe("safe library organizer", () => {
     const create = store.createOrGet.bind(store);
     const gate = new Promise<void>((resolve) => setTimeout(resolve,10));
     vi.spyOn(store,"createOrGet").mockImplementation(async (args) => { await gate; return create(args); });
-    const organizer = new LibraryOrganizer({store,storage,idFactory:() => "op"});
+    const organizer = new LibraryOrganizer({sleep:async()=>{},store,storage,idFactory:() => "op"});
     const args = input([confirmed("v1","src","raw.mkv")]);
     const [a,b] = await Promise.all([organizer.plan(args),organizer.plan(args)]);
     expect(a.operations.map(({operationId}) => operationId)).toEqual(b.operations.map(({operationId}) => operationId));
@@ -269,7 +309,7 @@ describe("safe library organizer", () => {
       confirmed("v2", "src", "Ep2.mkv"),
       confirmed("v3", "src", "Ep3.mkv"),
     ];
-    const organizer = new LibraryOrganizer({ store, storage, idFactory: () => "lease-concurrent" });
+    const organizer = new LibraryOrganizer({ sleep: async () => {}, store, storage, idFactory: () => "lease-concurrent" });
     await organizer.plan({
       ...input(files),
       templates: { movieFile: "{originalName}{ext}" },
@@ -300,7 +340,7 @@ describe("safe library organizer", () => {
     });
 
     const files = Array.from({ length: 7 }, (_, i) => confirmed(`f${i + 1}`, "src", `Ep${i + 1}.mkv`));
-    const organizer = new LibraryOrganizer({ store, storage, idFactory: () => "lease-breaker" });
+    const organizer = new LibraryOrganizer({ sleep: async () => {}, store, storage, idFactory: () => "lease-breaker" });
     await organizer.plan({
       ...input(files),
       templates: { movieFile: "{originalName}{ext}" },

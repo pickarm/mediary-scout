@@ -1,67 +1,78 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { isDemoModeClient } from "../lib/demo-mode";
 import { DEMO_ACQUIRED_EVENT, demoSessionNotifications, listDemoAcquisitions } from "../lib/demo-session";
-import { getLastSeen } from "../lib/notifications-seen";
+import { getLastSeen, maxIsoTimestamp, NOTIFICATIONS_SEEN_EVENT } from "../lib/notifications-seen";
 
-/** Unread count on the 通知 nav: notifications newer than this browser's last-seen
- *  watermark. Clears when the 通知 page is opened (which advances the watermark).
- *  In demo mode, this session's acquisitions are client-only (no DB row), so they
- *  are counted too — by the same last-seen diff (their cards carry data-created-at,
- *  so opening 通知 advances the watermark past them and clears the badge). */
 export function NotificationsNavBadge({ storageId }: { storageId?: string | undefined }) {
-  const [count, setCount] = useState(0);
+  const [createdAts, setCreatedAts] = useState<string[]>([]);
+  const [serverLastSeen, setServerLastSeen] = useState("");
+  const [clientSeenRevision, setClientSeenRevision] = useState(0);
   const [demoUnread, setDemoUnread] = useState(0);
+
+  const poll = useCallback(async () => {
+    try {
+      const url = storageId
+        ? `/api/notifications/meta?w=${encodeURIComponent(storageId)}`
+        : "/api/notifications/meta";
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as { createdAts?: string[]; lastSeen?: string };
+      setCreatedAts(data.createdAts ?? []);
+      setServerLastSeen(data.lastSeen ?? "");
+    } catch {
+      // transient
+    }
+  }, [storageId]);
 
   useEffect(() => {
     let alive = true;
-    const poll = async () => {
-      try {
-        const url = storageId
-          ? `/api/notifications/meta?w=${encodeURIComponent(storageId)}`
-          : "/api/notifications/meta";
-        const res = await fetch(url, { cache: "no-store" });
-        if (!res.ok) return;
-        const data = (await res.json()) as { createdAts?: string[] };
-        const lastSeen = getLastSeen();
-        const unread = (data.createdAts ?? []).filter((createdAt) => createdAt > lastSeen).length;
-        if (alive) setCount(unread);
-      } catch {
-        // transient
-      }
+    const runPoll = () => {
+      if (alive) void poll();
     };
-    void poll();
-    const id = setInterval(() => void poll(), 8000);
+    const onSeen = () => {
+      setClientSeenRevision((v) => v + 1);
+      if (alive) void poll();
+    };
+    runPoll();
+    const id = setInterval(runPoll, 8000);
+    window.addEventListener(NOTIFICATIONS_SEEN_EVENT, onSeen);
     return () => {
       alive = false;
       clearInterval(id);
+      window.removeEventListener(NOTIFICATIONS_SEEN_EVENT, onSeen);
     };
-  }, [storageId]);
+  }, [poll]);
 
   useEffect(() => {
     if (!isDemoModeClient()) {
       return;
     }
     const recompute = () => {
-      const lastSeen = getLastSeen();
+      const effectiveSeen = maxIsoTimestamp(getLastSeen(), serverLastSeen);
       const unread = demoSessionNotifications(listDemoAcquisitions()).filter(
-        (n) => n.createdAt > lastSeen,
+        (n) => n.createdAt > effectiveSeen,
       ).length;
       setDemoUnread(unread);
     };
     recompute();
     const id = window.setInterval(recompute, 2000);
     window.addEventListener(DEMO_ACQUIRED_EVENT, recompute);
+    window.addEventListener(NOTIFICATIONS_SEEN_EVENT, recompute);
     return () => {
       window.clearInterval(id);
       window.removeEventListener(DEMO_ACQUIRED_EVENT, recompute);
+      window.removeEventListener(NOTIFICATIONS_SEEN_EVENT, recompute);
     };
-  }, []);
+  }, [serverLastSeen]);
 
+  void clientSeenRevision;
+  const effectiveLastSeen = maxIsoTimestamp(getLastSeen(), serverLastSeen);
+  const count = createdAts.filter((createdAt) => createdAt > effectiveLastSeen).length;
   const total = count + demoUnread;
   if (total === 0) {
     return null;
   }
-  return <span className="nav-badge nav-badge-alert">{total}</span>;
+  return <span className="nav-badge nav-badge-alert" data-testid="notifications-unread-badge">{total}</span>;
 }

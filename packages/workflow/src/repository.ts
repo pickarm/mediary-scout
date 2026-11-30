@@ -384,6 +384,12 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
    * lightweight repository fakes; absence must fail open (keep the notification).
    */
   hasSeasonCompletionNotification?(trackedSeasonId: string, accountId: string): Promise<boolean>;
+  /** 幂等写入不依赖 workflow_runs 的系统通知（例如库整理完成/停止结果），已存在相同 id 时返回 false。 */
+  appendStandaloneNotification?(input: {
+    accountId: string;
+    connectedStorageId?: string | null;
+    notification: NotificationEvent;
+  }): Promise<boolean>;
   /** Most-recent-first notification feed for the (account, storage) scope. */
   listNotifications(input?: {
     limit?: number;
@@ -502,6 +508,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly rejectedResources: RejectedResource[] = [];
   private readonly episodeSources = new Map<string, EpisodeSource>();
   private readonly driveSpaceCache = new Map<string, DriveSpaceCacheEntry>();
+  private readonly standaloneNotifications = new Map<string, { accountId: string; connectedStorageId: string | null; notification: NotificationEvent }>();
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
 
   async getSetting(key: string): Promise<string | null> {
@@ -1756,6 +1763,31 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     );
   }
 
+  async appendStandaloneNotification(input: {
+    accountId: string;
+    connectedStorageId?: string | null;
+    notification: NotificationEvent;
+  }): Promise<boolean> {
+    if (this.standaloneNotifications.has(input.notification.id)) {
+      return false;
+    }
+    const scope = normalizeScope({
+      accountId: input.accountId,
+      connectedStorageId: input.connectedStorageId ?? null,
+    });
+    const stored: NotificationEvent = {
+      ...cloneWorkflowValue(input.notification),
+      accountId: scope.accountId,
+      ...(scope.connectedStorageId !== null ? { connectedStorageId: scope.connectedStorageId } : {}),
+    };
+    this.standaloneNotifications.set(stored.id, {
+      accountId: scope.accountId,
+      connectedStorageId: scope.connectedStorageId,
+      notification: stored,
+    });
+    return true;
+  }
+
   async listNotifications(input?: {
     limit?: number;
     accountId?: string;
@@ -1768,7 +1800,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         : { accountId: input.accountId, connectedStorageId: input.connectedStorageId ?? null },
     );
     const since = input?.since;
-    const all = [...this.workflowRuns.values()]
+    const fromRuns = [...this.workflowRuns.values()]
       .filter((snapshot) => scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId))
       .flatMap((snapshot) =>
         snapshot.notifications.map((notification) => ({
@@ -1779,7 +1811,11 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
             ? { connectedStorageId: snapshot.connectedStorageId }
             : {}),
         })),
-      )
+      );
+    const fromStandalone = [...this.standaloneNotifications.values()]
+      .filter((entry) => scopeMatches(scope, entry.accountId, entry.connectedStorageId))
+      .map((entry) => cloneWorkflowValue(entry.notification));
+    const all = [...fromRuns, ...fromStandalone]
       .filter((notification) => isUserVisibleNotificationKind(notification.kind))
       .filter((notification) => since === undefined || notification.createdAt >= since);
     all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
@@ -1791,14 +1827,19 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     since?: string;
   }): Promise<Array<{ accountId: string; connectedStorageId: string | null; notification: NotificationEvent }>> {
     const since = input?.since;
-    const all = [...this.workflowRuns.values()]
-      .flatMap((snapshot) =>
-        snapshot.notifications.map((notification) => ({
-          accountId: snapshot.accountId ?? DEFAULT_ACCOUNT_ID,
-          connectedStorageId: snapshot.connectedStorageId ?? null,
-          notification: { ...notification },
-        })),
-      )
+    const fromRuns = [...this.workflowRuns.values()].flatMap((snapshot) =>
+      snapshot.notifications.map((notification) => ({
+        accountId: snapshot.accountId ?? DEFAULT_ACCOUNT_ID,
+        connectedStorageId: snapshot.connectedStorageId ?? null,
+        notification: { ...notification },
+      })),
+    );
+    const fromStandalone = [...this.standaloneNotifications.values()].map((entry) => ({
+      accountId: entry.accountId,
+      connectedStorageId: entry.connectedStorageId,
+      notification: cloneWorkflowValue(entry.notification),
+    }));
+    const all = [...fromRuns, ...fromStandalone]
       .filter((entry) => isUserVisibleNotificationKind(entry.notification.kind))
       .filter((entry) => since === undefined || entry.notification.createdAt >= since);
     all.sort((left, right) => right.notification.createdAt.localeCompare(left.notification.createdAt));

@@ -307,6 +307,47 @@ describe("library identification", () => {
     expect(result.title).toBeUndefined();
   });
 
+  describe("abbreviated file titles under a full-title folder (企业号 / 星际迷航：进取号)", () => {
+    const enterprise: IdentityCandidate = { tmdbId: 314, mediaType: "tv", title: "星际迷航：进取号", originalTitle: "Star Trek: Enterprise", year: 2001, reason: "TMDB" };
+    const enterpriseDetail = () => detail(enterprise, { seasons: [{ seasonNumber: 3, episodeCount: 24 }] });
+    const ancestors = (folder: string) => ["Season 03", folder, "TV", "Mediary Scout"];
+    const file = () => ({ ...facts("企业号.S03E024.mp4", "Mediary Scout/TV/folder/Season 03") });
+
+    it("looks up an explicit {tmdb-314} marker by ID even when the filename alias is not a TMDB title", async () => {
+      const tmdb = provider({ candidates: [], getTitle: (id) => { if (id !== 314) throw new Error("unknown"); return enterpriseDetail(); } });
+      const result = await identifyScanFile({ file: file(), parentDirectoryName: "Season 03", ancestorDirectoryNames: ancestors("星际迷航：进取号 (2001) {tmdb-314}"), mediaKind: "tv" }, { tmdb });
+      expect(result.status).toBe("confirmed");
+      expect(result.title?.tmdbId).toBe(314);
+      expect(result.existingMediaFiles.map((entry) => entry.episodeCode)).toEqual(["S03E24"]);
+    });
+
+    it("prefers the folder title plus year instead of requiring the abbreviated filename to match too", async () => {
+      const tmdb = provider({ candidates: [enterprise], getTitle: () => enterpriseDetail() });
+      const result = await identifyScanFile({ file: file(), parentDirectoryName: "Season 03", ancestorDirectoryNames: ancestors("星际迷航：进取号 (2001)"), mediaKind: "tv" }, { tmdb });
+      expect(result.status).toBe("confirmed");
+      expect(result.title?.tmdbId).toBe(314);
+    });
+
+    it("auto-confirms an AI suggestion only after real TMDB details and year agree, and records ai_confirmed", async () => {
+      const tmdb = provider({ candidates: [], getTitle: (id) => { if (id !== 314) throw new Error("unknown"); return enterpriseDetail(); } });
+      (tmdb.search as ReturnType<typeof vi.fn>).mockImplementation(async (query: string) => (query === "Star Trek: Enterprise" ? [enterprise] : []));
+      const suggester = vi.fn(async () => ({ title: "Star Trek: Enterprise", tmdbId: 314, year: 2001, mediaType: "tv" as const }));
+      const result = await identifyScanFile({ file: facts("mystery.S03E24.mp4", "Season 03"), parentDirectoryName: "Season 03", ancestorDirectoryNames: ["Season 03", "未知名字 (2001)"], mediaKind: "tv" }, { tmdb, suggester });
+      expect(suggester).toHaveBeenCalledWith(expect.objectContaining({ path: expect.stringContaining("mystery.S03E24.mp4"), ancestorDirectoryNames: expect.arrayContaining(["未知名字 (2001)"]) }));
+      expect(result.status).toBe("confirmed");
+      expect(result.evidence.some((entry) => entry.kind === "ai_confirmed")).toBe(true);
+    });
+
+    it("keeps an AI recommendation as the first manual candidate when its year contradicts the evidence", async () => {
+      const tmdb = provider({ candidates: [], getTitle: (id) => { if (id !== 314) throw new Error("unknown"); return enterpriseDetail(); } });
+      const result = await identifyScanFile({ file: facts("mystery.S03E24.mp4", "Season 03"), parentDirectoryName: "Season 03", ancestorDirectoryNames: ["Season 03", "未知名字 (2001)"], mediaKind: "tv" }, {
+        tmdb, suggester: async () => ({ title: "Star Trek: Enterprise", tmdbId: 314, year: 1999, mediaType: "tv" as const }),
+      });
+      expect(result.status).toBe("pending");
+      expect(result.candidates[0]?.tmdbId).toBe(314);
+    });
+  });
+
   it("detects existing-title and marker ID conflicts", async () => {
     const existing: MediaTitle = { id: "tmdb_movie_8", tmdbId: 8, type: "movie", title: "别的片", originalTitle: "Else", year: 2010, aliases: [] };
     const result = await identifyScanFile({ file: facts("tmdb_movie_9 盗梦空间 (2010).mkv"), mediaKind: "movie", existingTmdbId: 8, existingMediaTitle: existing }, { tmdb: provider() });

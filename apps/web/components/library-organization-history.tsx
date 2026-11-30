@@ -28,11 +28,13 @@ export function LibraryOrganizationHistory({
   refreshTrigger = 0,
   frozen = false,
   onActiveWorkChange,
+  onActiveSummaryChange,
 }: {
   storageId: string | null;
   refreshTrigger?: number;
   frozen?: boolean;
   onActiveWorkChange?: (active: boolean) => void;
+  onActiveSummaryChange?: (summary: { hasActiveWork: boolean; pendingConfirmCount: number }) => void;
 }) {
   const [status, setStatus] = useState<OrganizationHistoryStatusFilter>("all");
   const [page, setPage] = useState(1);
@@ -115,10 +117,12 @@ export function LibraryOrganizationHistory({
 
   const hasActiveWork = data?.activeSummary.hasActiveWork ?? false;
   const haltNotice = data?.activeSummary.haltNotice ?? null;
+  const pendingConfirmCount = data?.activeSummary.pendingConfirmCount ?? 0;
 
   useEffect(() => {
     onActiveWorkChange?.(hasActiveWork);
-  }, [hasActiveWork, onActiveWorkChange]);
+    onActiveSummaryChange?.({ hasActiveWork, pendingConfirmCount });
+  }, [hasActiveWork, pendingConfirmCount, onActiveWorkChange, onActiveSummaryChange]);
 
   useEffect(() => {
     if (!storageId || !liveRefresh) return;
@@ -171,24 +175,52 @@ export function LibraryOrganizationHistory({
 
   const handleStop = async () => {
     if (!storageId || stopping || !hasActiveWork) return;
+    const scopeGen = ++generation.current;
+    controllerRef.current?.abort();
+    const stopController = new AbortController();
+    controllerRef.current = stopController;
     setStopping(true);
     setError(null);
     setActionNotice(null);
     try {
-      await stopOrganizations(storageId, controllerRef.current?.signal);
-      setActionNotice("已停止当前网盘的扫描与整理任务。");
+      await stopOrganizations(storageId, stopController.signal);
+      if (generation.current !== scopeGen || stopController.signal.aborted) return;
+      if (controllerRef.current === stopController) {
+        controllerRef.current = null;
+      }
+      setData((current) =>
+        current
+          ? {
+              ...current,
+              activeSummary: {
+                ...current.activeSummary,
+                hasActiveWork: false,
+                stage: "idle",
+              },
+            }
+          : current,
+      );
       onActiveWorkChange?.(false);
+      onActiveSummaryChange?.({ hasActiveWork: false, pendingConfirmCount });
       await fetchHistory(storageId, page, pageSize, status, false);
+      if (generation.current === scopeGen) {
+        setActionNotice("已停止当前网盘的扫描与整理任务。");
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "停止整理失败。");
+      if (!stopController.signal.aborted && generation.current === scopeGen) {
+        setError(cause instanceof Error ? cause.message : "停止整理失败。");
+      }
     } finally {
-      setStopping(false);
+      if (generation.current === scopeGen) {
+        setStopping(false);
+      }
     }
   };
 
   if (!storageId) return null;
 
   const latestScan = data?.activeSummary.latestScanTask ?? null;
+  const stage = data?.activeSummary.stage ?? "idle";
   const scanRunning = Boolean(latestScan && ["queued", "running", "cancelling"].includes(latestScan.status));
 
   return (
@@ -288,6 +320,11 @@ export function LibraryOrganizationHistory({
             {scanRunning && latestScan && (
               <span>
                 正在扫描目录：<strong>{latestScan.directoriesDone}</strong> / {latestScan.directoriesDiscovered} · 已发现文件 <strong>{latestScan.filesDiscovered}</strong>
+              </span>
+            )}
+            {stage === "identifying" && (
+              <span>
+                目录扫描已完成，正在进行规则与 AI 介入识别…
               </span>
             )}
             {data && (data.activeSummary.activePlanCount > 0 || data.counts.running > 0) && (

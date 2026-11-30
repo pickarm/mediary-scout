@@ -1235,6 +1235,28 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return result.rows[0]?.found === true;
   }
 
+  async appendStandaloneNotification(input: {
+    accountId: string;
+    connectedStorageId?: string | null;
+    notification: NotificationEvent;
+  }): Promise<boolean> {
+    await this.ensureSchema();
+    const scope = normalizeScope({
+      accountId: input.accountId,
+      connectedStorageId: input.connectedStorageId ?? null,
+    });
+    const stored: NotificationEvent = {
+      ...input.notification,
+      accountId: scope.accountId,
+      ...(scope.connectedStorageId !== null ? { connectedStorageId: scope.connectedStorageId } : {}),
+    };
+    const result = await this.pool.query(
+      "INSERT INTO notifications (id, workflow_run_id, ordinal, payload) VALUES ($1, $2, 0, $3::jsonb) ON CONFLICT (id) DO NOTHING",
+      [stored.id, stored.workflowRunId, json(stored)],
+    );
+    return (result.rowCount ?? 0) === 1;
+  }
+
   async listNotifications(input?: {
     limit?: number;
     accountId?: string;
@@ -1250,12 +1272,13 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     // `>=` on payload->>'createdAt' is a correct (and indexable) recency cutoff.
     await this.ensureSchema();
     const res = await this.pool.query<{ payload: NotificationEvent; connected_storage_id: string | null }>(
-      "SELECT n.payload AS payload, wr.connected_storage_id AS connected_storage_id FROM notifications n " +
-        "JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
-        "WHERE wr.account_id = $1 AND ($2::text IS NULL OR wr.connected_storage_id = $2) " +
+      "SELECT n.payload AS payload, COALESCE(wr.connected_storage_id, n.payload->>'connectedStorageId') AS connected_storage_id " +
+        "FROM notifications n LEFT JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
+        "WHERE COALESCE(wr.account_id, n.payload->>'accountId', $5) = $1 " +
+        "AND ($2::text IS NULL OR COALESCE(wr.connected_storage_id, n.payload->>'connectedStorageId') = $2) " +
         "AND ($3::text IS NULL OR (n.payload->>'createdAt') >= $3) " +
         "AND COALESCE(n.payload->>'kind', '') <> ALL($4::text[])",
-      [scope.accountId, scope.connectedStorageId, input?.since ?? null, HIDDEN_NOTIFICATION_KINDS],
+      [scope.accountId, scope.connectedStorageId, input?.since ?? null, HIDDEN_NOTIFICATION_KINDS, DEFAULT_ACCOUNT_ID],
     );
     const all = res.rows.map((row) => {
       const sid = row.connected_storage_id && row.connected_storage_id !== UNSCOPED_STORAGE ? row.connected_storage_id : null;
@@ -1277,12 +1300,13 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     // pull into JS just to throw most rows away.
     const limit = input?.limit ?? 100;
     const result = await this.pool.query(
-      "SELECT n.payload AS payload, wr.account_id AS account_id, wr.connected_storage_id AS connected_storage_id FROM notifications n " +
-        "JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
+      "SELECT n.payload AS payload, COALESCE(wr.account_id, n.payload->>'accountId', $4) AS account_id, " +
+        "COALESCE(wr.connected_storage_id, n.payload->>'connectedStorageId') AS connected_storage_id " +
+        "FROM notifications n LEFT JOIN workflow_runs wr ON n.workflow_run_id = wr.id " +
         "WHERE ($1::text IS NULL OR (n.payload->>'createdAt') >= $1) " +
         "AND COALESCE(n.payload->>'kind', '') <> ALL($3::text[]) " +
         "ORDER BY (n.payload->>'createdAt') DESC LIMIT $2",
-      [input?.since ?? null, limit, HIDDEN_NOTIFICATION_KINDS],
+      [input?.since ?? null, limit, HIDDEN_NOTIFICATION_KINDS, DEFAULT_ACCOUNT_ID],
     );
     return result.rows.map((row) => {
       const rawStorage = (row.connected_storage_id as string | null | undefined) ?? null;

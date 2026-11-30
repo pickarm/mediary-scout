@@ -6,27 +6,31 @@ import {
   resolveGlobalWorkspace,
 } from "../../../../lib/workflow-runtime";
 
+const NOTIFICATIONS_LAST_SEEN_KEY = "notifications_last_seen";
+
 /**
  * Lightweight feed metadata for the 通知 nav unread badge: the recent notification
- * timestamps, newest first. The client compares them against its localStorage
- * lastSeen to compute the unread count + mark NEW items — no server-side per-user
- * read state (the "按浏览器消费" model). Scoped to the active drive via `?w`.
+ * timestamps, newest first, plus the persisted per-account `lastSeen` watermark
+ * so clicking「一键已读」syncs across tabs/devices and clears immediately.
  */
 export async function GET(request: NextRequest) {
-  // Request-time only: keep this out of build-time prerender (it reads the DB).
   await connection();
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);
   const { accountId, connectedStorageId } = await resolveGlobalWorkspace(
     request.nextUrl.searchParams.get("w") ?? undefined,
   );
-  // Mirror the 通知 page's 7-day window so the unread badge can't count items the
-  // page won't show (otherwise the badge would be unclearable).
-  const notifications = await repository.listNotifications({
-    limit: 50,
-    accountId,
-    connectedStorageId,
-    since: notificationWindowSince(),
+  const [notifications, lastSeen] = await Promise.all([
+    repository.listNotifications({
+      limit: 50,
+      accountId,
+      connectedStorageId,
+      since: notificationWindowSince(),
+    }),
+    repository.getAccountSetting(accountId, NOTIFICATIONS_LAST_SEEN_KEY),
+  ]);
+  return NextResponse.json({
+    createdAts: notifications.map((notification) => notification.createdAt),
+    lastSeen: lastSeen ?? "",
   });
-  return NextResponse.json({ createdAts: notifications.map((notification) => notification.createdAt) });
 }

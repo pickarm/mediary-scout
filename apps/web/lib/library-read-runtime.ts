@@ -22,6 +22,7 @@ export async function getLibraryReadIdentificationService(scope: ScanScope) {
   const identificationStore = new PostgresIdentificationStore(pool);
   const libraryStore = new PostgresLibraryStore(pool);
   return {
+    identificationStore,
     list: (taskId: string, input: { limit: number; afterFileId?: string; status?: "confirmed" | "pending" | "ignored" | "failed" }) =>
       listIdentificationResults({ scope, taskId, input, scans: scanStore, identifications: identificationStore, library: libraryStore }),
   };

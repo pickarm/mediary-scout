@@ -27,8 +27,17 @@ export interface IdentificationTmdbPort {
   getTitle(tmdbId: number, mediaType: "movie" | "tv"): Promise<IdentificationTitleDetails>;
   getSeason(tmdbId: number, seasonNumber: number): Promise<Array<{ episodeNumber: number; airDate: string | null; title: string }>>;
 }
-export interface IdentitySuggestion { title: string; year?: number; tmdbId?: number; mediaType?: "movie" | "tv" | "anime" }
-export type IdentitySuggester = (input: { filename: string; directoryName: string; mediaKind: IdentificationMediaKind }) => Promise<IdentitySuggestion | null>;
+export interface IdentitySuggestion { title: string; year?: number; tmdbId?: number; mediaType?: "movie" | "tv" | "anime"; confidence?: "high" | "low" }
+export interface IdentitySuggesterInput {
+  filename: string;
+  path?: string;
+  directoryName: string;
+  ancestorDirectoryNames?: readonly string[];
+  mediaKind: IdentificationMediaKind;
+  year?: number;
+  candidates?: readonly IdentityCandidate[];
+}
+export type IdentitySuggester = (input: IdentitySuggesterInput) => Promise<IdentitySuggestion | null>;
 export interface IdentifyScanFileInput {
   file: ScanFileFactInput; parentDirectoryName?: string; ancestorDirectoryNames?: readonly string[]; mediaKind: IdentificationMediaKind; existingTmdbId?: number;
   existingMediaTitle?: MediaTitle; qualityPreference?: string; now?: Date;
@@ -84,6 +93,7 @@ function meaningfulDirectoryTitle(name: string, parsedTitle: string): boolean {
   return parsedTitle.length > 1 && !new Set(["电影", "电视剧", "动漫", "movies", "movie", "tv", "series", "anime", "video", "videos", "library"]).has(norm(name));
 }
 function exactTitle(c: IdentityCandidate, q: string): boolean { const n = norm(q); return n.length >= 2 && [c.title, c.originalTitle].some((v) => norm(v) === n); }
+function dedupeCandidates(list: readonly IdentityCandidate[]): IdentityCandidate[] { return [...new Map(list.map((c) => [c.mediaType + ":" + c.tmdbId, c])).values()]; }
 function searchType(kind: IdentificationMediaKind, c: MediaSearchCandidate): boolean { return kind === "mixed" || (kind === "movie" ? c.mediaType === "movie" : c.mediaType === "tv"); }
 function base(fileId: string, status: IdentificationStatus, reason: string, evidence: IdentityEvidence[] = [], candidates: IdentityCandidate[] = []): IdentificationResult {
   return { status, fileId, reason, evidence, candidates, episodes: [], existingMediaFiles: [], autoAcquire: false, directoryExclusive: false };
@@ -213,26 +223,96 @@ export async function identifyScanFile(input: IdentifyScanFileInput, deps: Ident
   if (input.existingMediaTitle && input.existingTmdbId !== undefined && input.existingMediaTitle.tmdbId !== input.existingTmdbId) return base(f.fileId, "pending", "已有 TMDB 标记与关联作品 ID 不一致", evidence);
 
   let candidates: IdentityCandidate[];
+  const kindsForMarker = (): Array<"movie" | "tv"> => {
+    if (marker?.type) return [marker.type];
+    if (input.mediaKind === "movie") return ["movie"];
+    if (input.mediaKind === "tv") return ["tv"];
+    return ep.eps.length > 0 || directorySeason?.season !== undefined ? ["tv"] : ["movie", "tv"];
+  };
   try {
     if (input.existingTmdbId !== undefined && !input.existingMediaTitle && (input.mediaKind !== "mixed" || marker?.type !== undefined)) {
       const d = await deps.tmdb.getTitle(input.existingTmdbId, marker?.type ?? (input.mediaKind === "tv" ? "tv" : "movie"));
       candidates = [{ tmdbId: d.id, mediaType: d.mediaType, title: d.title, originalTitle: d.originalTitle, year: d.year, reason: "TMDB 详情校验" }];
       if (d.id !== input.existingTmdbId) return base(f.fileId, "pending", "TMDB 详情 ID 与已有标记不一致", evidence, candidates);
-    } else candidates = (await deps.tmdb.search(titleQuery, input.mediaKind)).filter((c) => input.mediaKind === "mixed" || (input.mediaKind === "movie" ? c.mediaType === "movie" : c.mediaType !== "movie"));
+    } else {
+      candidates = [];
+      // 路径或文件名中带有明确 TMDB 标记时，先按 ID 直查详情，避免简称/别名搜不到正确作品。
+      if (marker) {
+        for (const kind of kindsForMarker()) {
+          try {
+            const d = await deps.tmdb.getTitle(marker.id, kind);
+            if (d.id === marker.id) {
+              candidates.push({ tmdbId: d.id, mediaType: kind, title: d.title, originalTitle: d.originalTitle, year: d.year, reason: "TMDB 标记直查" });
+              break;
+            }
+          } catch { /* 直查失败时继续按名称搜索 */ }
+        }
+      }
+      const searchKinds = (query: string) => deps.tmdb.search(query, input.mediaKind).then((list) => list.filter((c) => input.mediaKind === "mixed" || (input.mediaKind === "movie" ? c.mediaType === "movie" : c.mediaType !== "movie")));
+      candidates = dedupeCandidates([...candidates, ...(await searchKinds(titleQuery))]);
+      const directoryTitle = titleDirectory?.parsed.title;
+      if (directoryTitle && norm(directoryTitle) !== norm(titleQuery)) {
+        try { candidates = dedupeCandidates([...candidates, ...(await searchKinds(directoryTitle))]); } catch { /* 目录标题搜索失败不影响主搜索结果 */ }
+      }
+    }
   } catch { return base(f.fileId, "pending", "TMDB 元数据暂不可用，保留文件待确认", evidence); }
   if (input.existingTmdbId !== undefined && markers.some((current) => current.id !== input.existingTmdbId)) return base(f.fileId, "pending", "文件名 TMDB 标记与已有作品 ID 不一致", evidence, candidates);
   if (markers.some((current) => !candidates.some((c) => c.tmdbId === current.id && (current.type === undefined || (current.type === "movie" ? c.mediaType === "movie" : c.mediaType !== "movie"))))) return base(f.fileId, "pending", "文件中的 TMDB 标记与真实 TMDB 搜索结果不一致", evidence, candidates);
-  let matches = candidates.filter((c) => titleEvidence.every((name) => exactTitle(c, name)) && (year === undefined || c.year === year));
+  const yearOk = (c: IdentityCandidate): boolean => year === undefined || c.year === year;
+  const pickByTiers = (): IdentityCandidate[] => {
+    // 1) 明确 TMDB 标记且在候选中唯一命中；2) 目录标题 + 年份；3) 文件名标题 + 年份；4) 任一标题证据 + 年份
+    if (marker) {
+      const byMarker = candidates.filter((c) => c.tmdbId === marker.id && yearOk(c));
+      if (byMarker.length === 1) return byMarker;
+    }
+    const tiers: string[][] = [
+      ...(titleDirectory ? [[titleDirectory.parsed.title]] : []),
+      ...(hasFileTitle ? [[fileParsed.title]] : []),
+      titleEvidence,
+    ];
+    for (const names of tiers) {
+      const hit = candidates.filter((c) => names.some((name) => exactTitle(c, name)) && yearOk(c));
+      if (hit.length === 1) return hit;
+    }
+    return [];
+  };
+  let matches = pickByTiers();
   if (input.existingTmdbId !== undefined) matches = matches.filter((c) => c.tmdbId === input.existingTmdbId);
+  let aiConfirmed = false;
   if (matches.length !== 1 && deps.suggester) {
     try {
-      const suggestion = await deps.suggester({ filename: f.name, directoryName: directoryNames[0] ?? "", mediaKind: input.mediaKind });
-      if (suggestion?.title.trim()) {
-        evidence.push({ kind: "ai_suggestion", value: suggestion.title, source: "ai" });
-        const ai = (await deps.tmdb.search(suggestion.title, input.mediaKind)).filter((c) => input.mediaKind === "mixed" || (input.mediaKind === "movie" ? c.mediaType === "movie" : c.mediaType !== "movie"));
-        candidates = [...new Map([...candidates, ...ai].map((c) => [c.mediaType + ":" + c.tmdbId, c])).values()];
-        // Suggestions enrich the review candidates; they never override the
-        // title/year evidence parsed from the file and directory.
+      const suggestion = await deps.suggester({
+        filename: f.name, path: f.path, directoryName: directoryNames[0] ?? "", ancestorDirectoryNames: directoryNames,
+        mediaKind: input.mediaKind, ...(year === undefined ? {} : { year }), candidates,
+      });
+      if (suggestion && (suggestion.title.trim() || suggestion.tmdbId !== undefined)) {
+        evidence.push({ kind: "ai_suggestion", value: suggestion.title.trim() || String(suggestion.tmdbId), source: "ai" });
+        const aiSearched = suggestion.title.trim()
+          ? (await deps.tmdb.search(suggestion.title, input.mediaKind)).filter((c) => input.mediaKind === "mixed" || (input.mediaKind === "movie" ? c.mediaType === "movie" : c.mediaType !== "movie"))
+          : [];
+        let aiVerified: IdentityCandidate | undefined;
+        if (suggestion.tmdbId !== undefined && Number.isSafeInteger(suggestion.tmdbId) && suggestion.tmdbId > 0) {
+          const aiKinds: Array<"movie" | "tv"> = suggestion.mediaType === "movie" ? ["movie"] : suggestion.mediaType === "tv" || suggestion.mediaType === "anime" ? ["tv"]
+            : input.mediaKind === "movie" ? ["movie"] : input.mediaKind === "tv" ? ["tv"] : ["tv", "movie"];
+          for (const kind of aiKinds) {
+            try {
+              const d = await deps.tmdb.getTitle(suggestion.tmdbId, kind);
+              if (d.id === suggestion.tmdbId) { aiVerified = { tmdbId: d.id, mediaType: kind, title: d.title, originalTitle: d.originalTitle, year: d.year, reason: "AI 建议并经 TMDB 详情核实" }; break; }
+            } catch { /* AI 给出的 ID 无法核实则忽略 */ }
+          }
+        }
+        // AI 推荐排在候选最前，方便人工确认时直接选择。
+        candidates = dedupeCandidates([...(aiVerified ? [aiVerified] : []), ...aiSearched, ...candidates]);
+        const aiYear = suggestion.year ?? year;
+        if (aiYear !== undefined && (year === undefined || year === aiYear)) {
+          const aiMatches = candidates.filter((c) => c.year === aiYear && ((aiVerified && c.tmdbId === aiVerified.tmdbId) || (suggestion.title.trim() && exactTitle(c, suggestion.title))));
+          const unique = [...new Map(aiMatches.map((c) => [c.mediaType + ":" + c.tmdbId, c])).values()];
+          if (unique.length === 1 && (input.existingTmdbId === undefined || unique[0]!.tmdbId === input.existingTmdbId)) {
+            matches = unique;
+            aiConfirmed = true;
+            evidence.push({ kind: "ai_confirmed", value: unique[0]!.mediaType + ":" + unique[0]!.tmdbId, source: "ai" });
+          }
+        }
       }
     } catch { /* AI or TMDB errors cannot raise confidence. */ }
   }
@@ -242,7 +322,7 @@ export async function identifyScanFile(input: IdentifyScanFileInput, deps: Ident
   let d: IdentificationTitleDetails;
   try { d = await deps.tmdb.getTitle(c.tmdbId, c.mediaType === "movie" ? "movie" : "tv"); }
   catch { return base(f.fileId, "pending", "无法读取 TMDB 详情，保留文件待确认", evidence, candidates); }
-  if (d.id !== c.tmdbId || d.year < 1800 || d.year !== c.year || (year !== undefined && d.year !== year) || !exactTitle(c, titleQuery)) return base(f.fileId, "pending", "TMDB 详情未能验证名称、ID 与年份", evidence, candidates);
+  if (d.id !== c.tmdbId || d.year < 1800 || d.year !== c.year || (year !== undefined && d.year !== year) || !(aiConfirmed || Boolean(marker && d.id === marker.id) || titleEvidence.some((name) => exactTitle(c, name)))) return base(f.fileId, "pending", "TMDB 详情未能验证名称、ID 与年份", evidence, candidates);
   evidence.push({ kind: "tmdb_match", value: d.mediaType + ":" + d.id + ":" + d.year, source: "metadata" });
   const type = d.mediaType === "movie" ? "movie" : classifyMediaType({ baseType: "tv", genreIds: d.genreIds, originCountries: d.originCountries });
   if (type === "movie" && ep.eps.length) return base(f.fileId, "pending", "TMDB 识别为电影，但文件或祖先目录提供了剧集季集证据", evidence, candidates);
@@ -312,16 +392,21 @@ export function createTmdbIdentificationAdapter(searchProvider: MediaSearchProvi
 
 /** AI suggestions remain untrusted and can only narrow real TMDB search candidates. */
 export function createAiIdentitySuggester(model: LanguageModel): IdentitySuggester {
-  return async ({ filename, directoryName, mediaKind }) => {
-    const { text } = await generateText({ model, maxRetries: 0, prompt: "从媒体文件名提出作品标题。只输出 JSON：{\"title\":string,\"year\"?:number,\"tmdbId\"?:number,\"mediaType\"?:\"movie\"|\"tv\"|\"anime\"}。不确定字段省略，不虚构信息。类型：" + mediaKind + "\n文件名：" + filename + "\n父目录：" + directoryName });
+  return async ({ filename, path, directoryName, ancestorDirectoryNames, mediaKind, year, candidates }) => {
+    const candidateText = (candidates ?? []).slice(0, 8).map((c) => `- tmdbId=${c.tmdbId} 类型=${c.mediaType} 名称=${c.title}/${c.originalTitle} 年份=${c.year}`).join("\n");
+    const { text } = await generateText({ model, maxRetries: 0, prompt: "你是影视文件识别助手。根据完整路径、文件名与已有 TMDB 候选，判断这个文件对应的作品。只输出 JSON：{\"title\":string,\"year\"?:number,\"tmdbId\"?:number,\"mediaType\"?:\"movie\"|\"tv\"|\"anime\",\"confidence\"?:\"high\"|\"low\"}。优先从候选中选择并给出其 tmdbId；不确定的字段省略，不要虚构。类型：" + mediaKind
+      + "\n完整路径：" + (path ?? filename) + "\n文件名：" + filename + "\n父目录：" + directoryName + "\n祖先目录：" + (ancestorDirectoryNames ?? []).join(" / ")
+      + (year === undefined ? "" : "\n已知年份：" + year) + (candidateText ? "\n已有候选：\n" + candidateText : "") });
     try {
-      const value: unknown = JSON.parse(text);
+      const value: unknown = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, "").trim());
       if (!value || typeof value !== "object" || Array.isArray(value)) return null;
       const r = value as Record<string, unknown>;
-      if (typeof r.title !== "string" || !r.title.trim() || r.title.length > 160) return null;
-      return { title: r.title.trim(), ...(typeof r.year === "number" && Number.isInteger(r.year) ? { year: r.year } : {}),
+      const title = typeof r.title === "string" ? r.title.trim() : "";
+      if (title.length > 160 || (!title && !(typeof r.tmdbId === "number"))) return null;
+      return { title, ...(typeof r.year === "number" && Number.isInteger(r.year) ? { year: r.year } : {}),
         ...(typeof r.tmdbId === "number" && Number.isInteger(r.tmdbId) && r.tmdbId > 0 ? { tmdbId: r.tmdbId } : {}),
-        ...(r.mediaType === "movie" || r.mediaType === "tv" || r.mediaType === "anime" ? { mediaType: r.mediaType } : {}) };
+        ...(r.mediaType === "movie" || r.mediaType === "tv" || r.mediaType === "anime" ? { mediaType: r.mediaType } : {}),
+        ...(r.confidence === "high" || r.confidence === "low" ? { confidence: r.confidence } : {}) };
     } catch { return null; }
   };
 }

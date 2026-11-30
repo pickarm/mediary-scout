@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { apiErrorResponse, decodeCursor, encodeCursor, libraryAccount, parseLimit, readJson, requireString, LibraryApiError } from "../../../../lib/library-api";
 import { getLibraryReadServices, getLibraryServices } from "../../../../lib/library-runtime";
 import { getLibraryIdentificationService, watchLibraryScanForIdentification } from "../../../../lib/library-identification-runtime";
+import { getStorageActiveOrganizationWork } from "../../../../lib/library-organization-runtime";
 
 export async function GET(request: NextRequest): Promise<Response> {
   try {
@@ -26,7 +27,14 @@ export async function POST(request: NextRequest): Promise<Response> {
     const storageId = requireString(body.storageId, "网盘");
     const configId = requireString(body.configId, "配置 ID", 100);
     const scope = { accountId, connectedStorageId: storageId };
-    const { scanner } = await getLibraryServices(scope);
+    const { pool, scanner } = await getLibraryServices(scope);
+    const activeWork = await getStorageActiveOrganizationWork(pool, scope, { ensureSchemas: true });
+    if (activeWork.hasActiveWork) {
+      return Response.json(
+        { error: "当前网盘已有正在执行的整理任务，请等待结束或先停止当前任务后再新建。" },
+        { status: 409 },
+      );
+    }
     const task = await scanner.start(scope, configId);
     const identification = await getLibraryIdentificationService(scope);
     await identification.enqueueForScan(scope, task.taskId);

@@ -222,8 +222,10 @@ export interface OrganizationHistoryPage {
   };
   activeSummary: {
     hasActiveWork: boolean;
+    stage?: "scanning" | "identifying" | "organizing" | "idle";
     latestScanTask: OrganizationHistoryActiveScan | null;
     activePlanCount: number;
+    pendingConfirmCount?: number;
     haltNotice: OrganizationHaltNotice | null;
   };
 }

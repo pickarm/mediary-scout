@@ -20,6 +20,7 @@ import {
 import type { NotificationEvent, NotificationReportStatus } from "@media-track/workflow";
 import { getStorageBrand, isRegisteredStorageProvider, landedSize } from "@media-track/workflow";
 import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
+import { NotificationsMarkAllReadButton } from "../../components/notifications-mark-all-read-button";
 import { DemoSessionNotifications } from "../../components/demo-session-notifications";
 import { AppSidebar } from "../../components/app-sidebar";
 import { GitHubNameplate } from "../../components/github-nameplate";
@@ -47,6 +48,9 @@ const kindIcon: Record<string, { tone: string; icon: typeof Bell }> = {
   transfer_failed: { tone: "amber", icon: XCircle },
   replacement_done: { tone: "indigo", icon: Repeat },
   foreign_work_detected: { tone: "amber", icon: Film },
+  library_organization_completed: { tone: "green", icon: CheckCircle2 },
+  library_organization_halted: { tone: "amber", icon: TriangleAlert },
+  library_organization_stopped: { tone: "muted", icon: CircleSlash },
 };
 
 const statusMeta: Record<NotificationReportStatus, { label: string; tone: string; icon: typeof Bell }> = {
@@ -91,12 +95,12 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
     <div className="app-shell">
       <AppSidebar active="notifications" basePath={workspace.basePath} activeStorageId={workspace.activeStorageId} />
       <main className="main product-main">
-        <NotificationsSeenMarker />
         <div className="section-heading library-heading">
           <div>
             <h1>通知</h1>
-            <p>每天的资源获取与追踪日报</p>
+            <p>每天的资源获取、追踪日报与库整理结果</p>
           </div>
+          <NotificationsMarkAllReadButton />
         </div>
         <DemoSessionNotifications />
         <Suspense fallback={<FeedSkeleton />}>
@@ -115,13 +119,16 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
   const repository = getWorkflowRepository();
   const accountId = await getCurrentAccountId();
   await ensureDemoSeeded(repository);
-  const notifications = await repository.listNotifications({
-    limit: 100,
-    accountId,
-    connectedStorageId,
-    // Only the last 7 days — old notifications shouldn't pile up forever.
-    since: notificationWindowSince(),
-  });
+  const [notifications, serverLastSeen] = await Promise.all([
+    repository.listNotifications({
+      limit: 100,
+      accountId,
+      connectedStorageId,
+      // Only the last 7 days — old notifications shouldn't pile up forever.
+      since: notificationWindowSince(),
+    }),
+    repository.getAccountSetting(accountId, "notifications_last_seen"),
+  ]);
 
   // Poster backfill: older notifications predate report.posterPath. Source the
   // poster from the still-tracked title (by tmdbId, then name) so cards show a
@@ -152,17 +159,22 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
 
   if (notifications.length === 0) {
     return (
-      <div className="quiet-state">
-        <Bell size={24} aria-hidden />
-        <strong>还没有任何记录</strong>
-        <span>发起获取或等待例行检查后，这里会按日期展示结果。</span>
-      </div>
+      <>
+        <NotificationsSeenMarker serverLastSeen={serverLastSeen ?? ""} />
+        <div className="quiet-state">
+          <Bell size={24} aria-hidden />
+          <strong>还没有任何记录</strong>
+          <span>发起获取、库整理或等待例行检查后，这里会按日期展示结果。</span>
+        </div>
+      </>
     );
   }
 
   const days = buildDays(notifications);
   return (
-    <section className="feed">
+    <>
+      <NotificationsSeenMarker serverLastSeen={serverLastSeen ?? ""} />
+      <section className="feed">
       {days.map((day) => (
         <section className="feed-day" key={day.dateKey}>
           <header className="feed-day-header">
@@ -192,6 +204,7 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
         </section>
       ))}
     </section>
+    </>
   );
 }
 
@@ -229,6 +242,10 @@ function NotificationCard({
             href={`/foreign-work/${encodeURIComponent(notification.workflowRunId)}`}
           >
             去处理 →
+          </Link>
+        ) : notification.kind.startsWith("library_organization_") ? (
+          <Link className="feed-action" href="/library/manage">
+            查看库整理记录 →
           </Link>
         ) : null}
       </article>
@@ -476,6 +493,9 @@ function buildDays(notifications: NotificationEvent[]): DayGroup[] {
 /** Identity of the show a notification is about — kind-independent, so all of a
  *  day's events for one season collapse to its latest milestone. */
 function subjectKey(notification: NotificationEvent): string {
+  if (notification.kind.startsWith("library_organization_")) {
+    return notification.id;
+  }
   const name = notification.report?.titleName ?? notification.title;
   const season = notification.report?.seasonLabel ?? "";
   return `${name}|${season}`;

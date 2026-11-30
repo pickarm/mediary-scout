@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CircleAlert, LoaderCircle, RefreshCw, Search, Check } from "lucide-react";
 import styles from "./library-identification-results.module.css";
 import {
-  confirmIdentity, loadIdentificationPage, parseIdentityCandidate, parseIdentityEvidence,
+  confirmIdentity, extractInitialSeasonEpisode, loadIdentificationPage, parseIdentityCandidate, parseIdentityEvidence,
   setSeasonAutoAcquire, startIdentification, validateEpisodeNumbers,
   type IdentificationFilter, type IdentificationPage, type IdentificationResultItem, type IdentityCandidate,
 } from "./library-identification-client";
@@ -207,7 +207,7 @@ export function LibraryIdentificationResults({ storageId, configId, taskId, froz
   </section>;
 }
 
-function IdentificationCard({ item, frozen, busy, onConfirm }: {
+export function IdentificationCard({ item, frozen, busy, onConfirm }: {
   item: IdentificationResultItem; frozen: boolean; busy: boolean;
   onConfirm: (item: IdentificationResultItem, input: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[] }) => Promise<void>;
 }) {
@@ -216,8 +216,9 @@ function IdentificationCard({ item, frozen, busy, onConfirm }: {
   const [candidateIndex, setCandidateIndex] = useState(candidates.length ? "0" : "manual");
   const [manualId, setManualId] = useState("");
   const [mediaType, setMediaType] = useState<"movie" | "tv" | "anime">("movie");
-  const [season, setSeason] = useState("1");
-  const [episodes, setEpisodes] = useState("");
+  const initialSeasonEpisode = extractInitialSeasonEpisode(item);
+  const [season, setSeason] = useState(initialSeasonEpisode.season);
+  const [episodes, setEpisodes] = useState(initialSeasonEpisode.episodes);
   const [formError, setFormError] = useState<string | null>(null);
   const chosen = candidateIndex === "manual" ? null : candidates[Number(candidateIndex)] ?? null;
   const choose = async () => {

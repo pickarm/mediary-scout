@@ -108,8 +108,13 @@ export interface OrganizerOptions {
   idFactory?: () => string;
   leaseDurationMs?: number;
   dryRun?: boolean;
+  /** 回读重试退避所用的睡眠函数；测试可注入零延迟实现。 */
+  sleep?: (milliseconds: number) => Promise<void>;
+  /** 网盘写入后回读未收敛（目录列表最终一致性）时的有界退避，默认 300/600/1200/2000 ms。 */
+  readbackRetryDelaysMs?: readonly number[];
 }
 export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
+const DEFAULT_READBACK_RETRY_DELAYS_MS: readonly number[] = [300, 600, 1_200, 2_000];
 
 export interface ExecuteOrganizationOptions {
   dryRun?: boolean;
@@ -145,8 +150,12 @@ export class LibraryOrganizer {
   private readonly now: () => string;
   private readonly idFactory: () => string;
   private readonly leaseDurationMs: number;
+  private readonly sleep: (milliseconds: number) => Promise<void>;
+  private readonly readbackRetryDelaysMs: readonly number[];
   constructor(private readonly options: OrganizerOptions) {
     this.now = options.now ?? (() => new Date().toISOString());
+    this.sleep = options.sleep ?? ((milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+    this.readbackRetryDelaysMs = options.readbackRetryDelaysMs ?? DEFAULT_READBACK_RETRY_DELAYS_MS;
     this.idFactory = options.idFactory ?? (() => globalThis.crypto.randomUUID());
     this.leaseDurationMs = options.leaseDurationMs ?? DEFAULT_LEASE_MS;
     if (!Number.isSafeInteger(this.leaseDurationMs) || this.leaseDurationMs < 1_000 || this.leaseDurationMs > 3_600_000) throw new RangeError("leaseDurationMs must be between 1000 and 3600000");
@@ -352,16 +361,40 @@ export class LibraryOrganizer {
     if (matches.length === 1) return matches[0]!.fileId;
     let createError: unknown;
     try { await this.options.storage.createDir(parentId, name); } catch (error) { createError = error; }
-    // Regardless of the API response, only the fresh parent listing is evidence that creation succeeded.
-    const afterListing = await this.options.storage.list(parentId);
-    const afterCreate = afterListing.filter((item) => item.name.toLocaleLowerCase("en-US") === name.toLocaleLowerCase("en-US") && item.parentId === parentId);
-    if (afterCreate.some((item) => item.name !== name)) throw new OrganizationConflictError(`创建后目标目录“${name}”与大小写不同的同名项冲突`);
-    if (afterCreate.some((item) => !item.isDirectory)) throw new OrganizationConflictError(`创建后目标路径组件“${name}”与文件冲突`);
-    matches = afterCreate;
-    if (matches.length > 1) throw new OrganizationConflictError(`创建后目标目录“${name}”出现多个同名项`);
-    if (matches.length === 1) return matches[0]!.fileId;
+    // Regardless of the API response, only a fresh parent listing is evidence that creation succeeded.
+    // 夸克/UC 的目录列表存在最终一致性延迟，因此在有界退避内重复回读，仍以回读证据为准。
+    for (let attempt = 0; ; attempt += 1) {
+      const afterListing = await this.options.storage.list(parentId);
+      const afterCreate = afterListing.filter((item) => item.name.toLocaleLowerCase("en-US") === name.toLocaleLowerCase("en-US") && item.parentId === parentId);
+      if (afterCreate.some((item) => item.name !== name)) throw new OrganizationConflictError(`创建后目标目录“${name}”与大小写不同的同名项冲突`);
+      if (afterCreate.some((item) => !item.isDirectory)) throw new OrganizationConflictError(`创建后目标路径组件“${name}”与文件冲突`);
+      if (afterCreate.length > 1) throw new OrganizationConflictError(`创建后目标目录“${name}”出现多个同名项`);
+      if (afterCreate.length === 1) return afterCreate[0]!.fileId;
+      if (attempt >= this.readbackRetryDelaysMs.length) break;
+      await this.sleep(this.readbackRetryDelaysMs[attempt]!);
+    }
     if (createError) throw createError;
     throw new OrganizationConflictError(`创建目标目录“${name}”后回读未发现目录`);
+  }
+
+  /** 写入后按文件 ID 回读直至收敛到目标位置与名称；回读异常（如过渡态重复 ID）与未收敛均在有界退避内重试。 */
+  private async readUntilTarget(operation: OrganizationOperation, targetParentId: string): Promise<{ fileId: string; parentId: string; name: string; isDirectory: boolean } | null> {
+    const known = unique([operation.originalParentId, targetParentId]);
+    let last: { fileId: string; parentId: string; name: string; isDirectory: boolean } | null = null;
+    let lastError: unknown;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        last = await this.options.storage.read(operation.fileId, known);
+        lastError = undefined;
+        if (last?.parentId === targetParentId && last.name === operation.targetName) return last;
+      } catch (error) {
+        lastError = error;
+      }
+      if (attempt >= this.readbackRetryDelaysMs.length) break;
+      await this.sleep(this.readbackRetryDelaysMs[attempt]!);
+    }
+    if (lastError) throw lastError;
+    return last;
   }
 
   private async reconcileAndExecute(operation: OrganizationOperation, targetParentId: string): Promise<{ parentId: string; name: string }> {
@@ -383,11 +416,12 @@ export class LibraryOrganizer {
       if (current.parentId !== targetParentId) await this.options.storage.move(operation.fileId, targetParentId);
     } catch (error) {
       // A timeout is an unknown result. Never repeat writes before reconciling actual listing facts.
-      const reconciled = await this.options.storage.read(operation.fileId, unique([operation.originalParentId, targetParentId]));
+      let reconciled: { parentId: string; name: string } | null = null;
+      try { reconciled = await this.readUntilTarget(operation, targetParentId); } catch { reconciled = null; }
       if (reconciled?.parentId === targetParentId && reconciled.name === operation.targetName) return { parentId: reconciled.parentId, name: reconciled.name };
       throw error;
     }
-    const verified = await this.options.storage.read(operation.fileId, unique([operation.originalParentId, targetParentId]));
+    const verified = await this.readUntilTarget(operation, targetParentId);
     if (verified?.parentId !== targetParentId || verified.name !== operation.targetName) throw new OrganizationConflictError("网盘写操作已返回，但按ID和已知父目录回读未证实目标状态");
     return { parentId: verified.parentId, name: verified.name };
   }
