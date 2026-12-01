@@ -1,5 +1,9 @@
 import type { NextRequest } from "next/server";
-import { DEFAULT_MAX_CONSECUTIVE_FAILURES, type OrganizationHistoryStatusFilter } from "@media-track/workflow/library";
+import {
+  DEFAULT_MAX_CONSECUTIVE_FAILURES,
+  OrganizationAuthorizationError,
+  type OrganizationHistoryStatusFilter,
+} from "@media-track/workflow/library";
 import { apiErrorResponse, libraryAccount, LibraryApiError, parseLimit, readJson, requireString } from "../../../../lib/library-api";
 import {
   getLibraryOrganizationService,
@@ -83,7 +87,29 @@ export async function POST(request: NextRequest): Promise<Response> {
     const failedPlans = await service.store.listFailedPlans(service.scope, 20);
     const now = new Date().toISOString();
     let retriedPlans = 0;
+    let skippedStalePlans = 0;
     for (const plan of failedPlans) {
+      const fullPlan = await service.store.get(service.scope, plan.taskId, plan.operationKey);
+      if (!fullPlan) {
+        skippedStalePlans += 1;
+        continue;
+      }
+      try {
+        await service.store.authorizeExecution(fullPlan);
+      } catch (error) {
+        if (error instanceof OrganizationAuthorizationError) {
+          await service.store.abandonStalePlan(
+            service.scope,
+            plan.taskId,
+            plan.operationKey,
+            error.message,
+            now,
+          );
+          skippedStalePlans += 1;
+          continue;
+        }
+        throw error;
+      }
       if (await service.store.requestExecution(service.scope, plan.taskId, plan.operationKey, now)) {
         retriedPlans += 1;
       }
@@ -91,7 +117,7 @@ export async function POST(request: NextRequest): Promise<Response> {
     if (retriedPlans > 0) {
       wakeLibraryOrganizationWorker();
     }
-    return Response.json({ retriedPlans, accepted: retriedPlans > 0 });
+    return Response.json({ retriedPlans, skippedStalePlans, accepted: retriedPlans > 0 });
   } catch (error) {
     if (error instanceof LibraryOrganizationRuntimeError) {
       return Response.json(

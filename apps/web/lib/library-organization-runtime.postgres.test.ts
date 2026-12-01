@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getStorageBrand } from "@media-track/workflow";
 import {
   DEFAULT_MAX_CONSECUTIVE_FAILURES,
@@ -318,6 +318,119 @@ describe.skipIf(!adminURL)("F08c PostgreSQL runtime recovery with a fake cloud",
         task_active: "cancelled",
         msg_task_1: "queued",
       });
+    } finally {
+      await pool?.end();
+      await adminPool.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => undefined);
+      await adminPool.end();
+    }
+  }, 30_000);
+
+  it("abandons stale plans with OrganizationAuthorizationError and ignores superseded verified rows", async () => {
+    const dbName = `organization_stale_${randomUUID().replaceAll("-", "")}`;
+    const adminPool = new Pool({ connectionString: adminURL });
+    let pool: Pool | null = null;
+    const fence = new TestFence();
+    try {
+      await adminPool.query(`CREATE DATABASE ${dbName}`);
+      const url = new URL(adminURL!);
+      url.pathname = `/${dbName}`;
+      pool = new Pool({ connectionString: url.toString() });
+      pool.on("error", () => {});
+      const provider = getStorageBrand("quark").provider;
+      const scanStore = new PostgresScanStore(pool);
+      await scanStore.ensureSchema();
+      await pool.query("INSERT INTO connected_storages(id,account_id,provider,provider_uid,payload,created_at) VALUES('drive','acct',$1,'uid','{}'::jsonb,'now')", [provider]);
+      const scope = { accountId: "acct", connectedStorageId: "drive" };
+      const configuration = {
+        configId: "config",
+        scope,
+        sourceRoots: [{ directoryId: "src", name: "Source" }, { directoryId: "target", name: "Library" }],
+        movieTargetDirectoryId: "target",
+        tvTargetDirectoryId: "target",
+        mediaKind: "mixed" as const,
+        dailyScheduleEnabled: false,
+        dailyScheduleTime: null,
+        dailyScheduleTimezone: "Asia/Shanghai" as const,
+        autoOrganize: false,
+        autoAcquire: false as const,
+        templates: DEFAULT_NAMING_TEMPLATES,
+      };
+      await scanStore.saveConfiguration(configuration);
+      await scanStore.createTask({ taskId: "task-old", scope, configuration, roots: configuration.sourceRoots, now: "2026-11-28T00:00:00.000Z" });
+      expect(await scanStore.claimTask(scope, "task-old", "lease-1", "2026-11-28T00:00:00.000Z", "2026-11-28T00:02:00.000Z")).toBe(true);
+      await pool.query("INSERT INTO library_scan_files(account_id,connected_storage_id,file_id,parent_directory_id,name,is_directory,path) VALUES('acct','drive','file-moved','src','Movie.mkv',false,'Source/Movie.mkv')");
+      await pool.query("INSERT INTO library_scan_task_files(account_id,connected_storage_id,task_id,file_id,parent_directory_id,name,is_directory,path) VALUES('acct','drive','task-old','file-moved','src','Movie.mkv',false,'Source/Movie.mkv')");
+      expect(await scanStore.finishTask({ scope, taskId: "task-old", leaseId: "lease-1", status: "completed", now: "2026-11-28T00:00:01.000Z" })).toBe(true);
+
+      const title = { id: "tmdb_movie_321", tmdbId: 321, type: "movie" as const, title: "OldFilm", originalTitle: "OldFilm", year: 2023, aliases: [] };
+      const season = { id: "tmdb_movie_321_movie", mediaTitleId: title.id, seasonNumber: 1, status: "active" as const, qualityPreference: "", storageDirectoryId: "src", totalEpisodes: 1, latestAiredEpisode: 0, latestAiredSource: "unknown" as const };
+      const libraryStore = new PostgresLibraryStore(pool);
+      await libraryStore.importExistingMedia({
+        accountId: "acct",
+        connectedStorageId: "drive",
+        title,
+        season,
+        episodes: [],
+        files: [{ fileId: "file-moved", parentDirectoryId: "src", episodeCode: "S01E01" }],
+        directories: [{ directoryId: "src", parentDirectoryId: null }],
+        now: "2026-11-28T00:00:02.000Z",
+      });
+
+      const service = new OrganizationRuntimeService(
+        scope,
+        { storageFactory: async () => new FakeCloud(fence) },
+        pool,
+        "quark:uid",
+        fence,
+      );
+      const oldPlan = await service.preview("task-old", { fileIds: ["file-moved"] });
+      await service.store.requestExecution(scope, "task-old", oldPlan.operationKey, "2026-11-28T00:00:03.000Z");
+
+      // 模拟另一个后续新整理任务已把该文件移入 dir-new，并同步了 binding 的 parent_directory_id。
+      await scanStore.createTask({ taskId: "task-new", scope, configuration, roots: configuration.sourceRoots, now: "2026-11-29T00:00:00.000Z" });
+      await pool.query(
+        "INSERT INTO library_organization_plans(account_id,connected_storage_id,task_id,operation_key,source_root_ids,target_root_ids,target_roots_by_media_type,skipped_files,status,execute_requested,created_at,updated_at) VALUES('acct','drive','task-new','org_newer','[\"src\",\"target\"]'::jsonb,'[\"target\"]'::jsonb,'{\"movie\":\"target\"}'::jsonb,'[]'::jsonb,'completed',false,'2026-11-29T00:00:00.000Z','2026-11-29T00:00:05.000Z')",
+      );
+      await pool.query(
+        "INSERT INTO library_organization_operations(account_id,connected_storage_id,task_id,operation_key,operation_id,file_id,original_parent_id,original_name,target_root_id,target_relative_path,target_parent_id,target_name,identity,paired_file_id,paired_video_target_path,status,error,updated_at) VALUES('acct','drive','task-new','org_newer','op_new','file-moved','src','Movie.mkv','target','OldFilm (2023) [tmdbid=321]/OldFilm (2023).mkv','dir-new','OldFilm (2023).mkv',$1::jsonb,'file-moved','OldFilm (2023) [tmdbid=321]/OldFilm (2023).mkv','verified',NULL,'2026-11-29T00:00:05.000Z')",
+        [JSON.stringify(oldPlan.operations[0]!.identity)],
+      );
+      expect(
+        await libraryStore.updateVerifiedOrganizationLocation({
+          accountId: "acct",
+          connectedStorageId: "drive",
+          taskId: "task-new",
+          operationKey: "org_newer",
+          fileId: "file-moved",
+          parentDirectoryId: "dir-new",
+          parentOfTargetDirectoryId: "target",
+          name: "OldFilm (2023).mkv",
+        }),
+      ).toBe(true);
+      // 即便旧计划里曾存在一条 verified 记录，也不得覆盖更新后的绑定。
+      await pool.query(
+        "INSERT INTO library_organization_plans(account_id,connected_storage_id,task_id,operation_key,source_root_ids,target_root_ids,target_roots_by_media_type,skipped_files,status,execute_requested,created_at,updated_at) VALUES('acct','drive','task-old','org_old_verified','[\"src\",\"target\"]'::jsonb,'[\"target\"]'::jsonb,'{\"movie\":\"target\"}'::jsonb,'[]'::jsonb,'completed',false,'2026-11-27T00:00:00.000Z','2026-11-27T00:00:05.000Z')",
+      );
+      await pool.query(
+        "INSERT INTO library_organization_operations(account_id,connected_storage_id,task_id,operation_key,operation_id,file_id,original_parent_id,original_name,target_root_id,target_relative_path,target_parent_id,target_name,identity,paired_file_id,paired_video_target_path,status,error,updated_at) VALUES('acct','drive','task-old','org_old_verified','op_old','file-moved','src','Movie.mkv','target','OldFilm (2023) [tmdbid=321]/OldFilm (2023).mkv','dir-old','OldFilm (2023).mkv',$1::jsonb,'file-moved','OldFilm (2023) [tmdbid=321]/OldFilm (2023).mkv','verified',NULL,'2026-11-27T00:00:05.000Z')",
+        [JSON.stringify(oldPlan.operations[0]!.identity)],
+      );
+
+      expect(await service.store.listVerifiedLocationPlanKeys(scope, 10)).toEqual([]);
+      expect(await service.store.listVerifiedLocationsToSync(scope, "task-old", "org_old_verified", 10)).toEqual([]);
+
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        expect(await service.drainRequested(5)).toBe(0);
+      } finally {
+        warn.mockRestore();
+      }
+      const abandoned = await service.store.get(scope, "task-old", oldPlan.operationKey);
+      expect(abandoned?.status).toBe("failed");
+      expect(abandoned?.executeRequested).toBe(false);
+      expect(abandoned?.operations[0]?.status).toBe("failed");
+      expect(abandoned?.operations[0]?.error).toContain("F02导入绑定不一致");
+      expect(await service.store.listRequested(scope, 10)).toEqual([]);
     } finally {
       await pool?.end();
       await adminPool.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => undefined);

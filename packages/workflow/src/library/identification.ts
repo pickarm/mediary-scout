@@ -4,6 +4,7 @@ import { createEpisodeStates, episodeCode, movieAnchorSeason } from "../domain.j
 import { classifyMediaType } from "../media-classification.js";
 import type { MediaSearchCandidate, MediaSearchProvider } from "../search-view.js";
 import type { TmdbMetadataProvider } from "../tmdb-provider.js";
+import { VIDEO_EXTENSIONS_WITHOUT_DOT } from "../video-extensions.js";
 import type { ExistingMediaFile } from "./types.js";
 
 export type IdentificationStatus = "confirmed" | "pending" | "ignored";
@@ -44,7 +45,7 @@ export interface IdentifyScanFileInput {
 }
 export interface IdentifyScanFileDependencies { tmdb: IdentificationTmdbPort; suggester?: IdentitySuggester }
 
-const VIDEO_EXTENSIONS = new Set(["mkv", "mp4", "m4v", "avi", "mov", "wmv", "flv", "ts", "m2ts", "mpg", "mpeg", "webm", "3gp"]);
+const VIDEO_EXTENSIONS = VIDEO_EXTENSIONS_WITHOUT_DOT;
 const SUBTITLE_EXTENSIONS = new Set(["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"]);
 const NOISE = /\b(?:2160p|1080p|720p|480p|4k|8k|uhd|hdr10?(?:\+)?|dolby[ .-]?vision|dv|web[ ._-]?(?:dl|rip)|blu[ .-]?ray|brrip|bdrip|webrip|hdtv|remux|x26[45]|h\.?26[45]|hevc|avc|av1|vp9|aac\d?(?:\.\d)?|ddp(?:\d\.\d)?|ac3|flac|dts(?:-hd(?:\.?ma)?|-x)?|truehd|atmos|60fps|120fps|proper|repack|extended|uncut|中字|双语|国语|粤语|简体|繁体)(?:-[A-Za-z0-9_@]{1,20})?\b/gi;
 interface ParsedName { title: string; year?: number; season?: number; eps: number[]; special: boolean; marker?: { type?: "movie" | "tv"; id: number } }

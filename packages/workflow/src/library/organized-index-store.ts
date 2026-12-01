@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from "pg";
 import { STORAGE_BRANDS } from "../storage-brands.js";
+import { VIDEO_EXTENSIONS_WITH_DOT } from "../video-extensions.js";
 import {
   computeNamingTemplatesFingerprint,
   renderExpectedVideoTarget,
@@ -49,7 +50,7 @@ CREATE INDEX IF NOT EXISTS library_organized_index_parent
 `;
 
 const REGISTERED_STORAGE_PROVIDERS = STORAGE_BRANDS.map(({ provider }) => provider);
-const VIDEO_EXTENSIONS = new Set([".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts", ".webm"]);
+const VIDEO_EXTENSIONS = VIDEO_EXTENSIONS_WITH_DOT;
 
 export type OrganizedIndexSource = "acquisition" | "organization";
 export type OrganizedIndexDriftStatus = "clean" | "drifted" | "ignored";

@@ -424,4 +424,40 @@ describe("library identification", () => {
       candidate: { mediaType: "movie", tmdbId: 27205, seasonNumber: 1, episodeCodes: ["S01E01"] },
     })).toMatchObject({ action: "ignore" });
   });
+
+  it("recognizes .rmvb episodes with ancestor TMDB marker as confirmed", async () => {
+    const ds9: IdentityCandidate = {
+      tmdbId: 580,
+      mediaType: "tv",
+      title: "星际迷航：深空九号",
+      originalTitle: "Star Trek: Deep Space Nine",
+      year: 1993,
+      reason: "TMDB",
+    };
+    const tmdb = provider({
+      candidates: [ds9],
+      details: detail(ds9, {
+        seasons: [{ seasonNumber: 3, episodeCount: 26 }],
+      }),
+      seasons: [{ episodeNumber: 12, airDate: "1995-01-09", title: "Past Tense, Part II" }],
+    });
+    const result = await identifyScanFile({
+      file: {
+        fileId: "rmvb-file-1",
+        parentDirectoryId: "dir-season-03",
+        name: "S03E12.rmvb",
+        isDirectory: false,
+        sizeBytes: 203_300_000,
+        path: "Mediary Scout/TV/星际迷航：深空九号 (1993) {tmdb-580}/Season 03/S03E12.rmvb",
+        modifiedAt: null,
+      },
+      parentDirectoryName: "Season 03",
+      ancestorDirectoryNames: ["Season 03", "星际迷航：深空九号 (1993) {tmdb-580}", "TV"],
+      mediaKind: "tv",
+    }, { tmdb });
+    expect(result.status).toBe("confirmed");
+    expect(result.title?.tmdbId).toBe(580);
+    expect(result.episodes.map((ep) => ep.episodeCode)).toContain("S03E12");
+    expect(result.existingMediaFiles).toMatchObject([{ fileId: "rmvb-file-1", episodeCode: "S03E12" }]);
+  });
 });

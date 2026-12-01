@@ -159,4 +159,50 @@ describe("storage directory adapter", () => {
     expect(calls).toContain("list:root:0:");
     expect(calls).toContain("list:folder:0:");
   });
+
+  it("deduplicates same-parent duplicate fileIds across shifted pages while keeping cross-parent duplicates strict", async () => {
+    const listDirectoryPage = vi.fn<NonNullable<StorageExecutor["listDirectoryPage"]>>(
+      async ({ directoryId, page }) => {
+        if (directoryId === "src") {
+          return page === 0
+            ? {
+                items: [
+                  { fileId: "file-dup", parentId: "src", name: "Ep01.mkv", isDirectory: false, sizeBytes: 10 },
+                ],
+                nextPage: 1,
+              }
+            : {
+                items: [
+                  { fileId: "file-dup", parentId: "src", name: "Ep01.mkv", isDirectory: false, sizeBytes: 10 },
+                  { fileId: "file-cross", parentId: "src", name: "Cross.mkv", isDirectory: false, sizeBytes: 20 },
+                ],
+                nextPage: null,
+              };
+        }
+        return {
+          items: [
+            { fileId: "file-cross", parentId: "dst", name: "Cross.mkv", isDirectory: false, sizeBytes: 20 },
+          ],
+          nextPage: null,
+        };
+      },
+    );
+    const storage = createStorageOrganizationStorage({
+      listDirectoryPage,
+    } as unknown as StorageExecutor);
+
+    await expect(storage.list("src")).resolves.toEqual([
+      { fileId: "file-dup", parentId: "src", name: "Ep01.mkv", isDirectory: false },
+      { fileId: "file-cross", parentId: "src", name: "Cross.mkv", isDirectory: false },
+    ]);
+    await expect(storage.read("file-dup", ["src", "dst"])).resolves.toEqual({
+      fileId: "file-dup",
+      parentId: "src",
+      name: "Ep01.mkv",
+      isDirectory: false,
+    });
+    await expect(storage.read("file-cross", ["src", "dst"])).rejects.toThrow(
+      "按已知父目录回读到重复provider ID，无法确定文件位置",
+    );
+  });
 });

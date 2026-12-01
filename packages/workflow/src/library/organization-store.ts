@@ -1,8 +1,20 @@
 import type { Pool, PoolClient } from "pg";
 import { STORAGE_BRANDS } from "../storage-brands.js";
+import { VIDEO_EXTENSIONS_WITH_DOT } from "../video-extensions.js";
 import { DEFAULT_NAMING_TEMPLATES, deriveSubtitlePath, type NamingTemplateKind } from "./naming.js";
 import { DEFAULT_ORGANIZE_CONCURRENCY, MAX_ORGANIZE_CONCURRENCY, MIN_ORGANIZE_CONCURRENCY } from "./scanner.js";
-import { DEFAULT_MAX_CONSECUTIVE_FAILURES, computeNamingTemplatesFingerprint, type OrganizationGraph, type OrganizationIdentity, type OrganizationOperation, type OrganizationPlan, type OrganizationPlanInput, type OrganizationScope, type OrganizationTaskStatus } from "./organizer.js";
+import {
+  DEFAULT_MAX_CONSECUTIVE_FAILURES,
+  OrganizationAuthorizationError,
+  computeNamingTemplatesFingerprint,
+  type OrganizationGraph,
+  type OrganizationIdentity,
+  type OrganizationOperation,
+  type OrganizationPlan,
+  type OrganizationPlanInput,
+  type OrganizationScope,
+  type OrganizationTaskStatus,
+} from "./organizer.js";
 import { PostgresOrganizedIndexStore } from "./organized-index-store.js";
 
 export const LIBRARY_ORGANIZATION_SCHEMA_ADVISORY_LOCK_KEY = 4_011_989_144;
@@ -133,6 +145,8 @@ export interface OrganizationStore {
   finish(scope: OrganizationScope, taskId: string, operationKey: string, leaseId: string, status: OrganizationTaskStatus, now: string): Promise<boolean>;
   requestExecution(scope: OrganizationScope, taskId: string, operationKey: string, now: string, options?: OrganizationExecutionRequestOptions): Promise<boolean>;
   pause(scope: OrganizationScope, taskId: string, operationKey: string, now: string): Promise<boolean>;
+  /** 将确定性过时/授权失效的未完成整理计划退场（清除 execute_requested 并置为 failed），防止后台死循环重试。 */
+  abandonStalePlan(scope: OrganizationScope, taskId: string, operationKey: string, reason: string, now: string): Promise<boolean>;
   listRequested(scope: OrganizationScope, limit: number): Promise<Array<{ taskId: string; operationKey: string }>>;
   listPlans(scope: OrganizationScope, taskId: string, input: { limit: number; afterOperationKey?: string }): Promise<Array<{ operationKey: string; status: OrganizationTaskStatus; executeRequested: boolean; createdAt: string; updatedAt: string; skippedFiles: Array<{fileId:string;reason:string}>; operationCount: number }>>;
   getPlanSummary(scope: OrganizationScope, taskId: string, operationKey: string): Promise<{ operationKey: string; status: OrganizationTaskStatus; executeRequested: boolean; createdAt: string; updatedAt: string; skippedFiles: Array<{fileId:string;reason:string}>; operationCount: number } | null>;
@@ -287,34 +301,34 @@ export class PostgresOrganizationStore implements OrganizationStore {
     try {
       await this.assertStorage(client,plan.scope);
       const context = await loadScanAuthorization(client,plan.scope,plan.taskId,[...plan.operations.map(({fileId})=>fileId),...plan.operations.map(({pairedFileId})=>pairedFileId)]);
-      if (!sameSet(plan.sourceRootIds,context.sourceRootIds)) throw new Error("整理清单来源根已不再匹配持久化扫描配置");
+      if (!sameSet(plan.sourceRootIds,context.sourceRootIds)) throw new OrganizationAuthorizationError("整理清单来源根已不再匹配持久化扫描配置");
       const pairedIds = [...new Set(plan.operations.map(({pairedFileId}) => pairedFileId))];
       const identities = await loadBoundIdentities(client,plan.scope,pairedIds);
       const anchorTargets = new Map(plan.operations.filter((operation) => operation.fileId === operation.pairedFileId && operation.status === "verified" && operation.targetParentId !== null).map((operation) => [operation.fileId,operation.targetParentId!]));
       for (const operation of plan.operations) {
-        if (!operation.targetRelativePath || operation.targetRelativePath.split("/").at(-1) !== operation.targetName) throw new Error(`整理操作 ${operation.operationId} 的目标相对路径无效`);
+        if (!operation.targetRelativePath || operation.targetRelativePath.split("/").at(-1) !== operation.targetName) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 的目标相对路径无效`);
         const file = context.files.get(operation.fileId);
-        if (!file || file.isDirectory || file.parentDirectoryId !== operation.originalParentId || file.name !== operation.originalName) throw new Error(`整理操作 ${operation.operationId} 的来源事实不匹配扫描记录`);
-        if (!isWithinRoots(file.parentDirectoryId,context.sourceRootIds,context.directoryParents)) throw new Error(`整理操作 ${operation.operationId} 的来源不在扫描授权根下`);
+        if (!file || file.isDirectory || file.parentDirectoryId !== operation.originalParentId || file.name !== operation.originalName) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 的来源事实不匹配扫描记录`);
+        if (!isWithinRoots(file.parentDirectoryId,context.sourceRootIds,context.directoryParents)) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 的来源不在扫描授权根下`);
         const anchor = context.files.get(operation.pairedFileId);
-        if (!anchor || anchor.isDirectory || anchor.parentDirectoryId !== operation.originalParentId) throw new Error(`整理操作 ${operation.operationId} 缺少同目录的已扫描视频身份锚点`);
+        if (!anchor || anchor.isDirectory || anchor.parentDirectoryId !== operation.originalParentId) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 缺少同目录的已扫描视频身份锚点`);
         if (operation.fileId === operation.pairedFileId) {
-          if (!isVideoName(anchor.name) || operation.pairedVideoTargetPath !== operation.targetRelativePath) throw new Error(`整理操作 ${operation.operationId} 不是有效的视频目标`);
+          if (!isVideoName(anchor.name) || operation.pairedVideoTargetPath !== operation.targetRelativePath) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 不是有效的视频目标`);
         } else {
           const pairedSubtitle = deriveSubtitlePath(anchor.name,file.name,operation.pairedVideoTargetPath);
-          if (!isVideoName(anchor.name) || !isSubtitleName(file.name) || pairedSubtitle !== operation.targetRelativePath) throw new Error(`整理操作 ${operation.operationId} 的字幕与视频basename配对不成立`);
+          if (!isVideoName(anchor.name) || !isSubtitleName(file.name) || pairedSubtitle !== operation.targetRelativePath) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 的字幕与视频basename配对不成立`);
         }
         const identityBinding = identities.get(operation.pairedFileId);
         const allowedParents = [anchor.parentDirectoryId,anchorTargets.get(operation.pairedFileId)].filter((parent): parent is string => parent !== undefined);
-        if (!identityBinding || !allowedParents.includes(identityBinding.parent_directory_id) || !identityMatchesBinding(operation.identity,identityBinding)) throw new Error(`整理操作 ${operation.operationId} 的身份/目录与F02导入绑定不一致`);
-        if (configuredTarget(context.configuration,operation.identity.mediaType) !== operation.targetRootId) throw new Error(`整理操作 ${operation.operationId} 的目标根不属于持久化配置`);
+        if (!identityBinding || !allowedParents.includes(identityBinding.parent_directory_id) || !identityMatchesBinding(operation.identity,identityBinding)) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 的身份/目录与F02导入绑定不一致`);
+        if (configuredTarget(context.configuration,operation.identity.mediaType) !== operation.targetRootId) throw new OrganizationAuthorizationError(`整理操作 ${operation.operationId} 的目标根不属于持久化配置`);
       }
       const configuredTargets = [...new Set(plan.operations.map(({targetRootId}) => targetRootId))];
       const authorizedTargets = [...new Set(Object.entries(plan.targetRootByMediaType).map(([mediaType,target]) => {
-        if ((mediaType !== "movie" && mediaType !== "tv" && mediaType !== "anime") || typeof target !== "string" || configuredTarget(context.configuration,mediaType) !== target) throw new Error("整理清单目标映射与持久化配置不匹配");
+        if ((mediaType !== "movie" && mediaType !== "tv" && mediaType !== "anime") || typeof target !== "string" || configuredTarget(context.configuration,mediaType) !== target) throw new OrganizationAuthorizationError("整理清单目标映射与持久化配置不匹配");
         return target;
       }))];
-      if (!sameSet(plan.targetRootIds,authorizedTargets) || configuredTargets.some((target) => !authorizedTargets.includes(target))) throw new Error("整理清单目标根列表与授权映射/操作不匹配");
+      if (!sameSet(plan.targetRootIds,authorizedTargets) || configuredTargets.some((target) => !authorizedTargets.includes(target))) throw new OrganizationAuthorizationError("整理清单目标根列表与授权映射/操作不匹配");
     } finally { client.release(); }
   }
 
@@ -449,6 +463,47 @@ export class PostgresOrganizationStore implements OrganizationStore {
     return result.rowCount === 1;
   }
 
+  async abandonStalePlan(
+    scope: OrganizationScope,
+    taskId: string,
+    operationKey: string,
+    reason: string,
+    now: string,
+  ): Promise<boolean> {
+    await this.ensureSchema();
+    const trimmedReason = reason.trim().slice(0, 1000) || "整理计划已过时，已自动退场";
+    return this.transaction(async (client) => {
+      const planResult = await client.query(
+        `UPDATE library_organization_plans
+            SET status='failed',
+                execute_requested=false,
+                lease_id=NULL,
+                lease_expires_at=NULL,
+                updated_at=$4
+          WHERE account_id=$1
+            AND connected_storage_id=$2
+            AND task_id=$3
+            AND operation_key=$5
+            AND status <> 'completed'`,
+        [scope.accountId, scope.connectedStorageId, taskId, now, operationKey],
+      );
+      if ((planResult.rowCount ?? 0) === 0) return false;
+      await client.query(
+        `UPDATE library_organization_operations
+            SET status='failed',
+                error=COALESCE(NULLIF(error, ''), $5),
+                updated_at=$4
+          WHERE account_id=$1
+            AND connected_storage_id=$2
+            AND task_id=$3
+            AND operation_key=$6
+            AND status IN ('planned','running')`,
+        [scope.accountId, scope.connectedStorageId, taskId, now, trimmedReason, operationKey],
+      );
+      return true;
+    });
+  }
+
   async listRequested(scope: OrganizationScope, limit: number): Promise<Array<{ taskId: string; operationKey: string }>> {
     await this.ensureSchema();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20) throw new RangeError("requested organization page must be 1..20");
@@ -478,6 +533,13 @@ export class PostgresOrganizationStore implements OrganizationStore {
         JOIN library_file_bindings b ON b.account_id=o.account_id AND b.connected_storage_id=o.connected_storage_id AND b.file_id=o.file_id
        WHERE o.account_id=$1 AND o.connected_storage_id=$2 AND o.task_id=$3 AND o.operation_key=$4
          AND o.status='verified' AND o.target_parent_id IS NOT NULL AND b.parent_directory_id<>o.target_parent_id
+         AND NOT EXISTS (
+           SELECT 1 FROM library_organization_operations newer
+            WHERE newer.account_id=o.account_id AND newer.connected_storage_id=o.connected_storage_id
+              AND newer.file_id=o.file_id AND newer.status='verified' AND newer.target_parent_id IS NOT NULL
+              AND (newer.updated_at,newer.task_id,newer.operation_key,newer.operation_id)
+                  > (o.updated_at,o.task_id,o.operation_key,o.operation_id)
+         )
        ORDER BY o.operation_id LIMIT $5`,
       [scope.accountId,scope.connectedStorageId,taskId,operationKey,limit],
     );
@@ -491,7 +553,15 @@ export class PostgresOrganizationStore implements OrganizationStore {
       `SELECT DISTINCT o.task_id,o.operation_key FROM library_organization_operations o
         JOIN library_file_bindings b ON b.account_id=o.account_id AND b.connected_storage_id=o.connected_storage_id AND b.file_id=o.file_id
        WHERE o.account_id=$1 AND o.connected_storage_id=$2 AND o.status='verified' AND o.target_parent_id IS NOT NULL
-         AND b.parent_directory_id<>o.target_parent_id ORDER BY o.task_id,o.operation_key LIMIT $3`,
+         AND b.parent_directory_id<>o.target_parent_id
+         AND NOT EXISTS (
+           SELECT 1 FROM library_organization_operations newer
+            WHERE newer.account_id=o.account_id AND newer.connected_storage_id=o.connected_storage_id
+              AND newer.file_id=o.file_id AND newer.status='verified' AND newer.target_parent_id IS NOT NULL
+              AND (newer.updated_at,newer.task_id,newer.operation_key,newer.operation_id)
+                  > (o.updated_at,o.task_id,o.operation_key,o.operation_id)
+         )
+       ORDER BY o.task_id,o.operation_key LIMIT $3`,
       [scope.accountId,scope.connectedStorageId,limit],
     );
     return result.rows.map((row)=>({taskId:row.task_id,operationKey:row.operation_key}));
@@ -811,7 +881,7 @@ export class PostgresOrganizationStore implements OrganizationStore {
       "SELECT 1 FROM connected_storages WHERE id=$1 AND account_id=$2 AND provider=ANY($3::text[])",
       [scope.connectedStorageId,scope.accountId,REGISTERED_STORAGE_PROVIDERS],
     );
-    if (!result.rowCount) throw new Error("整理网盘不存在或不属于指定账号");
+    if (!result.rowCount) throw new OrganizationAuthorizationError("整理网盘不存在或不属于指定账号");
   }
   private async transaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await this.pool.connect();
@@ -833,7 +903,7 @@ async function readPlan(client: PoolClient, scope: OrganizationScope, taskId: st
 }
 
 async function loadScanAuthorization(client: PoolClient, scope: OrganizationScope, taskId: string, referencedFileIds: readonly string[]): Promise<TrustedScanContext> {
-  if (referencedFileIds.length > 400) throw new Error("整理授权检查超过安全文件上限");
+  if (referencedFileIds.length > 400) throw new OrganizationAuthorizationError("整理授权检查超过安全文件上限");
   const taskResult = await client.query<ScanConfigRow>(
     `SELECT t.status,c.configuration FROM library_scan_tasks t JOIN library_scan_configs c
        ON c.account_id=t.account_id AND c.connected_storage_id=t.connected_storage_id AND c.config_id=t.config_id
@@ -841,11 +911,11 @@ async function loadScanAuthorization(client: PoolClient, scope: OrganizationScop
     [scope.accountId,scope.connectedStorageId,taskId],
   );
   const task = taskResult.rows[0];
-  if (!task || (task.status !== "completed" && task.status !== "partial")) throw new Error("整理必须引用该账号和网盘下已完成或部分完成的扫描任务");
+  if (!task || (task.status !== "completed" && task.status !== "partial")) throw new OrganizationAuthorizationError("整理必须引用该账号和网盘下已完成或部分完成的扫描任务");
   const configuration = asRecord(task.configuration);
   const rootEntries = Array.isArray(configuration.sourceRoots) ? configuration.sourceRoots.map(asRecord) : [];
   const roots = rootEntries.map((root) => ({ directoryId:asNonEmptyString(root.directoryId),name:asNonEmptyString(root.name) }));
-  if (!roots.length || roots.some((root) => !root.directoryId || !root.name) || new Set(roots.map(({directoryId}) => directoryId)).size !== roots.length) throw new Error("持久化扫描配置中的来源根无效");
+  if (!roots.length || roots.some((root) => !root.directoryId || !root.name) || new Set(roots.map(({directoryId}) => directoryId)).size !== roots.length) throw new OrganizationAuthorizationError("持久化扫描配置中的来源根无效");
   const requestedFiles = referencedFileIds.length ? await client.query<ScanFileAuthRow>(
     `SELECT file_id,parent_directory_id,name,is_directory FROM library_scan_task_files
       WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 AND file_id=ANY($4::text[])`,
@@ -873,7 +943,7 @@ async function loadScanAuthorization(client: PoolClient, scope: OrganizationScop
     parentDirectoryId:row.parent_directory_id,
     name:rootNames.get(row.directory_id) ?? pathLeaf(row.path),
   }));
-  if (roots.some(({directoryId}) => !directoryParents.has(directoryId))) throw new Error("扫描任务未保存配置中的全部来源根目录事实");
+  if (roots.some(({directoryId}) => !directoryParents.has(directoryId))) throw new OrganizationAuthorizationError("扫描任务未保存配置中的全部来源根目录事实");
   const parentIds=[...new Set(requestedFiles.rows.filter(({is_directory})=>!is_directory).map(({parent_directory_id})=>parent_directory_id))];
   const fileResult = parentIds.length ? await client.query<ScanFileAuthRow>(
     `SELECT file_id,parent_directory_id,name,is_directory FROM library_scan_task_files
@@ -881,10 +951,10 @@ async function loadScanAuthorization(client: PoolClient, scope: OrganizationScop
       ORDER BY parent_directory_id,file_id LIMIT 1001`,
     [scope.accountId,scope.connectedStorageId,taskId,parentIds],
   ) : { rows:[] as ScanFileAuthRow[] };
-  if (fileResult.rows.length > 1000) throw new Error("所选来源目录同级文件超过1000项，无法在安全上限内准确配对字幕，请缩小整理范围");
+  if (fileResult.rows.length > 1000) throw new OrganizationAuthorizationError("所选来源目录同级文件超过1000项，无法在安全上限内准确配对字幕，请缩小整理范围");
   const files = new Map(fileResult.rows.map((row) => [row.file_id,{fileId:row.file_id,parentDirectoryId:row.parent_directory_id,name:row.name,isDirectory:row.is_directory}]));
-  if (files.size !== fileResult.rows.length || directories.length !== directoryParents.size) throw new Error("扫描任务授权图包含重复provider ID");
-  if (fileResult.rows.some((row) => !directoryParents.has(row.parent_directory_id))) throw new Error("扫描任务文件指向未记录的父目录");
+  if (files.size !== fileResult.rows.length || directories.length !== directoryParents.size) throw new OrganizationAuthorizationError("扫描任务授权图包含重复provider ID");
+  if (fileResult.rows.some((row) => !directoryParents.has(row.parent_directory_id))) throw new OrganizationAuthorizationError("扫描任务文件指向未记录的父目录");
   return {
     configuration,
     sourceRootIds:roots.map(({directoryId}) => directoryId),
@@ -963,7 +1033,7 @@ function safeIdentityOrNull(value: unknown): OrganizationIdentity | null {
 function asNonEmptyString(value: unknown): string { return typeof value === "string" ? value.trim() : ""; }
 function pathLeaf(value: string): string { return value.replace(/\\/g,"/").split("/").filter(Boolean).at(-1) ?? ""; }
 function extension(name: string): string { const dot = name.lastIndexOf("."); return dot > 0 ? name.slice(dot).toLocaleLowerCase("en-US") : ""; }
-function isVideoName(name: string): boolean { return new Set([".mkv",".mp4",".avi",".mov",".wmv",".m4v",".ts",".m2ts",".webm",".flv",".mpg",".mpeg",".3gp"]).has(extension(name)); }
+function isVideoName(name: string): boolean { return VIDEO_EXTENSIONS_WITH_DOT.has(extension(name)); }
 function isSubtitleName(name: string): boolean { return new Set([".srt",".ass",".ssa",".vtt",".sup",".sub",".idx"]).has(extension(name)); }
 
 function validatePlan(plan: OrganizationPlan, key: string): void {

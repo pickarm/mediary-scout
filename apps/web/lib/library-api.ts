@@ -68,6 +68,10 @@ export function apiErrorResponse(error: unknown): Response {
   }
   if (error instanceof ScanScopeError || error instanceof ScanStorageScopeError) return Response.json({ error: error.message }, { status: 404 });
   if (error instanceof ScanStoreInputError) return Response.json({ error: error.message }, { status: 409 });
+  console.error(
+    "[library-api] unexpected error:",
+    error instanceof Error ? (error.stack ?? error.message) : String(error),
+  );
   return Response.json({ error: "库扫描请求暂时无法完成，请稍后重试。" }, { status: 500 });
 }
 

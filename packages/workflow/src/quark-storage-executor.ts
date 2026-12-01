@@ -28,6 +28,7 @@ import {
   isTransferSubmissionPersistenceError,
   notifyTransferSubmitted,
 } from "./transfer-receipt.js";
+import { DEFAULT_VIDEO_EXTENSIONS } from "./video-extensions.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MAX_WRITE_SCOPE_DEPTH = 8;
@@ -38,21 +39,6 @@ const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
  *  the observed lag without stalling a run on a genuinely broken drive. */
 const NAME_CONFLICT_RETRIES = 6;
 const NAME_CONFLICT_RETRY_DELAY_MS = 400;
-
-const DEFAULT_VIDEO_EXTENSIONS = [
-  ".mp4",
-  ".mkv",
-  ".avi",
-  ".mov",
-  ".wmv",
-  ".flv",
-  ".webm",
-  ".m4v",
-  ".mpg",
-  ".mpeg",
-  ".ts",
-  ".m2ts",
-];
 
 export interface QuarkStorageExecutorOptions {
   client: QuarkCookieClient;
@@ -131,10 +117,13 @@ export class QuarkStorageExecutor implements StorageExecutor {
   }> {
     const directoryId = normalizeId(input.directoryId);
     const nativePage = input.page + 1;
+    // 夸克 /file/sort 实际单页上限为 100；传入更大的 pageSize（如整理页 500）会被服务端截断，
+    // 按 100 钳制后才能用 items.length / total 准确判定是否仍有下一页。
+    const effectivePageSize = Math.min(Math.max(1, input.pageSize), 100);
     const page = await this.client.listItemsPage({
       directoryId,
       page: nativePage,
-      size: input.pageSize,
+      size: effectivePageSize,
     });
     const items = page.items.map((item) => {
       const fileId = idOf(item);
@@ -150,9 +139,11 @@ export class QuarkStorageExecutor implements StorageExecutor {
         sizeBytes: sizeOf(item),
       };
     });
-    const hasMore = page.total === null
-      ? items.length === input.pageSize
-      : nativePage * input.pageSize < page.total;
+    const hasMore =
+      items.length > 0 &&
+      (page.total === null
+        ? items.length >= effectivePageSize
+        : nativePage * effectivePageSize < page.total);
     return { items, nextPage: hasMore ? input.page + 1 : null };
   }
 

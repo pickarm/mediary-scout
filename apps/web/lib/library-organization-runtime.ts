@@ -7,6 +7,7 @@ import {
   DEFAULT_MAX_CONSECUTIVE_FAILURES,
   getGuangYaWriteCoordinator,
   LibraryOrganizer,
+  OrganizationAuthorizationError,
   PostgresAutoOrganizationStore,
   PostgresIdentificationStore,
   PostgresOrganizationStore,
@@ -146,9 +147,23 @@ export class OrganizationRuntimeService {
     const requested = await this.store.listRequested(this.scope,Math.min(20,Math.max(1,limit)));
     let processed = 0;
     for (const item of requested) {
-      const plan = await this.executeSlice(item.taskId,item.operationKey);
-      processed += 1;
-      if (plan.status === "completed" || !plan.executeRequested) continue;
+      try {
+        const plan = await this.executeSlice(item.taskId,item.operationKey);
+        processed += 1;
+        if (plan.status === "completed" || !plan.executeRequested) continue;
+      } catch (error) {
+        if (error instanceof OrganizationAuthorizationError) {
+          const message = error.message;
+          await this.store
+            .abandonStalePlan(this.scope, item.taskId, item.operationKey, message, new Date().toISOString())
+            .catch(() => false);
+          console.warn(
+            `[library-organization-runtime] abandoned stale plan task=${item.taskId} key=${item.operationKey} storage=${this.scope.connectedStorageId}: ${message}`,
+          );
+          continue;
+        }
+        throw error;
+      }
     }
     return processed;
   }
@@ -157,16 +172,26 @@ export class OrganizationRuntimeService {
     const keys=await this.store.listVerifiedLocationPlanKeys(this.scope,Math.min(20,Math.max(1,limit)));
     let recovered=0;
     for (const key of keys) {
-      await this.withWriteFence(async()=>{
-        const plan=await this.store.get(this.scope,key.taskId,key.operationKey);
-        if (plan) {
-          await this.store.authorizeExecution(plan);
-          const storage = await this.storageFor(plan.sourceRootIds, plan.targetRootIds);
-          await this.syncVerifiedLocations(plan, storage);
+      try {
+        await this.withWriteFence(async()=>{
+          const plan=await this.store.get(this.scope,key.taskId,key.operationKey);
+          if (plan) {
+            await this.store.authorizeExecution(plan);
+            const storage = await this.storageFor(plan.sourceRootIds, plan.targetRootIds);
+            await this.syncVerifiedLocations(plan, storage);
+          }
+          await this.assertWriteFence();
+        });
+        recovered+=1;
+      } catch (error) {
+        if (error instanceof OrganizationAuthorizationError) {
+          console.warn(
+            `[library-organization-runtime] skipped stale verified recovery task=${key.taskId} key=${key.operationKey} storage=${this.scope.connectedStorageId}: ${error.message}`,
+          );
+          continue;
         }
-        await this.assertWriteFence();
-      });
-      recovered+=1;
+        throw error;
+      }
     }
     return recovered;
   }

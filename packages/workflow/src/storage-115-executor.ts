@@ -9,6 +9,7 @@ import { episodeCodeFromFileName } from "./episode-code.js";
 import { isPan115AuthError } from "./pan115-cookie-client.js";
 import type { StorageExecutor, UnparsedVideoFile } from "./ports.js";
 import { notifyTransferSubmitted } from "./transfer-receipt.js";
+import { DEFAULT_VIDEO_EXTENSIONS } from "./video-extensions.js";
 
 /**
  * Depth bound for the recursive video collectors, matching listTree's default.
@@ -33,21 +34,6 @@ const SUBTITLE_LANDING_DEPTH = 1;
  *  package is not submitted: a dead assrt mirror or a 115 quota refusal rejects
  *  every file the same way — no point paying a call per file to learn it. */
 const SUBTITLE_MAX_CONSECUTIVE_REJECTIONS = 3;
-
-const DEFAULT_VIDEO_EXTENSIONS = [
-  ".mp4",
-  ".mkv",
-  ".avi",
-  ".mov",
-  ".wmv",
-  ".flv",
-  ".webm",
-  ".m4v",
-  ".mpg",
-  ".mpeg",
-  ".ts",
-  ".m2ts",
-];
 
 const DEFAULT_PAN115_RISK_PATTERNS = [
   /请求.*频繁/,

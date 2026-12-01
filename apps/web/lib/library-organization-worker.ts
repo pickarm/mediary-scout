@@ -61,7 +61,14 @@ async function queryRunnableScopes(after:{accountId:string;connectedStorageId:st
           OR EXISTS(SELECT 1 FROM library_organization_operations o JOIN library_file_bindings b
             ON b.account_id=o.account_id AND b.connected_storage_id=o.connected_storage_id AND b.file_id=o.file_id
             WHERE o.account_id=s.account_id AND o.connected_storage_id=s.id AND o.status='verified'
-              AND o.target_parent_id IS NOT NULL AND b.parent_directory_id<>o.target_parent_id))
+              AND o.target_parent_id IS NOT NULL AND b.parent_directory_id<>o.target_parent_id
+              AND NOT EXISTS (
+                SELECT 1 FROM library_organization_operations newer
+                 WHERE newer.account_id=o.account_id AND newer.connected_storage_id=o.connected_storage_id
+                   AND newer.file_id=o.file_id AND newer.status='verified' AND newer.target_parent_id IS NOT NULL
+                   AND (newer.updated_at,newer.task_id,newer.operation_key,newer.operation_id)
+                       > (o.updated_at,o.task_id,o.operation_key,o.operation_id)
+              )))
       ORDER BY s.account_id,s.id LIMIT $${limitIndex}`,
     params,
   );

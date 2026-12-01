@@ -401,3 +401,44 @@ describe("createDirectory tolerates UC's eventually-consistent listing", () => {
     await expect(exec.createDirectory({ name: "Season 1", parentId: "ROOT" })).rejects.toThrow(/50000/);
   });
 });
+
+describe("QuarkStorageExecutor listDirectoryPage", () => {
+  it("clamps requested pageSize above 100 to Quark server limit and computes nextPage accurately", async () => {
+    const { client } = makeFakeClient();
+    const calls: Array<{ directoryId: string; page?: number; size?: number }> = [];
+    const paged = {
+      ...client,
+      async listItemsPage(input: { directoryId: string; page?: number; size?: number }) {
+        calls.push(input);
+        if ((input.page ?? 1) === 1) {
+          return {
+            items: Array.from({ length: 100 }, (_, i) => ({
+              fid: `fid_${i}`,
+              file_name: `Ep${i}.mkv`,
+              dir: false,
+              size: 1024,
+            })),
+            total: null,
+          };
+        }
+        return {
+          items: [{ fid: "fid_100", file_name: "Ep100.mkv", dir: false, size: 1024 }],
+          total: null,
+        };
+      },
+    };
+    const exec = new QuarkStorageExecutor({
+      client: paged as never,
+      writeScopeDirectoryIds: ["ROOT"],
+    });
+
+    const page0 = await exec.listDirectoryPage({ directoryId: "ROOT", page: 0, pageSize: 500 });
+    expect(page0.nextPage).toBe(1);
+    const page1 = await exec.listDirectoryPage({ directoryId: "ROOT", page: 1, pageSize: 500 });
+    expect(page1.nextPage).toBeNull();
+    expect(calls).toEqual([
+      { directoryId: "ROOT", page: 1, size: 100 },
+      { directoryId: "ROOT", page: 2, size: 100 },
+    ]);
+  });
+});

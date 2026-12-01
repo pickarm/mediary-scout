@@ -57,6 +57,8 @@ interface Dir {
   parentId: string | null;
 }
 
+import { VIDEO_EXTENSION_REGEX } from "../video-extensions.js";
+
 interface File {
   id: string;
   name: string;
@@ -64,7 +66,7 @@ interface File {
   sizeBytes: number;
 }
 
-const VIDEO_EXTENSIONS = /\.(mkv|mp4|avi|ts|m2ts|mov|flv|wmv)$/i;
+const VIDEO_EXTENSIONS = VIDEO_EXTENSION_REGEX;
 const SUBTITLE_EXTENSIONS = /\.(srt|ass|ssa|sub|idx|vtt|sup|smi)$/i;
 
 /** The storage surface the sandbox depends on — the simulator and the real 115

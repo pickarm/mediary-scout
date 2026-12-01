@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Pool } from "pg";
 import type { GuangYaClient } from "../guangya-client.js";
+import { VIDEO_EXTENSIONS_WITH_DOT } from "../video-extensions.js";
 import {
   addStableCollisionSuffix,
   DEFAULT_NAMING_TEMPLATES,
@@ -140,7 +141,7 @@ export class OrganizationConflictError extends Error { constructor(message: stri
 const DEFAULT_LEASE_MS = 120_000;
 const PAGE_SIZE = 500;
 const MAX_PAGES = 10_000;
-const VIDEO_EXTENSIONS = new Set([".mkv", ".mp4", ".avi", ".mov", ".wmv", ".m4v", ".ts", ".m2ts", ".webm"]);
+const VIDEO_EXTENSIONS = VIDEO_EXTENSIONS_WITH_DOT;
 const SUBTITLE_EXTENSIONS = new Set([".srt", ".ass", ".ssa", ".vtt", ".sup", ".sub", ".idx"]);
 
 /** Planner and resumable executor. It only touches file IDs proven by the supplied graph. */
@@ -397,9 +398,23 @@ export class LibraryOrganizer {
     return last;
   }
 
+  /** 写前初读仅对瞬态跨目录重复 ID 做有界退避等待收敛，不改变真实缺失或非重复报错行为。 */
+  private async readInitialLocation(operation: OrganizationOperation, targetParentId: string): Promise<{ fileId: string; parentId: string; name: string; isDirectory: boolean } | null> {
+    const known = unique([operation.originalParentId, targetParentId]);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.options.storage.read(operation.fileId, known);
+      } catch (error) {
+        const isTransientDuplicate = error instanceof Error && /回读到重复(?:provider ID|fileID)/u.test(error.message);
+        if (!isTransientDuplicate || attempt >= this.readbackRetryDelaysMs.length) throw error;
+        await this.sleep(this.readbackRetryDelaysMs[attempt]!);
+      }
+    }
+  }
+
   private async reconcileAndExecute(operation: OrganizationOperation, targetParentId: string): Promise<{ parentId: string; name: string }> {
     // The provider has no get-by-ID/breadcrumb API. Read back by listing only known source/target parents.
-    let current = await this.options.storage.read(operation.fileId, unique([operation.originalParentId, targetParentId]));
+    let current = await this.readInitialLocation(operation, targetParentId);
     if (!current) throw new OrganizationConflictError("源文件ID未能在已知父目录读回，拒绝执行");
     if (current.isDirectory) throw new OrganizationConflictError("整理对象变成目录，拒绝执行");
     if (current.parentId === targetParentId && current.name === operation.targetName) return { parentId: current.parentId, name: current.name };
@@ -693,11 +708,13 @@ function safeError(error: unknown): string { return error instanceof Error ? err
 
 export function createGuangYaOrganizationStorage(client: Pick<GuangYaClient,"listFilesPage"|"createDir"|"renameFile"|"moveFiles">): OrganizationStorage {
   const list = async (parentId: string) => {
-    const result: { fileId:string; parentId:string; name:string; isDirectory:boolean }[] = [];
+    const byId = new Map<string, { fileId:string; parentId:string; name:string; isDirectory:boolean }>();
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const response = await client.listFilesPage(parentId,page,PAGE_SIZE);
-      result.push(...response.items.map((item) => ({ fileId:item.fileId,parentId:item.parentId,name:item.fileName,isDirectory:item.resType === 2 })));
-      if (!response.hasMore) return result;
+      for (const item of response.items) {
+        byId.set(item.fileId, { fileId:item.fileId,parentId:item.parentId,name:item.fileName,isDirectory:item.resType === 2 });
+      }
+      if (!response.hasMore) return [...byId.values()];
     }
     throw new Error("目标目录分页超过安全上限");
   };
@@ -705,7 +722,7 @@ export function createGuangYaOrganizationStorage(client: Pick<GuangYaClient,"lis
     list,
     async read(fileId, knownParentIds) {
       const matches: { fileId:string; parentId:string; name:string; isDirectory:boolean }[] = [];
-      for (const parentId of knownParentIds) matches.push(...(await list(parentId)).filter((item) => item.fileId === fileId && item.parentId === parentId));
+      for (const parentId of unique([...knownParentIds])) matches.push(...(await list(parentId)).filter((item) => item.fileId === fileId && item.parentId === parentId));
       if (matches.length > 1) throw new OrganizationConflictError("按已知父目录回读到重复fileID，无法确定实际位置");
       return matches[0] ?? null;
     },

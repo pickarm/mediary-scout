@@ -1,6 +1,7 @@
 import type { MediaTitle } from "../domain.js";
 import type { StorageExecutor } from "../ports.js";
 import { legacyMediaLibraryFolderName, mediaLibraryFolderName } from "../media-library-folder.js";
+import { VIDEO_EXTENSIONS_WITH_DOT } from "../video-extensions.js";
 import type { LibraryDirectoryBinding, LibraryPhysicalFileBinding, LibraryStore } from "./types.js";
 
 /**
@@ -99,21 +100,7 @@ export function protectExistingFromPlan(plan: AcquisitionDirectoryBindingPlan | 
 
 const PAGE_SIZE = 500;
 const MAX_FILES = 5_000;
-const VIDEO_EXTENSIONS = new Set([
-  ".mkv",
-  ".mp4",
-  ".m4v",
-  ".avi",
-  ".mov",
-  ".wmv",
-  ".flv",
-  ".ts",
-  ".m2ts",
-  ".mpg",
-  ".mpeg",
-  ".webm",
-  ".3gp",
-]);
+const VIDEO_EXTENSIONS = VIDEO_EXTENSIONS_WITH_DOT;
 
 function hasVideoExtension(path: string): boolean {
   const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));

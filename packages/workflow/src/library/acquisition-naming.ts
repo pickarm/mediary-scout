@@ -4,6 +4,7 @@ import type { StorageExecutor } from "../ports.js";
 import { initializeWorkflowPostgresSchema } from "../postgres.js";
 import type { Pool } from "pg";
 import { legacyMediaLibraryFolderName, mediaLibraryFolderName } from "../media-library-folder.js";
+import { VIDEO_EXTENSIONS_WITH_DOT } from "../video-extensions.js";
 import type { AcquisitionDirectoryBindingPlan } from "./acquisition-bindings.js";
 import {
   addStableCollisionSuffix,
@@ -30,9 +31,7 @@ const CONFIGURATION_PAGE_SIZE = 100;
 const MAX_DIRECTORY_DEPTH = 8;
 const MAX_DIRECTORIES_WALKED = 1_024;
 const SUBTITLE_EXTENSIONS = new Set([".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".smi"]);
-const VIDEO_EXTENSIONS = new Set([
-  ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm", ".3gp",
-]);
+const VIDEO_EXTENSIONS = VIDEO_EXTENSIONS_WITH_DOT;
 
 export type AcquisitionNamingErrorCode =
   | "ACQUISITION_NAMING_TEMPLATE_CONFLICT"

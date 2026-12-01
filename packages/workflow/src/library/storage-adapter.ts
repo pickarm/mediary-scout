@@ -41,7 +41,8 @@ export function createStorageOrganizationStorage(executor: StorageExecutor): Org
   };
 
   const list = async (parentId: string): Promise<readonly OrganizationItem[]> => {
-    const items: OrganizationItem[] = [];
+    // 按 fileId 去重：网盘分页按 updated_at 排序时，并发写入可能导致同一文件跨页漂移被重复返回。
+    const byId = new Map<string, OrganizationItem>();
     const seen = new Set<string>();
     let pageNumber = 0;
     let cursor: string | undefined;
@@ -63,10 +64,10 @@ export function createStorageOrganizationStorage(executor: StorageExecutor): Org
           name: item.name,
           isDirectory: item.isDirectory,
         };
-        items.push(mapped);
+        byId.set(mapped.fileId, mapped);
         cache(mapped);
       }
-      if (page.nextPage === null) return items;
+      if (page.nextPage === null) return [...byId.values()];
       pageNumber = page.nextPage;
       cursor = page.nextCursor;
     }

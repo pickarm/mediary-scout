@@ -15,6 +15,7 @@ import {
   computeNamingTemplatesFingerprint,
   createStorageOrganizationStorage,
   DEFAULT_NAMING_TEMPLATES,
+  IdentificationService,
   LibraryOrganizer,
   LibraryScanner,
   PostgresAutoOrganizationStore,
@@ -97,6 +98,9 @@ async function main() {
   let wslKeepAlive = null;
   let browser = null;
   const serverLogs = [];
+  const consoleErrors = [];
+  const pageErrors = [];
+  const serverErrors = [];
 
   try {
     console.log("[E2E] 1/6 启动本机 WSL PostgreSQL 18.6 临时容器...");
@@ -270,15 +274,21 @@ async function main() {
     const page = await context.newPage();
     page.setDefaultTimeout(12_000);
 
-    const consoleErrors = [];
-    const pageErrors = [];
-    const serverErrors = [];
     page.on("console", (msg) => {
       if (msg.type() === "error") consoleErrors.push(msg.text());
     });
     page.on("pageerror", (err) => pageErrors.push(err.message));
     page.on("response", (res) => {
-      if (res.status() >= 400) serverErrors.push(`${res.status()} ${res.url()}`);
+      if (res.status() >= 400) {
+        const prefix = `${res.status()} ${res.url()}`;
+        serverErrors.push(prefix);
+        void res.text().then((txt) => {
+          if (txt) {
+            const idx = serverErrors.indexOf(prefix);
+            if (idx >= 0) serverErrors[idx] = `${prefix} :: ${txt.slice(0, 300)}`;
+          }
+        }).catch(() => {});
+      }
     });
 
     // 场景 1：真实登录并进入 /library/manage
@@ -333,13 +343,21 @@ async function main() {
     );
 
     // 场景 3：验证「停止整理」按钮、防重复启动互斥与单一网盘栏（无旧整理管理卡片）
+    const stopSeedNow = new Date().toISOString();
     await scanStore.createTask({
       taskId: "scan-stop-test",
       scope,
       configuration: activeConfig,
       roots: activeConfig.sourceRoots,
-      now: new Date().toISOString(),
+      now: stopSeedNow,
     });
+    await scanStore.claimTask(
+      scope,
+      "scan-stop-test",
+      "e2e-hold-lease",
+      stopSeedNow,
+      new Date(Date.now() + 60_000).toISOString(),
+    );
     await page.click('[data-testid="btn-refresh-history"]');
     await page.waitForSelector('[data-testid="btn-stop-organize-top"]');
     await page.waitForSelector('[data-testid="btn-stop-organize-history"]');
@@ -726,12 +744,265 @@ async function main() {
     assert((await page.locator("[data-created-at].is-new").count()) === 0, "刷新后通知页不应再恢复 NEW 未读标记");
     assert((await page.locator('[data-testid="notifications-unread-badge"]').count()) === 0, "刷新后侧边栏未读角标应保持清零状态");
 
-    assert(consoleErrors.length === 0, `浏览器存在控制台报错: ${consoleErrors.join(" | ")}`);
-    assert(pageErrors.length === 0, `浏览器存在未捕获异常: ${pageErrors.join(" | ")}`);
     assert(serverErrors.length === 0, `服务端出现 4xx/5xx 响应: ${serverErrors.join(" | ")}`);
+    assert(pageErrors.length === 0, `浏览器存在未捕获异常: ${pageErrors.join(" | ")}`);
+    assert(consoleErrors.length === 0, `浏览器存在控制台报错: ${consoleErrors.join(" | ")}`);
 
-    console.log("[E2E] 5/6 全部 9 大交互场景、无头按钮与真库状态断言通过！");
+    // 场景 10：.rmvb 老剧扫库 -> 自动识别 -> 入库 -> 进程内 Worker 自动整理保留 .rmvb 与中文字幕
+    const rmvbState = readFakeState(statePath);
+    rmvbState.items.push(
+      { fileId: "dir-ds9", parentId: "dir-tv", name: "星际迷航：深空九号 (1993) {tmdb-580}", isDirectory: true, sizeBytes: null },
+      { fileId: "dir-ds9-s3", parentId: "dir-ds9", name: "Season 03", isDirectory: true, sizeBytes: null },
+      { fileId: "file-ds9-rmvb", parentId: "dir-ds9-s3", name: "S03E12.rmvb", isDirectory: false, sizeBytes: 203_300_000 },
+      { fileId: "file-ds9-sub", parentId: "dir-ds9-s3", name: "S03E12.zh-Hans.srt", isDirectory: false, sizeBytes: 42_000 },
+    );
+    writeFakeState(statePath, rmvbState);
+
+    const rmvbScanId = "scan-rmvb-e2e";
+    await scanStore.createTask({
+      taskId: rmvbScanId,
+      scope,
+      configuration: breakerConfig,
+      roots: breakerConfig.sourceRoots,
+      now: new Date().toISOString(),
+    });
+    await scanDriver.resume(scope, rmvbScanId);
+    await scanDriver.waitForIdle(scope, rmvbScanId);
+
+    const idService = new IdentificationService({
+      pool,
+      scanStore,
+      identificationStore: idStore,
+      libraryStore,
+      tmdb: {
+        async search(query) {
+          if (query.includes("深空九号")) {
+            return [{
+              tmdbId: 580,
+              mediaType: "tv",
+              title: "星际迷航：深空九号",
+              originalTitle: "Star Trek: Deep Space Nine",
+              year: 1993,
+              reason: "TMDB",
+            }];
+          }
+          return [];
+        },
+        async getTitle(tmdbId, mediaType) {
+          if (tmdbId === 580 && mediaType === "tv") {
+            return {
+              id: 580,
+              mediaType: "tv",
+              title: "星际迷航：深空九号",
+              originalTitle: "Star Trek: Deep Space Nine",
+              year: 1993,
+              overview: "Deep Space Nine",
+              posterPath: null,
+              backdropPath: null,
+              originCountries: ["US"],
+              genreIds: [10765],
+              seasons: [{ seasonNumber: 3, episodeCount: 26 }],
+            };
+          }
+          throw new Error(`unexpected TMDB title lookup ${mediaType}:${tmdbId}`);
+        },
+        async getSeason(tmdbId, seasonNo) {
+          if (tmdbId === 580 && seasonNo === 3) {
+            return [{ episodeNumber: 12, airDate: "1995-01-09", title: "Past Tense, Part II" }];
+          }
+          return [];
+        },
+      },
+    });
+    await idService.enqueueForScan(scope, rmvbScanId);
+    await idService.drainPending(scope, 10);
+
+    const rmvbResults = await idStore.listResults(scope, rmvbScanId, { limit: 200 });
+    const rmvbResult = rmvbResults.find((item) => item.fileId === "file-ds9-rmvb");
+    assert(rmvbResult?.status === "confirmed" && rmvbResult.importStatus === "imported", `S03E12.rmvb 应自动识别并入库，实际 status=${rmvbResult?.status} importStatus=${rmvbResult?.importStatus}`);
+
+    const rmvbPlanInput = await orgStore.derivePlanInput(scope, rmvbScanId, {
+      fileIds: ["file-ds9-rmvb"],
+      limit: 10,
+      operationKey: "e2e-rmvb-org",
+    });
+    await organizer.plan({ ...rmvbPlanInput, operationKey: "e2e-rmvb-org" });
+    await orgStore.requestExecution(scope, rmvbScanId, "e2e-rmvb-org", new Date().toISOString());
+
+    await waitFor(
+      async () => {
+        const plan = await orgStore.get(scope, rmvbScanId, "e2e-rmvb-org");
+        return plan?.status === "completed";
+      },
+      { timeoutMs: 30_000, intervalMs: 500, label: "后台 Worker 自动完成 .rmvb 与字幕整理" },
+    );
+    const stAfterRmvb = readFakeState(statePath);
+    const landedRmvb = stAfterRmvb.items.find((item) => item.fileId === "file-ds9-rmvb");
+    const landedSub = stAfterRmvb.items.find((item) => item.fileId === "file-ds9-sub");
+    assert(landedRmvb?.name === "星际迷航：深空九号 - S03E12.rmvb", `整理后应保留 .rmvb 扩展名，实际为 ${landedRmvb?.name}`);
+    assert(landedSub?.name === "星际迷航：深空九号 - S03E12.zh-Hans.srt", `整理后字幕应随 .rmvb 配对，实际为 ${landedSub?.name}`);
+
+    await page.goto(`${BASE_URL}/library/manage`);
+    await page.waitForSelector('[data-testid="btn-refresh-history"]');
+    await waitFor(
+      async () => (await page.textContent("body"))?.includes("星际迷航：深空九号 - S03E12.rmvb"),
+      { label: "页面整理记录展示已完成整理的 .rmvb 文件" },
+    );
+
+    // 场景 11：过时僵尸整理计划由后台 Worker 自动退场 + 「重试失败项」跳过过期计划且绝不锁死新建按钮
+    const staleTaskId = "scan-stale-e2e";
+    const staleFileId = "file-stale-moved";
+    const staleTs = new Date(Date.now() - 60_000).toISOString();
+    await scanStore.createTask({
+      taskId: staleTaskId,
+      scope,
+      configuration: breakerConfig,
+      roots: breakerConfig.sourceRoots,
+      now: staleTs,
+    });
+    await scanStore.claimTask(scope, staleTaskId, "stale-lease", staleTs, new Date(Date.now() + 60_000).toISOString());
+    await pool.query(
+      "INSERT INTO library_scan_directories(account_id,connected_storage_id,task_id,directory_id,parent_directory_id,path,next_page,status) VALUES($1,$2,$3,'dir-stale-old','dir-movies','电影/旧位置',0,'done') ON CONFLICT DO NOTHING",
+      [ACCOUNT_ID, STORAGE_ID, staleTaskId],
+    );
+    await pool.query(
+      "INSERT INTO library_scan_files(account_id,connected_storage_id,file_id,parent_directory_id,name,is_directory,path) VALUES($1,$2,$3,'dir-stale-old','StaleFilm (2020).mkv',false,'电影/旧位置/StaleFilm (2020).mkv') ON CONFLICT DO NOTHING",
+      [ACCOUNT_ID, STORAGE_ID, staleFileId],
+    );
+    await pool.query(
+      "INSERT INTO library_scan_task_files(account_id,connected_storage_id,task_id,file_id,parent_directory_id,name,is_directory,path) VALUES($1,$2,$3,$4,'dir-stale-old','StaleFilm (2020).mkv',false,'电影/旧位置/StaleFilm (2020).mkv') ON CONFLICT DO NOTHING",
+      [ACCOUNT_ID, STORAGE_ID, staleTaskId, staleFileId],
+    );
+    await scanStore.finishTask({
+      scope,
+      taskId: staleTaskId,
+      leaseId: "stale-lease",
+      status: "completed",
+      now: staleTs,
+    });
+    await pool.query(
+      "INSERT INTO library_identification_jobs(account_id,connected_storage_id,task_id,status,attempts,created_at,updated_at) VALUES($1,$2,$3,'completed',1,$4,$4) ON CONFLICT DO NOTHING",
+      [ACCOUNT_ID, STORAGE_ID, staleTaskId, staleTs],
+    );
+    await pool.query(
+      "INSERT INTO library_scan_identifications(account_id,connected_storage_id,task_id,file_id,status,reason,evidence,candidates,media_type,tmdb_id,season_number,episode_codes,import_status,manual,updated_at) VALUES($1,$2,$3,$4,'confirmed','历史已完成识别','[]'::jsonb,'[]'::jsonb,'movie',77701,1,'[\"S01E01\"]'::jsonb,'imported',false,$5) ON CONFLICT DO NOTHING",
+      [ACCOUNT_ID, STORAGE_ID, staleTaskId, staleFileId, staleTs],
+    );
+    await libraryStore.importExistingMedia({
+      accountId: ACCOUNT_ID,
+      connectedStorageId: STORAGE_ID,
+      title: {
+        id: "tmdb_movie_77701",
+        tmdbId: 77701,
+        type: "movie",
+        title: "过时测试影片",
+        originalTitle: "StaleFilm",
+        year: 2020,
+        aliases: [],
+      },
+      season: {
+        id: "tmdb_movie_77701_movie",
+        mediaTitleId: "tmdb_movie_77701",
+        seasonNumber: 1,
+        status: "active",
+        qualityPreference: "",
+        storageDirectoryId: "dir-movies",
+        totalEpisodes: 1,
+        latestAiredEpisode: 1,
+        latestAiredSource: "unknown",
+      },
+      episodes: [],
+      files: [{ fileId: staleFileId, parentDirectoryId: "dir-stale-old", episodeCode: "S01E01" }],
+      directories: [{ directoryId: "dir-movies", parentDirectoryId: null }],
+      now: staleTs,
+    });
+    const stalePlanInput = await orgStore.derivePlanInput(scope, staleTaskId, {
+      fileIds: [staleFileId],
+      limit: 5,
+      operationKey: "org-stale-e2e",
+    });
+    await organizer.plan(stalePlanInput);
+    // 模拟另一个后续任务已移动该文件并更新了 binding 目录，同时强制把旧计划标为 planned + execute_requested=true 复现线上死循环。
+    await pool.query(
+      "INSERT INTO library_directory_bindings(account_id,connected_storage_id,directory_id,parent_directory_id,media_title_id,tracked_season_id,media_type,tmdb_id,season_number,exclusive,bound_at) VALUES($1,$2,'dir-stale-moved-target','dir-movies','tmdb_movie_77701','tmdb_movie_77701_movie','movie',77701,1,false,$3) ON CONFLICT DO NOTHING",
+      [ACCOUNT_ID, STORAGE_ID, staleTs],
+    );
+    await pool.query(
+      "UPDATE library_file_bindings SET parent_directory_id='dir-stale-moved-target' WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=$3",
+      [ACCOUNT_ID, STORAGE_ID, staleFileId],
+    );
+    await orgStore.requestExecution(scope, staleTaskId, "org-stale-e2e", new Date().toISOString());
+
+    await waitFor(
+      async () => {
+        const plan = await orgStore.get(scope, staleTaskId, "org-stale-e2e");
+        return plan?.status === "failed" && plan.executeRequested === false;
+      },
+      { timeoutMs: 20_000, intervalMs: 400, label: "过时整理计划被后台 Worker 自动退场" },
+    );
+    const abandonedPlan = await orgStore.get(scope, staleTaskId, "org-stale-e2e");
+    assert(
+      abandonedPlan?.operations.some((op) => (op.error ?? "").includes("与F02导入绑定不一致")),
+      `过时计划应由授权校验失败触发自动退场，实际操作错误为 ${JSON.stringify(abandonedPlan?.operations.map((op) => ({ status: op.status, error: op.error })))}`,
+    );
+
+    await page.reload();
+    await page.waitForSelector('[data-testid="btn-start-scan"]');
+    assert(!(await page.isDisabled('[data-testid="btn-start-scan"]')), "过时计划退场后「开始单次整理」按钮不得卡死在禁用状态");
+
+    const retryRes = await page.request.post(`${BASE_URL}/api/library/organization-history`, {
+      headers: { origin: BASE_URL },
+      data: { storageId: STORAGE_ID, action: "retry_failed" },
+    });
+    assert(retryRes.status() === 200, `重试失败项接口应返回 200，实际 ${retryRes.status()}`);
+    const retryBody = await retryRes.json();
+    assert(retryBody.skippedStalePlans >= 1 && retryBody.retriedPlans === 0, `重试失败项应跳过过时僵尸计划，实际为 ${JSON.stringify(retryBody)}`);
+    const staleAfterRetry = await orgStore.get(scope, staleTaskId, "org-stale-e2e");
+    assert(staleAfterRetry?.executeRequested === false, "重试失败项不得重新激活已过时的整理计划");
+
+    // 场景 12：核心页面导航与基础接口巡检
+    for (const routeCheck of [
+      { path: "/", expectText: "搜索" },
+      { path: "/?tab=library", expectText: "沙丘" },
+      { path: "/activity", expectText: "活动" },
+      { path: "/notifications", expectText: "通知" },
+      { path: "/system", expectText: "PostgreSQL" },
+      { path: "/settings", expectText: "设置" },
+    ]) {
+      await page.goto(`${BASE_URL}${routeCheck.path}`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await waitFor(
+        async () => (await page.textContent("body"))?.includes(routeCheck.expectText),
+        { timeoutMs: 20_000, label: `页面 ${routeCheck.path} 渲染核心内容` },
+      );
+    }
+
+    const healthRes = await page.request.get(`${BASE_URL}/api/health`);
+    assert(healthRes.status() === 200, `/api/health 应返回 200，实际为 ${healthRes.status()}`);
+    const sysRes = await page.request.get(`${BASE_URL}/api/system/info`);
+    assert(sysRes.status() === 200, `/api/system/info 应返回 200，实际为 ${sysRes.status()}`);
+    const mediaApiRes = await page.request.get(`${BASE_URL}/api/library/media`);
+    assert(mediaApiRes.status() === 200, `/api/library/media 应返回 200，实际为 ${mediaApiRes.status()}`);
+    const ds9MediaRes = await page.request.get(`${BASE_URL}/api/library/media?search=${encodeURIComponent("深空九号")}`);
+    assert(ds9MediaRes.status() === 200, `/api/library/media 搜索应返回 200，实际为 ${ds9MediaRes.status()}`);
+    const ds9MediaBody = await ds9MediaRes.json();
+    assert(
+      Array.isArray(ds9MediaBody.items) && ds9MediaBody.items.some((item) => item.tmdbId === 580),
+      `媒体库查询接口应能检索到 .rmvb 入库作品深空九号 (tmdbId=580)，实际为 ${JSON.stringify(ds9MediaBody)}`,
+    );
+    const badImgRes = await page.request.get(`${BASE_URL}/api/tmdb/image/w999/bad.svg`);
+    assert(badImgRes.status() === 400, `非法 TMDB 图片尺寸应被拦截返回 400，实际为 ${badImgRes.status()}`);
+
+    assert(serverErrors.length === 0, `服务端出现 4xx/5xx 响应: ${serverErrors.join(" | ")}`);
+    assert(pageErrors.length === 0, `浏览器存在未捕获异常: ${pageErrors.join(" | ")}`);
+    assert(consoleErrors.length === 0, `浏览器存在控制台报错: ${consoleErrors.join(" | ")}`);
+    const unexpectedDrainErrors = serverLogs.join("").match(/drain failed for storage/gu) ?? [];
+    assert(unexpectedDrainErrors.length === 0, `服务端出现未收敛的整理死循环错误日志: ${unexpectedDrainErrors.length}`);
+
+    console.log("[E2E] 5/6 全部 12 大全链路业务场景、无头按钮与真库状态断言通过！");
   } catch (error) {
+    console.error("[E2E-DEBUG] serverErrors=", JSON.stringify(serverErrors));
+    console.error("[E2E-DEBUG] consoleErrors=", JSON.stringify(consoleErrors));
+    console.error("[E2E-DEBUG] pageErrors=", JSON.stringify(pageErrors));
     if (pool) {
       const safeQuery = async (sql) => {
         try {
@@ -768,6 +1039,13 @@ async function main() {
       console.error("[E2E-DEBUG] fakeFile=", JSON.stringify(readFileSync(statePath, "utf8")));
     } catch { /* ignore */ }
     if (serverLogs.length > 0) {
+      const api500Lines = serverLogs
+        .join("")
+        .split(/\r?\n/u)
+        .filter((line) => line.includes("[library-api]") || line.includes("Error:"));
+      if (api500Lines.length > 0) {
+        console.error("[E2E-DEBUG] serverErrorLines=", api500Lines.slice(-30).join("\n"));
+      }
       console.error("[E2E-DEBUG] serverLogsTail=", serverLogs.slice(-40).join(""));
     }
     throw error;

@@ -33,26 +33,12 @@ import {
   isTransferSubmissionPersistenceError,
   notifyTransferSubmitted,
 } from "./transfer-receipt.js";
+import { DEFAULT_VIDEO_EXTENSIONS } from "./video-extensions.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
 /** 个人云根目录 id — a plain non-empty id (unlike 光鸭's "" root). */
 const TIANYI_ROOT_FOLDER_ID = "-11";
-
-const DEFAULT_VIDEO_EXTENSIONS = [
-  ".mp4",
-  ".mkv",
-  ".avi",
-  ".mov",
-  ".wmv",
-  ".flv",
-  ".webm",
-  ".m4v",
-  ".mpg",
-  ".mpeg",
-  ".ts",
-  ".m2ts",
-];
 
 export interface TianyiStorageExecutorOptions {
   client: TianyiClient;

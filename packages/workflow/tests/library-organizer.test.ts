@@ -6,6 +6,7 @@ import {
   createGuangYaOrganizationStorage,
   renderExpectedVideoTarget,
   type OrganizationFileFact,
+  type OrganizationIdentity,
   type OrganizationPlan,
   type OrganizationScope,
   type OrganizationOperation,
@@ -43,6 +44,7 @@ class MemoryStore implements OrganizationStore {
   async authorizeExecution() {}
   async requestExecution() { return false; }
   async pause() { return false; }
+  async abandonStalePlan() { return false; }
   async listRequested() { return []; }
   async listPlans() { return []; }
   async getPlanSummary() { return null; }
@@ -389,5 +391,86 @@ describe("safe library organizer", () => {
       input([confirmed("v-tampered", "src", "TamperedName.mkv", { tagSourceName: "Film (2024) - 2160p.BluRay.HEVC-CHD.mkv" })]),
     );
     expect(plan.operations[0]?.targetRelativePath).toBe("Film (2024) [tmdbid=123]/Film (2024) - 2160p.BluRay.HEVC-CHD.mkv");
+  });
+
+  it("organizes .rmvb videos with matched subtitles while preserving .rmvb extension", async () => {
+    const store = new MemoryStore();
+    const storage = new MemoryStorage();
+    storage.items.set("v-rmvb", { fileId: "v-rmvb", parentId: "src", name: "S03E12.rmvb", isDirectory: false });
+    storage.items.set("s-rmvb", { fileId: "s-rmvb", parentId: "src", name: "S03E12.zh-Hans.srt", isDirectory: false });
+    const tvIdentity: OrganizationIdentity = {
+      mediaTitleId: "tmdb_tv_580",
+      trackedSeasonId: "tmdb_tv_580_s3",
+      mediaType: "tv",
+      title: "星际迷航：深空九号",
+      originalTitle: "Star Trek: Deep Space Nine",
+      year: 1993,
+      tmdbId: 580,
+      season: 3,
+      episode: 12,
+      episodeCode: "S03E12",
+    };
+    const organizer = new LibraryOrganizer({ sleep: async () => {}, store, storage, idFactory: () => "rmvb-org" });
+    const planned = await organizer.plan({
+      scope,
+      taskId: "task",
+      operationKey: "organize-rmvb",
+      sourceRoots: ["src"],
+      targetRoots: ["target"],
+      templates: {
+        tvDirectory: "{title} ({year}) [tmdbid={tmdbId}]",
+        seasonDirectory: "Season {season:02}",
+        episodeFile: "{title} - {episodeCode}{ext}",
+      },
+      graph: {
+        directories: [
+          { directoryId: "src", parentDirectoryId: null, name: "Source" },
+          { directoryId: "target", parentDirectoryId: null, name: "Target" },
+        ],
+        files: [
+          { fileId: "v-rmvb", parentDirectoryId: "src", name: "S03E12.rmvb", isDirectory: false },
+          { fileId: "s-rmvb", parentDirectoryId: "src", name: "S03E12.zh-Hans.srt", isDirectory: false },
+        ],
+      },
+      confirmedFiles: [
+        { fileId: "v-rmvb", parentDirectoryId: "src", name: "S03E12.rmvb", isDirectory: false, confirmed: true, identity: tvIdentity },
+      ],
+    });
+    expect(planned.operations.map((op) => op.targetRelativePath)).toEqual([
+      "星际迷航：深空九号 (1993) [tmdbid=580]/Season 03/星际迷航：深空九号 - S03E12.rmvb",
+      "星际迷航：深空九号 (1993) [tmdbid=580]/Season 03/星际迷航：深空九号 - S03E12.zh-Hans.srt",
+    ]);
+    const result = await organizer.execute(scope, "task", "organize-rmvb");
+    expect(result.plan.status).toBe("completed");
+    expect(result.plan.operations.every((op) => op.status === "verified")).toBe(true);
+  });
+
+  it("retries transient duplicate provider ID errors during initial location read", async () => {
+    const store = new MemoryStore();
+    let initialDuplicateReads = 2;
+    class TransientInitialReadStorage extends MemoryStorage {
+      override async read(fileId: string, parents: readonly string[]) {
+        if (initialDuplicateReads > 0) {
+          initialDuplicateReads -= 1;
+          throw new Error("按已知父目录回读到重复provider ID，无法确定文件位置");
+        }
+        return super.read(fileId, parents);
+      }
+    }
+    const storage = new TransientInitialReadStorage();
+    storage.items.set("v-dup", { fileId: "v-dup", parentId: "src", name: "raw.mkv", isDirectory: false });
+    const sleeps: number[] = [];
+    const organizer = new LibraryOrganizer({
+      sleep: async (ms: number) => { sleeps.push(ms); },
+      readbackRetryDelaysMs: [10, 20],
+      store,
+      storage,
+      idFactory: () => "dup-initial",
+    });
+    await organizer.plan(input([confirmed("v-dup", "src", "raw.mkv")]));
+    const result = await organizer.execute(scope, "task", "organize-1");
+    expect(result.plan.status).toBe("completed");
+    expect(result.plan.operations[0]?.status).toBe("verified");
+    expect(sleeps).toEqual([10, 20]);
   });
 });

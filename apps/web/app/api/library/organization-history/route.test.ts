@@ -7,6 +7,9 @@ const mocks = vi.hoisted(() => ({
   getLatestHaltState: vi.fn(),
   query: vi.fn(),
   listFailedPlans: vi.fn(),
+  getPlan: vi.fn(),
+  authorizeExecution: vi.fn(),
+  abandonStalePlan: vi.fn(),
   requestExecution: vi.fn(),
   getOrgService: vi.fn(),
   getActiveWork: vi.fn(),
@@ -62,10 +65,19 @@ describe("organization history API", () => {
       stoppedAutoTasks: 0,
       stopped: true,
     });
+    mocks.getPlan.mockImplementation(async (_scope, taskId: string, operationKey: string) => ({
+      taskId,
+      operationKey,
+    }));
+    mocks.authorizeExecution.mockResolvedValue(undefined);
+    mocks.abandonStalePlan.mockResolvedValue(true);
     mocks.getOrgService.mockResolvedValue({
       scope: { accountId: "account-a", connectedStorageId: "storage-a" },
       store: {
         listFailedPlans: mocks.listFailedPlans,
+        get: mocks.getPlan,
+        authorizeExecution: mocks.authorizeExecution,
+        abandonStalePlan: mocks.abandonStalePlan,
         requestExecution: mocks.requestExecution,
       },
     });
@@ -163,8 +175,35 @@ describe("organization history API", () => {
       body: JSON.stringify({ storageId: "storage-a", action: "retry_failed" }),
     }));
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ retriedPlans: 2, accepted: true });
+    expect(await response.json()).toEqual({ retriedPlans: 2, skippedStalePlans: 0, accepted: true });
     expect(mocks.wakeOrgWorker).toHaveBeenCalledTimes(1);
+
+    // 校验包含过时计划时仅重排有效失败计划，过时计划会被自动退场而非重新激活。
+    const { OrganizationAuthorizationError } = await import("@media-track/workflow/library");
+    mocks.listFailedPlans.mockResolvedValueOnce([
+      { taskId: "task-stale", operationKey: "org-stale" },
+      { taskId: "task-valid", operationKey: "org-valid" },
+    ]);
+    mocks.authorizeExecution
+      .mockRejectedValueOnce(new OrganizationAuthorizationError("整理操作 org_x 的身份/目录与F02导入绑定不一致"))
+      .mockResolvedValueOnce(undefined);
+    mocks.requestExecution.mockResolvedValueOnce(true);
+
+    const mixedRes = await POST(new NextRequest("https://app.example/api/library/organization-history", {
+      method: "POST",
+      headers: { origin: "https://app.example", host: "app.example", "x-forwarded-proto": "https", "content-type": "application/json" },
+      body: JSON.stringify({ storageId: "storage-a", action: "retry_failed" }),
+    }));
+    expect(mixedRes.status).toBe(200);
+    expect(await mixedRes.json()).toEqual({ retriedPlans: 1, skippedStalePlans: 1, accepted: true });
+    expect(mocks.abandonStalePlan).toHaveBeenCalledWith(
+      { accountId: "account-a", connectedStorageId: "storage-a" },
+      "task-stale",
+      "org-stale",
+      "整理操作 org_x 的身份/目录与F02导入绑定不一致",
+      expect.any(String),
+    );
+    expect(mocks.requestExecution).toHaveBeenCalledTimes(3);
 
     const badAction = await POST(new NextRequest("https://app.example/api/library/organization-history", {
       method: "POST",

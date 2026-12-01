@@ -24,6 +24,7 @@ import {
   isTransferSubmissionPersistenceError,
   notifyTransferSubmitted,
 } from "./transfer-receipt.js";
+import { DEFAULT_VIDEO_EXTENSIONS } from "./video-extensions.js";
 
 const MAX_RECURSIVE_COLLECT_DEPTH = 6;
 const DEFAULT_MIN_VIDEO_SIZE_BYTES = 10 * 1024 * 1024;
@@ -48,21 +49,6 @@ const SUBTITLE_MAX_CONSECUTIVE_POLL_ERRORS = 3;
 const SUBTITLE_LANDING_GRACE_MS = 15_000;
 /** 个人云根目录 id — a plain non-empty id (unlike 光鸭's "" root). */
 const PAN123_ROOT_FOLDER_ID = "0";
-
-const DEFAULT_VIDEO_EXTENSIONS = [
-  ".mp4",
-  ".mkv",
-  ".avi",
-  ".mov",
-  ".wmv",
-  ".flv",
-  ".webm",
-  ".m4v",
-  ".mpg",
-  ".mpeg",
-  ".ts",
-  ".m2ts",
-];
 
 export interface Pan123StorageExecutorOptions {
   client: Pan123Client;

@@ -10,6 +10,7 @@ import {
   type DeadLinkStore,
 } from "./dead-links.js";
 import { brandOfUrl } from "./resource-link.js";
+import { VIDEO_EXTENSION_REGEX } from "../video-extensions.js";
 import type { SimTreeFile, StorageV2, SubtitleLandingResult, TransferAttemptResult } from "./storage-115-simulator.js";
 
 /**
@@ -18,7 +19,7 @@ import type { SimTreeFile, StorageV2, SubtitleLandingResult, TransferAttemptResu
  * from the shared registry (the agent only ever passes ids), and the executor's
  * own write-scope / protected-dir / risk-control guards stay in force underneath.
  */
-const VIDEO_EXTENSIONS = /\.(mkv|mp4|avi|ts|m2ts|mov|flv|wmv)$/i;
+const VIDEO_EXTENSIONS = VIDEO_EXTENSION_REGEX;
 const SUBTITLE_EXTENSIONS = /\.(srt|ass|ssa|sub|idx|vtt|sup|smi)$/i;
 
 /** Consecutive per-file landing failures after which the rest of a package is
