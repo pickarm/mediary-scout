@@ -122,6 +122,7 @@ import {
   type VerifiedFile,
   type WorkflowRepository,
 } from "@media-track/workflow";
+export { prepareMovieTarget, prepareSeriesTarget, prepareTrackingTarget } from "@media-track/workflow";
 import { createPreparationConsumer } from "@media-track/workflow/preparation-consumer";
 import {
   PostgresLibraryStore,
@@ -3905,7 +3906,7 @@ export async function acquireLlmPreflightError(
   return llmConfigError(resolved);
 }
 
-async function getAgentModel(repository: {
+export async function getAgentModel(repository: {
   getSetting(key: string): Promise<string | null>;
   getOwnSetting?: (key: string) => Promise<string | null>;
 }): Promise<{

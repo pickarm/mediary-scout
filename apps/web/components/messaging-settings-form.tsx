@@ -1,16 +1,18 @@
 "use client";
 
 import Image from "next/image";
-import { Check, KeyRound, LoaderCircle, LogOut, QrCode, RefreshCw } from "lucide-react";
+import { Check, KeyRound, LoaderCircle, LogOut, QrCode, RefreshCw, Send } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import {
   beginWeixinLoginAction,
   pollWeixinLoginAction,
   saveMessagingConnectionAction,
+  sendTestMessagingAction,
   unlinkMessagingConnectionAction,
 } from "../lib/messaging/actions";
 import type { MessagingConnectionInput, MessagingConnectionView } from "../lib/messaging/config";
 import type { MessagingPlatform } from "../lib/messaging/types";
+import type { MessagingConnectionHealth } from "../lib/messaging/worker";
 import { runAction } from "../lib/run-action";
 
 const PLATFORM_COPY: Readonly<Record<MessagingPlatform, {
@@ -49,23 +51,73 @@ type WeixinLoginPhase =
   | "expired"
   | "error";
 
+function formatHealthTime(iso: string | undefined): string | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+function resolveHealthDisplay(
+  health: MessagingConnectionHealth | null,
+  enabled: boolean,
+  hasConnection: boolean,
+): { label: string; color: string } {
+  if (health) {
+    switch (health.status) {
+      case "running":
+        return { label: "运行中", color: "var(--accent)" };
+      case "error":
+        return { label: "异常", color: "var(--negative)" };
+      case "relogin_required":
+        return { label: "需重新扫码", color: "var(--warning)" };
+      case "stopped":
+        return { label: "已停止", color: "var(--text-muted)" };
+    }
+  }
+  if (!hasConnection) {
+    return { label: "未配置", color: "var(--text-faint)" };
+  }
+  return enabled
+    ? { label: "待启动", color: "var(--info)" }
+    : { label: "已停止", color: "var(--text-muted)" };
+}
+
 export function MessagingSettingsForm({
   initial,
   storages,
+  health = [],
 }: {
   initial: MessagingConnectionView[];
   storages: readonly { id: string; label: string }[];
+  health?: readonly MessagingConnectionHealth[];
 }) {
   return (
     <div>
-      {PLATFORM_ORDER.map((platform) => (
-        <MessagingPlatformPanel
-          key={platform}
-          platform={platform}
-          initial={initial.find((connection) => connection.platform === platform) ?? null}
-          storages={storages}
-        />
-      ))}
+      {PLATFORM_ORDER.map((platform) => {
+        const connection = initial.find((item) => item.platform === platform) ?? null;
+        const connectionHealth = connection
+          ? (health.find((item) => item.connectionId === connection.id)
+            ?? health.find((item) => item.platform === platform)
+            ?? null)
+          : null;
+        return (
+          <MessagingPlatformPanel
+            key={platform}
+            platform={platform}
+            initial={connection}
+            initialHealth={connectionHealth}
+            storages={storages}
+          />
+        );
+      })}
     </div>
   );
 }
@@ -73,14 +125,17 @@ export function MessagingSettingsForm({
 function MessagingPlatformPanel({
   platform,
   initial,
+  initialHealth,
   storages,
 }: {
   platform: MessagingPlatform;
   initial: MessagingConnectionView | null;
+  initialHealth: MessagingConnectionHealth | null;
   storages: readonly { id: string; label: string }[];
 }) {
   const copy = PLATFORM_COPY[platform];
   const [connection, setConnection] = useState<MessagingConnectionView | null>(initial);
+  const [health, setHealth] = useState<MessagingConnectionHealth | null>(initialHealth);
   const [enabled, setEnabled] = useState(initial?.enabled ?? false);
   const [senderId, setSenderId] = useState(initial?.senderId ?? "");
   const [defaultStorageId, setDefaultStorageId] = useState(initial?.defaultStorageId ?? "");
@@ -88,7 +143,7 @@ function MessagingPlatformPanel({
   const [token, setToken] = useState("");
   const [appSecret, setAppSecret] = useState("");
   const [notice, setNotice] = useState<Notice | null>(null);
-  const [busy, setBusy] = useState<"save" | "unlink" | null>(null);
+  const [busy, setBusy] = useState<"save" | "unlink" | "test" | null>(null);
   const [weixinPhase, setWeixinPhase] = useState<WeixinLoginPhase>("idle");
   const [qrcode, setQrcode] = useState<string | null>(null);
   const [qrcodeUrl, setQrcodeUrl] = useState<string | null>(null);
@@ -98,13 +153,14 @@ function MessagingPlatformPanel({
 
   useEffect(() => {
     setConnection(initial);
+    setHealth(initialHealth);
     setEnabled(initial?.enabled ?? false);
     setSenderId(initial?.senderId ?? "");
     setDefaultStorageId(initial?.defaultStorageId ?? "");
     setAppId(platform === "feishu" ? initial?.botId ?? "" : "");
     setToken("");
     setAppSecret("");
-  }, [initial, platform]);
+  }, [initial, initialHealth, platform]);
 
   useEffect(() => {
     pinRef.current = pin;
@@ -194,6 +250,7 @@ function MessagingPlatformPanel({
       return;
     }
     setConnection(null);
+    setHealth(null);
     setEnabled(false);
     setSenderId("");
     setDefaultStorageId("");
@@ -202,6 +259,25 @@ function MessagingPlatformPanel({
     setAppSecret("");
     setPin("");
     setNotice({ kind: "success", message: outcome.value.message ?? `${copy.title}已解绑。` });
+    setBusy(null);
+  };
+
+  const sendTest = async () => {
+    if (busy) return;
+    setBusy("test");
+    setNotice(null);
+    const outcome = await runAction(
+      () => sendTestMessagingAction(platform),
+      () => setNotice({ kind: "error", message: "发送测试消息失败，请刷新页面后重试。" }),
+    );
+    if (!outcome.ok) {
+      setBusy(null);
+      return;
+    }
+    setNotice({
+      kind: outcome.value.success ? "success" : "error",
+      message: outcome.value.message,
+    });
     setBusy(null);
   };
 
@@ -224,12 +300,21 @@ function MessagingPlatformPanel({
       }
       const result = outcome.value;
       if (result.state === "confirmed") {
-        if (result.connection) applyConnection(result.connection);
+        if (result.connection) {
+          applyConnection(result.connection);
+          setHealth({
+            accountId: result.connection.accountId,
+            connectionId: result.connection.id,
+            platform: result.connection.platform,
+            status: result.connection.enabled ? "running" : "stopped",
+            pausedUntilRelogin: false,
+          });
+        }
         setQrcode(null);
         setQrcodeUrl(null);
         setPin("");
         setWeixinPhase("confirmed");
-        setNotice({ kind: "success", message: result.message ?? "微信机器人已扫码登录。" });
+        setNotice({ kind: "success", message: result.message ?? "微信机器人已扫码登录，请给机器人发一句“你好”激活双向通道。" });
         return;
       }
       if (result.state === "verify_required") {
@@ -303,6 +388,9 @@ function MessagingPlatformPanel({
     : platform === "feishu"
       ? Boolean(connection?.credentialSet.appId && connection.credentialSet.appSecret)
       : Boolean(connection?.credentialSet.token);
+  const healthDisplay = resolveHealthDisplay(health, enabled, hasConnection);
+  const lastHeartbeatText = formatHealthTime(health?.lastHeartbeatAt);
+  const lastMessageText = formatHealthTime(health?.lastMessageAt);
 
   return (
     <section className="panel messaging-platform-panel" style={{ maxWidth: 720, marginTop: 24 }} data-platform={platform}>
@@ -311,10 +399,69 @@ function MessagingPlatformPanel({
           <h2 className="panel-title">{copy.title}</h2>
           <p className="panel-note">{copy.description}</p>
         </div>
-        {credentialConfigured ? (
-          <span className="panel-note" role="status">{copy.configuredLabel}</span>
-        ) : null}
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <span
+            className="panel-note"
+            role="status"
+            aria-label={`连接状态：${healthDisplay.label}`}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "2px 10px",
+              borderRadius: "var(--radius-pill)",
+              background: "var(--bg-raised)",
+              border: "1px solid var(--divider)",
+              color: healthDisplay.color,
+              marginTop: 0,
+            }}
+          >
+            <span
+              aria-hidden
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: "50%",
+                backgroundColor: healthDisplay.color,
+                display: "inline-block",
+                flexShrink: 0,
+              }}
+            />
+            {healthDisplay.label}
+          </span>
+          {credentialConfigured ? (
+            <span className="panel-note" role="status" style={{ marginTop: 0 }}>{copy.configuredLabel}</span>
+          ) : null}
+        </div>
       </div>
+
+      {health && (lastHeartbeatText || lastMessageText || health.lastError) ? (
+        <div
+          className="panel-note"
+          style={{
+            marginBottom: 14,
+            padding: "8px 12px",
+            borderRadius: "var(--radius-card)",
+            background: "var(--bg-raised)",
+            border: "1px solid var(--divider)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+          }}
+        >
+          {(lastHeartbeatText || lastMessageText) ? (
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", color: "var(--text-muted)" }}>
+              {lastHeartbeatText ? <span>最近心跳：{lastHeartbeatText}</span> : null}
+              {lastMessageText ? <span>最近收信：{lastMessageText}</span> : null}
+            </div>
+          ) : null}
+          {health.lastError ? (
+            <span style={{ color: health.status === "relogin_required" ? "var(--warning)" : "var(--negative)" }}>
+              {health.status === "relogin_required" ? `提示：${health.lastError}` : `最近异常：${health.lastError}`}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="push-form">
         <label className="push-field">
@@ -402,6 +549,9 @@ function MessagingPlatformPanel({
                 ) : null}
               </div>
               <p className="qr-hint">二维码只用于当前微信账号登录；登录成功后服务端只向页面返回脱敏连接状态。</p>
+              <p className="qr-hint" style={{ color: "var(--text-soft)" }}>
+                扫码绑定后请给机器人发一句“你好”激活双向通道，之后即可正常接收通知并发送测试消息。
+              </p>
               {qrcodeUrl ? (
                 <div className="qr-frame">
                   <Image
@@ -477,12 +627,20 @@ function MessagingPlatformPanel({
             {saveLabel}
           </button>
           {hasConnection ? (
-            <button className="secondary-button" type="button" onClick={() => void unlink()} disabled={busy !== null}>
-              {busy === "unlink"
-                ? <LoaderCircle size={14} className="spin" aria-hidden />
-                : <LogOut size={14} aria-hidden />}
-              {busy === "unlink" ? "解绑中…" : "解绑机器人"}
-            </button>
+            <>
+              <button className="secondary-button" type="button" onClick={() => void sendTest()} disabled={busy !== null}>
+                {busy === "test"
+                  ? <LoaderCircle size={14} className="spin" aria-hidden />
+                  : <Send size={14} aria-hidden />}
+                {busy === "test" ? "发送中…" : "发送测试消息"}
+              </button>
+              <button className="secondary-button" type="button" onClick={() => void unlink()} disabled={busy !== null}>
+                {busy === "unlink"
+                  ? <LoaderCircle size={14} className="spin" aria-hidden />
+                  : <LogOut size={14} aria-hidden />}
+                {busy === "unlink" ? "解绑中…" : "解绑机器人"}
+              </button>
+            </>
           ) : null}
           {notice ? (
             <p

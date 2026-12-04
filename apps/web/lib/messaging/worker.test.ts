@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PersistedWorkflowRunSnapshot } from "@media-track/workflow";
+import type { PersistedWorkflowRunSnapshot, WorkflowRepository } from "@media-track/workflow";
 import { clearUpdateHold, setUpdateHold } from "../update-hold";
 import {
   MessagingCommandProcessor,
@@ -7,9 +7,13 @@ import {
 } from "./commands";
 import { PostgresMessagingStore, type MessagingJob, type MessagingJobPatch, type MessagingResultInput } from "./store";
 import type { InboundMessage, MessageReply, MessagingConnection, MessagingSink, MessagingTransport } from "./types";
+import { WeixinReloginRequiredError } from "./weixin";
 import {
   __resetMessagingWorkerForTests,
   createMessagingWorker,
+  formatAssistantReplyForPlatform,
+  getMessagingConnectionHealth,
+  getMessagingConnectionHealthList,
   startMessagingWorker,
   type MessagingWorkerRuntime,
 } from "./worker";
@@ -798,5 +802,803 @@ describe("messaging worker tick", () => {
     expect(fixture.sends).toHaveLength(1);
     expect(store.require("pending-direct").sendStatus).toBe("sent");
     worker.stop();
+  });
+});
+
+describe("messaging worker stability and connection health", () => {
+  it("logs startup status including poll interval, connection counts, and enabled platforms", async () => {
+    vi.useFakeTimers();
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const fixture = runtimeFixture({
+      connections: [
+        connection,
+        { ...connection, id: "connection-tg", platform: "telegram", enabled: false },
+      ],
+    });
+
+    try {
+      startMessagingWorker({ runtimeFactory: async () => fixture.runtime, pollMs: 1_500 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const logs = logSpy.mock.calls.map((args) => args.join(" "));
+      expect(logs.some((line) => line.includes("1500ms") && line.includes("已启动"))).toBe(true);
+      expect(
+        logs.some(
+          (line) =>
+            line.includes("总连接数 2") &&
+            line.includes("已启用 1") &&
+            line.includes("weixin") &&
+            line.includes("1500ms"),
+        ),
+      ).toBe(true);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("records sanitized error logs and health state when transport.start rejects", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const fixture = runtimeFixture();
+    fixture.runtime.transportFor = () => ({
+      start: async () => {
+        throw new Error("upstream failed using token secret-token");
+      },
+      send: async () => undefined,
+    });
+    const worker = createMessagingWorker(fixture.runtime);
+
+    try {
+      await worker.tick();
+      await vi.waitFor(() => {
+        const health = getMessagingConnectionHealth(connection.accountId, connection.id);
+        expect(health?.status).toBe("error");
+      });
+
+      const health = getMessagingConnectionHealth(connection.accountId, connection.id);
+      expect(health).toMatchObject({
+        accountId: connection.accountId,
+        connectionId: connection.id,
+        platform: "weixin",
+        status: "error",
+        lastError: "upstream failed using token [redacted]",
+        pausedUntilRelogin: false,
+      });
+
+      const errorOutput = errorSpy.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(errorOutput).toContain("weixin");
+      expect(errorOutput).toContain(connection.id);
+      expect(errorOutput).toContain("[redacted]");
+      expect(errorOutput).not.toContain("secret-token");
+    } finally {
+      worker.stop();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("pauses polling on -14 WeixinReloginRequiredError, deduplicates notification, and resumes after credential change", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const appendNotification = vi.fn<NonNullable<MessagingWorkerRuntime["appendNotification"]>>(
+      async () => true,
+    );
+    let currentConnections: MessagingConnection[] = [{ ...connection }];
+    let startCalls = 0;
+    const fixture = runtimeFixture();
+    fixture.runtime.loadConnections = async () => currentConnections;
+    fixture.runtime.appendNotification = appendNotification;
+    fixture.runtime.transportFor = () => ({
+      start: async (owner, _sink, signal) => {
+        startCalls += 1;
+        if (owner.credentials.token === "secret-token") {
+          throw new WeixinReloginRequiredError();
+        }
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      send: async () => undefined,
+    });
+
+    const worker = createMessagingWorker(fixture.runtime);
+
+    try {
+      await worker.tick();
+      await vi.waitFor(() => {
+        expect(getMessagingConnectionHealth(connection.accountId, connection.id)?.status).toBe(
+          "relogin_required",
+        );
+      });
+
+      expect(startCalls).toBe(1);
+      expect(appendNotification).toHaveBeenCalledTimes(1);
+      expect(appendNotification.mock.calls[0]?.[0]).toMatchObject({
+        accountId: connection.accountId,
+        notification: {
+          kind: "messaging_relogin_required",
+          title: "微信机器人会话已过期",
+        },
+      });
+      expect(getMessagingConnectionHealthList(connection.accountId)).toEqual([
+        expect.objectContaining({
+          connectionId: connection.id,
+          platform: "weixin",
+          status: "relogin_required",
+          lastError: "会话已过期，需重新扫码",
+          pausedUntilRelogin: true,
+        }),
+      ]);
+
+      // Subsequent ticks must not restart polling while credentials remain unchanged.
+      await worker.tick();
+      await worker.tick();
+      expect(startCalls).toBe(1);
+      expect(appendNotification).toHaveBeenCalledTimes(1);
+
+      // Re-scanning updates credentials -> pause lifts and polling resumes.
+      currentConnections = [{ ...connection, credentials: { token: "fresh-token-2" } }];
+      await worker.tick();
+      expect(startCalls).toBe(2);
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)).toMatchObject({
+        status: "running",
+        pausedUntilRelogin: false,
+      });
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)?.lastError).toBeUndefined();
+    } finally {
+      worker.stop();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("updates lastHeartbeatAt, lastMessageAt on accept, and marks stopped on disable or worker stop", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    let currentConnections: MessagingConnection[] = [{ ...connection }];
+    const fixture = runtimeFixture();
+    fixture.runtime.loadConnections = async () => currentConnections;
+    const worker = createMessagingWorker(fixture.runtime);
+
+    try {
+      await worker.tick();
+      const receiver = fixture.starts[0];
+      expect(receiver).toBeDefined();
+
+      await receiver!.sink.accept(
+        [
+          {
+            connectionId: connection.id,
+            platform: "weixin",
+            botId: connection.botId,
+            messageId: "msg-health-1",
+            conversationId: "private-chat",
+            senderId: connection.senderId,
+            text: "你好",
+            replyToken: "tok-1",
+          },
+        ],
+        "cursor-next",
+      );
+
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)).toMatchObject({
+        status: "running",
+        lastHeartbeatAt: NOW,
+        lastMessageAt: NOW,
+        pausedUntilRelogin: false,
+      });
+
+      currentConnections = [{ ...connection, enabled: false }];
+      await worker.tick();
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)).toMatchObject({
+        status: "stopped",
+        lastHeartbeatAt: NOW,
+        lastMessageAt: NOW,
+      });
+
+      currentConnections = [{ ...connection, enabled: true }];
+      await worker.tick();
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)?.status).toBe("running");
+
+      worker.stop();
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)?.status).toBe("stopped");
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("redacts overlapping prefix credentials without leaking suffixes, keeps baseUrl/short error codes intact, and redacts kv secrets without connection context", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const prefixConnection: MessagingConnection = {
+      ...connection,
+      id: "connection-prefix",
+      credentials: {
+        shortCode: "1",
+        userId: "wx_user",
+        token: "wx_user_real_secret_token_999",
+        baseUrl: "https://ilinkai.weixin.qq.com",
+      },
+    };
+    const fixture = runtimeFixture({
+      connections: [prefixConnection],
+    });
+    fixture.runtime.transportFor = () => ({
+      start: async () => {
+        throw new Error(
+          "auth failed (-14) for wx_user_real_secret_token_999 at https://ilinkai.weixin.qq.com",
+        );
+      },
+      send: async () => undefined,
+    });
+    const worker = createMessagingWorker(fixture.runtime);
+
+    try {
+      await worker.tick();
+      await vi.waitFor(() => {
+        expect(getMessagingConnectionHealth(prefixConnection.accountId, prefixConnection.id)?.status).toBe(
+          "error",
+        );
+      });
+
+      const health = getMessagingConnectionHealth(prefixConnection.accountId, prefixConnection.id);
+      expect(health?.lastError).toBe(
+        "auth failed (-14) for [redacted] at https://ilinkai.weixin.qq.com",
+      );
+      expect(health?.lastError).not.toContain("_real_secret_token_999");
+      expect(health?.lastError).toContain("-14");
+
+      const connErrorOutput = errorSpy.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(connErrorOutput).not.toContain("wx_user_real_secret_token_999");
+      expect(connErrorOutput).not.toContain("_real_secret_token_999");
+
+      errorSpy.mockClear();
+      startMessagingWorker({
+        pollMs: 1_000,
+        runtimeFactory: async () => {
+          throw new Error(
+            "DB dump leaked token=raw_secret_val_999 appSecret=feishu_sec_888 app_secret: sec_777 password=\"p@ss1\" cookie='sid=abc'",
+          );
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const noCtxErrorOutput = errorSpy.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(noCtxErrorOutput).toContain("token=[redacted]");
+      expect(noCtxErrorOutput).toContain("appSecret=[redacted]");
+      expect(noCtxErrorOutput).toContain("app_secret=[redacted]");
+      expect(noCtxErrorOutput).toContain("password=[redacted]");
+      expect(noCtxErrorOutput).toContain("cookie=[redacted]");
+      expect(noCtxErrorOutput).not.toContain("raw_secret_val_999");
+      expect(noCtxErrorOutput).not.toContain("feishu_sec_888");
+      expect(noCtxErrorOutput).not.toContain("sec_777");
+      expect(noCtxErrorOutput).not.toContain("p@ss1");
+      expect(noCtxErrorOutput).not.toContain("sid=abc");
+    } finally {
+      worker.stop();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("blocks outbound sendReply without calling transport.send or duplicating logs/alerts while pausedRelogin is active", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const appendNotification = vi.fn<NonNullable<MessagingWorkerRuntime["appendNotification"]>>(
+      async () => true,
+    );
+    const store = new MemoryMessagingStore();
+    const pendingIds: string[] = [];
+    const fixture = runtimeFixture({
+      store,
+      connections: [connection],
+    });
+    fixture.runtime.appendNotification = appendNotification;
+    fixture.runtime.listRecoverableJobIds = async () =>
+      pendingIds.map((id) => ({ accountId: connection.accountId, id }));
+    fixture.runtime.transportFor = () => ({
+      start: async () => {
+        throw new WeixinReloginRequiredError();
+      },
+      send: async (owner, reply) => {
+        fixture.sends.push({ connection: owner, reply });
+      },
+    });
+    const worker = createMessagingWorker(fixture.runtime);
+
+    try {
+      await worker.tick();
+      await vi.waitFor(() => {
+        expect(getMessagingConnectionHealth(connection.accountId, connection.id)?.status).toBe(
+          "relogin_required",
+        );
+      });
+      expect(appendNotification).toHaveBeenCalledTimes(1);
+      const initialErrorLogs = errorSpy.mock.calls.length;
+      expect(initialErrorLogs).toBe(1);
+
+      store.seed(
+        job({
+          id: "pending-after-relogin",
+          phase: "completed",
+          sendStatus: "pending",
+          result: { kind: "help", text: "待补发的回复" },
+        }),
+      );
+      store.seed(
+        job({
+          id: "queued-command-after-relogin",
+          text: "帮助",
+        }),
+      );
+      pendingIds.push("pending-after-relogin");
+
+      await worker.tick();
+
+      expect(fixture.sends).toHaveLength(0);
+      expect(appendNotification).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls.length).toBe(initialErrorLogs);
+      expect(store.require("pending-after-relogin")).toMatchObject({
+        sendStatus: "failed",
+        error: "会话已过期，需重新扫码",
+      });
+      expect(store.require("queued-command-after-relogin")).toMatchObject({
+        phase: "completed",
+        sendStatus: "failed",
+        error: "会话已过期，需重新扫码",
+      });
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)).toMatchObject({
+        status: "relogin_required",
+        lastError: "会话已过期，需重新扫码",
+        pausedUntilRelogin: true,
+      });
+    } finally {
+      worker.stop();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+});
+
+describe("messaging worker M3 assistant integration", () => {
+  it("routes callbackData, numeric selection, and direct links directly to commandProcessor without calling assistantTurn, and handles clear session commands", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const store = new MemoryMessagingStore();
+    store.seed(
+      job({
+        id: "pending-menu",
+        phase: "pending_selection",
+        candidates: [{ kind: "title", value: "tmdb_tv_1", label: "剧集 A" }],
+      }),
+    );
+    store.seed(job({ id: "cb-job", text: "", callbackData: "msg:pending-menu:0" }));
+    store.seed(job({ id: "num-job", text: "1" }));
+    store.seed(job({ id: "link-job", text: "帮我转存 https://115.com/s/sw123456" }));
+    store.seed(job({ id: "clear-job", text: "清空对话" }));
+
+    const fixture = runtimeFixture({ store });
+    const commandHandle = vi.fn(async (target: MessagingJob) => ({
+      conversationId: target.conversationId,
+      text: `命令直走:${target.id}`,
+    }));
+    const runAssistantTurnMock = vi.fn(async () => ({
+      reply: "不应触发",
+      usedFallback: false,
+      sessionId: "sess-1",
+      toolCallsCount: 0,
+      toolReceipts: [],
+    }));
+    const clearAssistantSessionMock = vi.fn(async () => undefined);
+
+    fixture.runtime.commandProcessor = { handle: commandHandle };
+    fixture.runtime.runAssistantTurn = runAssistantTurnMock;
+    fixture.runtime.clearAssistantSession = clearAssistantSessionMock;
+
+    const worker = createMessagingWorker(fixture.runtime);
+    try {
+      await worker.tick();
+
+      expect(runAssistantTurnMock).not.toHaveBeenCalled();
+      expect(commandHandle).toHaveBeenCalledTimes(3);
+      expect(commandHandle.mock.calls.map((c) => c[0].id)).toEqual([
+        "cb-job",
+        "link-job",
+        "num-job",
+      ]);
+      expect(clearAssistantSessionMock).toHaveBeenCalledTimes(1);
+      expect(clearAssistantSessionMock).toHaveBeenCalledWith({
+        accountId: connection.accountId,
+        channel: "weixin",
+        conversationId: "private-chat",
+      });
+      expect(store.require("clear-job")).toMatchObject({
+        phase: "completed",
+        sendStatus: "sent",
+        result: { kind: "assistant_cleared" },
+      });
+    } finally {
+      worker.stop();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("routes natural language messages through assistantTurn and formats replies per platform", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const store = new MemoryMessagingStore();
+    store.seed(job({ id: "nl-job", text: "帮我查一下最近在追的剧缺哪些集" }));
+
+    const fixture = runtimeFixture({ store });
+    const runAssistantTurnMock = vi.fn(async () => ({
+      reply: [
+        "### 在追剧集缺集统计",
+        "",
+        "| 剧名 | 缺失集 |",
+        "| --- | --- |",
+        "| **黑镜** | 第 3 集 |",
+        "",
+        "```text",
+        "1. 黑镜 第7季 缺第3集",
+        "```",
+        "- 可回复 [剧集详情](https://example.com/show/1)",
+      ].join("\n"),
+      usedFallback: false,
+      sessionId: "sess-nl-1",
+      toolCallsCount: 2,
+      toolReceipts: [{ toolName: "query_library", summary: "查询库内 1 部缺集", isWrite: false, ok: true }],
+    }));
+    fixture.runtime.runAssistantTurn = runAssistantTurnMock;
+
+    const worker = createMessagingWorker(fixture.runtime);
+    try {
+      await worker.tick();
+
+      expect(runAssistantTurnMock).toHaveBeenCalledTimes(1);
+      expect(runAssistantTurnMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          accountId: connection.accountId,
+          channel: "weixin",
+          conversationId: "private-chat",
+          text: "帮我查一下最近在追的剧缺哪些集",
+        }),
+      );
+      expect(fixture.sends).toHaveLength(1);
+      const sentText = fixture.sends[0]!.reply.text;
+      expect(sentText).not.toContain("###");
+      expect(sentText).not.toContain("**");
+      expect(sentText).not.toContain("```");
+      expect(sentText).not.toContain("| --- |");
+      expect(sentText).toContain("在追剧集缺集统计");
+      expect(sentText).toContain("黑镜 · 第 3 集");
+      expect(sentText).toContain("1. 黑镜 第7季 缺第3集");
+      expect(sentText).toContain("• 可回复 剧集详情 (https://example.com/show/1)");
+      expect(store.require("nl-job")).toMatchObject({
+        phase: "completed",
+        sendStatus: "sent",
+        result: {
+          kind: "assistant_reply",
+          sessionId: "sess-nl-1",
+          toolCallsCount: 2,
+          usedFallback: false,
+        },
+      });
+
+      // 校验渠道长度上限约束
+      const longBody = "第一行测试内容\n".repeat(400);
+      expect(formatAssistantReplyForPlatform(longBody, "weixin").length).toBeLessThanOrEqual(1800);
+      expect(formatAssistantReplyForPlatform(longBody, "telegram").length).toBeLessThanOrEqual(4096);
+
+      // 校验代码块内部标识符不被剥离，正文单/三重星号斜体被剥离且数学乘号不受影响
+      const mdWithCodeBlock = [
+        "这是 ***三重强调***、**粗体** 与 *单星号斜体*，数学运算 2 * 3 * 4 保持不变。",
+        "* 列表项中的 *斜体词* 也应正确清理",
+        "```ts",
+        "const __init__ = '/app';",
+        "const boldLike = '**keep_me**';",
+        "const italicLike = '*keep_italic*';",
+        "```",
+        "行内代码 `__keep_inline__` 与 `*inline*` 也应完整保留。",
+      ].join("\n");
+      const formattedCodeReply = formatAssistantReplyForPlatform(mdWithCodeBlock, "feishu");
+      expect(formattedCodeReply).not.toContain("```");
+      expect(formattedCodeReply).toContain("这是 三重强调、粗体 与 单星号斜体，数学运算 2 * 3 * 4 保持不变。");
+      expect(formattedCodeReply).toContain("• 列表项中的 斜体词 也应正确清理");
+      expect(formattedCodeReply).toContain("const __init__ = '/app';");
+      expect(formattedCodeReply).toContain("const boldLike = '**keep_me**';");
+      expect(formattedCodeReply).toContain("const italicLike = '*keep_italic*';");
+      expect(formattedCodeReply).toContain("行内代码 __keep_inline__ 与 *inline* 也应完整保留。");
+    } finally {
+      worker.stop();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("sends Weixin immediate ack before final reply without mutating job sendStatus prematurely, and handles ack errors safely", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = new MemoryMessagingStore();
+    store.latestTokens.set("private-chat", "ctx-token-fresh");
+    store.seed(job({ id: "wx-ack-job", text: "帮我同步豆瓣想看" }));
+
+    const fixture = runtimeFixture({ store });
+    let statusDuringTurn: string | undefined;
+    fixture.runtime.runAssistantTurn = vi.fn(async (input) => {
+      await input.onImmediateAck?.("收到，正在为您处理，请稍候…");
+      statusDuringTurn = store.require("wx-ack-job").sendStatus;
+      return {
+        reply: "豆瓣想看同步完成，新增入队 2 部。",
+        usedFallback: false,
+        sessionId: "sess-wx-1",
+        toolCallsCount: 1,
+        toolReceipts: [{ toolName: "sync_douban_wish", summary: "同步完成", isWrite: true, ok: true }],
+      };
+    });
+
+    const worker = createMessagingWorker(fixture.runtime);
+    try {
+      await worker.tick();
+
+      // 发出即时确认时绝不可提前写为 sent
+      expect(statusDuringTurn).toBe("not_applicable");
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.sends[0]?.reply).toEqual({
+        conversationId: "private-chat",
+        text: "收到，正在为您处理，请稍候…",
+        replyToken: "ctx-token-fresh",
+      });
+      expect(fixture.sends[1]?.reply).toEqual({
+        conversationId: "private-chat",
+        text: "豆瓣想看同步完成，新增入队 2 部。",
+        replyToken: "ctx-token-fresh",
+      });
+      expect(store.require("wx-ack-job")).toMatchObject({
+        phase: "completed",
+        sendStatus: "sent",
+        result: {
+          kind: "assistant_reply",
+          text: "豆瓣想看同步完成，新增入队 2 部。",
+        },
+      });
+    } finally {
+      worker.stop();
+      warnSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("pauses polling and blocks final send when Weixin immediate ack triggers -14 relogin error", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const store = new MemoryMessagingStore();
+    store.latestTokens.set("private-chat", "ctx-token-expired");
+    store.seed(job({ id: "wx-ack-relogin-job", text: "查一下系统状态" }));
+
+    const fixture = runtimeFixture({ store });
+    fixture.runtime.transportFor = () => ({
+      start: async (_owner, _sink, signal) => {
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      send: async (owner, reply) => {
+        fixture.sends.push({ connection: owner, reply });
+        throw new WeixinReloginRequiredError();
+      },
+    });
+    fixture.runtime.runAssistantTurn = vi.fn(async (input) => {
+      await input.onImmediateAck?.("收到，正在为您处理，请稍候…");
+      return {
+        reply: "系统运行正常。",
+        usedFallback: false,
+        sessionId: "sess-wx-relogin",
+        toolCallsCount: 1,
+        toolReceipts: [],
+      };
+    });
+
+    const worker = createMessagingWorker(fixture.runtime);
+    try {
+      await worker.tick();
+
+      // 仅尝试发送了即时确认；触发 -14 后最终主回复被 pausedRelogin 拦截，不再调用 transport.send
+      expect(fixture.sends).toHaveLength(1);
+      expect(getMessagingConnectionHealth(connection.accountId, connection.id)).toMatchObject({
+        status: "relogin_required",
+        pausedUntilRelogin: true,
+      });
+      expect(store.require("wx-ack-relogin-job")).toMatchObject({
+        phase: "completed",
+        sendStatus: "failed",
+        error: "会话已过期，需重新扫码",
+      });
+    } finally {
+      worker.stop();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("falls back seamlessly to MessagingCommandProcessor and preserves interactive choices when assistant degrades or throws", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const store = new MemoryMessagingStore();
+    const feishuConn: MessagingConnection = {
+      ...connection,
+      id: "connection-feishu",
+      platform: "feishu",
+      credentials: { appId: "cli_1", appSecret: "sec_1" },
+    };
+    store.seed(
+      job({
+        id: "fallback-choices-job",
+        connectionId: feishuConn.id,
+        platform: "feishu",
+        text: "我想看 流人",
+      }),
+    );
+    store.seed(
+      job({
+        id: "throw-fallback-job",
+        connectionId: feishuConn.id,
+        platform: "feishu",
+        text: "我想看 沙丘",
+      }),
+    );
+
+    const fixture = runtimeFixture({ store, connections: [feishuConn] });
+    fixture.runtime.commandProcessor = {
+      handle: vi.fn(async (target) => ({
+        conversationId: target.conversationId,
+        text: `规则菜单:${target.text}`,
+        choices: [
+          { label: "流人 (2022)", value: `msg:${target.id}:0` },
+          { label: "流人 第一季", value: `msg:${target.id}:1` },
+        ],
+      })),
+    };
+    fixture.runtime.runAssistantTurn = vi.fn(async (input) => {
+      if (input.text.includes("流人")) {
+        const fallbackText = (await input.fallbackHandle?.()) ?? "";
+        return {
+          reply: fallbackText,
+          usedFallback: true,
+          sessionId: "fallback-sess",
+          toolCallsCount: 0,
+          toolReceipts: [],
+        };
+      }
+      throw new Error("assistant unavailable");
+    });
+
+    const worker = createMessagingWorker(fixture.runtime);
+    try {
+      await worker.tick();
+
+      expect(fixture.sends).toHaveLength(2);
+      expect(fixture.sends[0]?.reply).toEqual({
+        conversationId: "private-chat",
+        text: "规则菜单:我想看 流人",
+        choices: [
+          { label: "流人 (2022)", value: "msg:fallback-choices-job:0" },
+          { label: "流人 第一季", value: "msg:fallback-choices-job:1" },
+        ],
+      });
+      expect(fixture.sends[1]?.reply).toEqual({
+        conversationId: "private-chat",
+        text: "规则菜单:我想看 沙丘",
+        choices: [
+          { label: "流人 (2022)", value: "msg:throw-fallback-job:0" },
+          { label: "流人 第一季", value: "msg:throw-fallback-job:1" },
+        ],
+      });
+    } finally {
+      worker.stop();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("does not pollute assistant session history across worker retries when fallback processor throws", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const { runAssistantTurn } = await import("../assistant/assistant-agent");
+    const { AssistantSessionStore, InMemoryAssistantSessionPersistence } = await import(
+      "../assistant/session-store"
+    );
+
+    const sessionStore = new AssistantSessionStore({
+      persistence: new InMemoryAssistantSessionPersistence(),
+    });
+    const fakeRepo = {
+      getSetting: vi.fn(async () => null),
+      getAccountSetting: vi.fn(async () => null),
+      listConnectedStorages: vi.fn(async () => []),
+      listAgentMemories: vi.fn(async () => []),
+      listTrackedSeasonStates: vi.fn(async () => []),
+      listActiveWorkflowRuns: vi.fn(async () => []),
+      getAccountById: vi.fn(async () => null),
+    } as unknown as WorkflowRepository;
+
+    const store = new MemoryMessagingStore();
+    store.seed(job({ id: "retry-fallback-job", text: "帮我查任务" }));
+
+    let attempts = 0;
+    const fixture = runtimeFixture({ store });
+    fixture.runtime.commandProcessor = {
+      handle: vi.fn(async (target) => {
+        attempts += 1;
+        if (attempts <= 2) {
+          throw new Error("transient_db_timeout");
+        }
+        await store.saveResult(
+          target.accountId,
+          target.id,
+          {
+            phase: "completed",
+            result: { kind: "help", text: "重试恢复成功" },
+            error: null,
+            sendStatus: "pending",
+          },
+          NOW,
+        );
+        return {
+          conversationId: target.conversationId,
+          text: "重试恢复成功",
+        };
+      }),
+    };
+    fixture.runtime.runAssistantTurn = (input) =>
+      runAssistantTurn(input, {
+        sessionStore,
+        repository: fakeRepo,
+        env: { NODE_ENV: "test", MEDIA_TRACK_AGENT_ADAPTER: "fake" },
+      });
+
+    const worker = createMessagingWorker(fixture.runtime);
+    try {
+      await worker.tick();
+      expect(store.require("retry-fallback-job")).toMatchObject({
+        phase: "running",
+        error: "transient_db_timeout",
+      });
+
+      // 模拟队列重新投递重试（第 2 次仍失败）
+      await store.update(connection.accountId, "retry-fallback-job", { phase: "received" });
+      await worker.tick();
+      expect(store.require("retry-fallback-job")).toMatchObject({
+        phase: "running",
+        error: "transient_db_timeout",
+      });
+
+      const historyBeforeRecovery = await sessionStore.listHistory({
+        accountId: connection.accountId,
+        channel: connection.platform,
+        conversationId: "private-chat",
+      });
+      expect(historyBeforeRecovery.sessionId).toBeNull();
+      expect(historyBeforeRecovery.messages).toHaveLength(0);
+
+      // 第 3 次重试恢复成功
+      await store.update(connection.accountId, "retry-fallback-job", { phase: "received" });
+      await worker.tick();
+      expect(store.require("retry-fallback-job")).toMatchObject({
+        phase: "completed",
+        sendStatus: "sent",
+      });
+      expect(fixture.sends).toHaveLength(1);
+      expect(fixture.sends[0]?.reply.text).toBe("重试恢复成功");
+
+      const historyAfterRecovery = await sessionStore.listHistory({
+        accountId: connection.accountId,
+        channel: connection.platform,
+        conversationId: "private-chat",
+      });
+      expect(historyAfterRecovery.messages).toHaveLength(2);
+      expect(historyAfterRecovery.messages.map((m) => m.content)).toEqual([
+        "帮我查任务",
+        "重试恢复成功",
+      ]);
+    } finally {
+      worker.stop();
+      logSpy.mockRestore();
+    }
   });
 });

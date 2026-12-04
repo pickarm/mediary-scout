@@ -40,4 +40,6 @@ export async function register(): Promise<void> {
   startLibraryPreparationWorker();
   const { startMessagingWorker } = await import("./lib/messaging/worker");
   startMessagingWorker();
+  const { startDoubanSyncWorker } = await import("./lib/douban-sync-worker");
+  startDoubanSyncWorker();
 }

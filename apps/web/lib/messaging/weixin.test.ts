@@ -341,6 +341,108 @@ describe("weixin transport", () => {
     ).rejects.toThrow("仅允许回复 owner 私聊");
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("treats getupdates responses omitting zero-valued ret/errcode as valid Proto3 payloads", async () => {
+    const controller = new AbortController();
+    const accepted: InboundMessage[][] = [];
+    const cursors: Array<string | undefined> = [];
+    let callCount = 0;
+    const sink: MessagingSink = {
+      loadCursor: vi.fn(async () => "cursor-init"),
+      accept: vi.fn(async (messages, cursor) => {
+        accepted.push([...messages]);
+        cursors.push(cursor);
+        if (callCount >= 2) controller.abort();
+      }),
+    };
+    const fetchImpl = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return jsonResponse({});
+      }
+      return jsonResponse({
+        get_updates_buf: "cursor-next",
+        msgs: [
+          {
+            message_id: "proto3-msg-1",
+            from_user_id: "owner-user",
+            message_type: 1,
+            context_token: "ctx-proto3",
+            item_list: [{ type: 1, text_item: { text: "你好" } }],
+          },
+        ],
+      });
+    });
+
+    await expect(
+      createWeixinTransport({ fetch: fetchImpl }).start(connection, sink, controller.signal),
+    ).resolves.toBeUndefined();
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(cursors).toEqual(["cursor-init", "cursor-next"]);
+    expect(accepted).toEqual([
+      [],
+      [
+        expect.objectContaining({
+          messageId: "proto3-msg-1",
+          text: "你好",
+          replyToken: "ctx-proto3",
+        }),
+      ],
+    ]);
+  });
+
+  it("treats sendmessage empty {} JSON response as success under Proto3 zero-omission", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({}));
+
+    await expect(
+      createWeixinTransport({ fetch: fetchImpl }).send(connection, {
+        conversationId: "owner-user",
+        text: "测试回复",
+        replyToken: "reply-context",
+      }),
+    ).resolves.toBeUndefined();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("throws WeixinReloginRequiredError when errcode is -14 without ret", async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse({ errcode: -14, errmsg: "session expired" }),
+    );
+    const sink: MessagingSink = {
+      loadCursor: vi.fn(async () => null),
+      accept: vi.fn(async () => undefined),
+    };
+
+    await expect(
+      createWeixinTransport({ fetch: fetchImpl }).start(
+        connection,
+        sink,
+        new AbortController().signal,
+      ),
+    ).rejects.toBeInstanceOf(WeixinReloginRequiredError);
+    await expect(
+      createWeixinTransport({ fetch: fetchImpl }).send(connection, {
+        conversationId: "owner-user",
+        text: "你好",
+        replyToken: "reply-context",
+      }),
+    ).rejects.toBeInstanceOf(WeixinReloginRequiredError);
+  });
+
+  it("throws WeixinApiError when errcode is non-zero without ret", async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse({ errcode: 50001, errmsg: "rate limited" }),
+    );
+
+    await expect(
+      createWeixinTransport({ fetch: fetchImpl }).send(connection, {
+        conversationId: "owner-user",
+        text: "你好",
+        replyToken: "reply-context",
+      }),
+    ).rejects.toBeInstanceOf(WeixinApiError);
+  });
 });
 
 describe("weixin QR login", () => {

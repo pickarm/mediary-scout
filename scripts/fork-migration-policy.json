@@ -336,6 +336,34 @@
       ],
       "group": "library",
       "required": false
+    },
+    {
+      "id": "douban_tmdb_map",
+      "table": "douban_tmdb_map",
+      "columns": ["douban_id", "imdb_id", "media_type", "tmdb_id", "season_number", "title", "year", "confidence", "updated_at"],
+      "group": "douban",
+      "required": false
+    },
+    {
+      "id": "douban_wish_sync_items",
+      "table": "douban_wish_sync_items",
+      "columns": ["account_id", "douban_id", "title", "year", "media_type", "tmdb_id", "season_number", "status", "workflow_run_id", "note", "wished_at", "synced_at"],
+      "group": "douban",
+      "required": false
+    },
+    {
+      "id": "agent_chat_sessions",
+      "table": "agent_chat_sessions",
+      "columns": ["id", "account_id", "channel", "conversation_id", "summary", "created_at", "updated_at"],
+      "group": "assistant",
+      "required": false
+    },
+    {
+      "id": "agent_chat_messages",
+      "table": "agent_chat_messages",
+      "columns": ["id", "session_id", "account_id", "role", "content", "tool_calls", "created_at"],
+      "group": "assistant",
+      "required": false
     }
   ],
   "gate": {

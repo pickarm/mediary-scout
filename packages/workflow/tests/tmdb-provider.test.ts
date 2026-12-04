@@ -1501,3 +1501,157 @@ describe("TMDB details metadata extensions (credits, runtime, rating, episode na
     });
   });
 });
+
+describe("TmdbMetadataProvider.findByImdbId", () => {
+  it("resolves movie and tv candidates from /3/find even when items omit media_type", async () => {
+    const requests: string[] = [];
+    const provider = new TmdbMetadataProvider({
+      readToken: "token",
+      fetchJson: async (url) => {
+        requests.push(url);
+        if (url.includes("/find/tt0111161")) {
+          return {
+            movie_results: [
+              {
+                id: 278,
+                title: "肖申克的救赎",
+                original_title: "The Shawshank Redemption",
+                release_date: "1994-09-23",
+                overview: "希望让人自由。",
+                poster_path: "/shawshank.jpg",
+                backdrop_path: null,
+              },
+            ],
+            tv_results: [],
+          };
+        }
+        if (url.includes("/find/tt0903747")) {
+          return {
+            movie_results: [],
+            tv_results: [
+              {
+                id: 1396,
+                name: "绝命毒师",
+                original_name: "Breaking Bad",
+                first_air_date: "2008-01-20",
+                overview: "化学老师制毒。",
+                poster_path: "/bb.jpg",
+                backdrop_path: "/bb-bg.jpg",
+              },
+            ],
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+
+    const movieFound = await provider.findByImdbId(" tt0111161 ");
+    expect(requests[0]).toBe(
+      "https://api.themoviedb.org/3/find/tt0111161?external_source=imdb_id&language=zh-CN",
+    );
+    expect(movieFound.tvResults).toEqual([]);
+    expect(movieFound.movieResults).toEqual([
+      {
+        tmdbId: 278,
+        mediaType: "movie",
+        title: "肖申克的救赎",
+        originalTitle: "The Shawshank Redemption",
+        year: 1994,
+        releaseDate: "1994-09-23",
+        overview: "希望让人自由。",
+        posterPath: "/shawshank.jpg",
+        backdropPath: null,
+        seasons: [],
+      },
+    ]);
+
+    const tvFound = await provider.findByImdbId("tt0903747");
+    expect(tvFound.movieResults).toEqual([]);
+    expect(tvFound.tvResults).toEqual([
+      {
+        tmdbId: 1396,
+        mediaType: "tv",
+        title: "绝命毒师",
+        originalTitle: "Breaking Bad",
+        year: 2008,
+        overview: "化学老师制毒。",
+        posterPath: "/bb.jpg",
+        backdropPath: "/bb-bg.jpg",
+        seasons: [],
+      },
+    ]);
+  });
+
+  it("returns empty arrays on invalid IMDb IDs without calling fetchJson", async () => {
+    let called = false;
+    const provider = new TmdbMetadataProvider({
+      readToken: "token",
+      fetchJson: async () => {
+        called = true;
+        return {};
+      },
+    });
+
+    expect(await provider.findByImdbId("")).toEqual({ movieResults: [], tvResults: [] });
+    expect(await provider.findByImdbId("tt")).toEqual({ movieResults: [], tvResults: [] });
+    expect(await provider.findByImdbId("imdb12345")).toEqual({ movieResults: [], tvResults: [] });
+    expect(called).toBe(false);
+  });
+
+  it("returns empty arrays on 404 without tripping the circuit breaker, rethrows non-404 errors, and skips dead access", async () => {
+    const calledUrls: string[] = [];
+    const provider = new TmdbMetadataProvider({
+      accesses: [
+        { baseURL: "https://direct.example/3", readToken: "k1" },
+        { baseURL: "https://proxy.example" },
+      ],
+      fetchJson: async (url) => {
+        calledUrls.push(url);
+        if (url.includes("tt4040404")) {
+          throw new TmdbHttpError("not found", 404);
+        }
+        if (url.includes("tt5000500")) {
+          throw new TmdbHttpError("upstream 500", 500);
+        }
+        if (url.startsWith("https://direct.example")) {
+          throw new Error("ECONNREFUSED");
+        }
+        return {
+          movie_results: [
+            {
+              id: 100,
+              title: "测试电影",
+              original_title: "Test Movie",
+              release_date: "2024-01-01",
+              overview: "",
+              poster_path: null,
+              backdrop_path: null,
+            },
+          ],
+          tv_results: [],
+        };
+      },
+    });
+
+    // 404 豁免熔断：两次请求结束后，下一次仍先探测 direct.example
+    expect(await provider.findByImdbId("tt4040404")).toEqual({ movieResults: [], tvResults: [] });
+    const countAfter404 = calledUrls.length;
+    const firstOk = await provider.findByImdbId("tt1234567");
+    expect(firstOk.movieResults).toHaveLength(1);
+    expect(calledUrls.slice(countAfter404)).toEqual([
+      "https://direct.example/3/find/tt1234567?external_source=imdb_id&language=zh-CN",
+      "https://proxy.example/find/tt1234567?external_source=imdb_id&language=zh-CN",
+    ]);
+
+    // direct.example 已因 ECONNREFUSED 熔断，proxy.example 健康，再次调用直接跳过 direct.example
+    const countAfterBreaker = calledUrls.length;
+    const secondOk = await provider.findByImdbId("tt7654321");
+    expect(secondOk.movieResults).toHaveLength(1);
+    expect(calledUrls.slice(countAfterBreaker)).toEqual([
+      "https://proxy.example/find/tt7654321?external_source=imdb_id&language=zh-CN",
+    ]);
+
+    // 非 404 错误（500）透传抛出
+    await expect(provider.findByImdbId("tt5000500")).rejects.toThrow(/500/);
+  });
+});

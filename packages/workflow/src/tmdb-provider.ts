@@ -7,6 +7,13 @@ import type {
 import { classifyMediaType } from "./media-classification.js";
 import type { MediaSearchCandidate, MediaSearchProvider } from "./search-view.js";
 
+export type TmdbSearchCandidate = MediaSearchCandidate;
+
+export interface TmdbFindByImdbIdResult {
+  movieResults: TmdbSearchCandidate[];
+  tvResults: TmdbSearchCandidate[];
+}
+
 /** Refine a TV details record into tv/anime by genre + origin. */
 function tvMediaType(details: TmdbTvDetails): MediaType {
   return classifyMediaType({
@@ -362,6 +369,26 @@ export class TmdbMetadataProvider {
         append_to_response: "credits",
       }),
     );
+  }
+
+  async findByImdbId(imdbId: string): Promise<TmdbFindByImdbIdResult> {
+    const normalized = imdbId.trim();
+    if (!/^tt\d+$/i.test(normalized)) {
+      return { movieResults: [], tvResults: [] };
+    }
+    let raw: unknown;
+    try {
+      raw = await this.get(`find/${encodeURIComponent(normalized)}`, {
+        external_source: "imdb_id",
+        language: this.language,
+      });
+    } catch (error) {
+      if (error instanceof TmdbNotFoundError) {
+        return { movieResults: [], tvResults: [] };
+      }
+      throw error;
+    }
+    return parseFindResults(raw);
   }
 
   private async get(path: string, query: Record<string, string>): Promise<unknown> {
@@ -966,6 +993,62 @@ function parseSearchResults(value: unknown): TmdbSearchResult[] {
     return [];
   }
   return value["results"].filter(isRecord).flatMap(optionalSearchResult);
+}
+
+function parseFindResults(value: unknown): TmdbFindByImdbIdResult {
+  if (!isRecord(value)) {
+    return { movieResults: [], tvResults: [] };
+  }
+  const movieResults: TmdbSearchCandidate[] = Array.isArray(value["movie_results"])
+    ? value["movie_results"].filter(isRecord).flatMap(optionalFindMovieCandidate)
+    : [];
+  const tvResults: TmdbSearchCandidate[] = Array.isArray(value["tv_results"])
+    ? value["tv_results"].filter(isRecord).flatMap(optionalFindTvCandidate)
+    : [];
+  return { movieResults, tvResults };
+}
+
+function optionalFindMovieCandidate(value: Record<string, unknown>): TmdbSearchCandidate[] {
+  const id = optionalNumberValue(value["id"]);
+  const title = normalizeTitle(stringValue(value["title"]));
+  if (id === undefined || id <= 0 || !title) {
+    return [];
+  }
+  return [
+    movieSearchCandidate({
+      id,
+      media_type: "movie",
+      title,
+      original_title: stringValue(value["original_title"]),
+      release_date: stringValue(value["release_date"]),
+      overview: stringValue(value["overview"]),
+      poster_path: optionalStringOrNull(value["poster_path"]),
+      backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+    }),
+  ];
+}
+
+function optionalFindTvCandidate(value: Record<string, unknown>): TmdbSearchCandidate[] {
+  const id = optionalNumberValue(value["id"]);
+  const name = normalizeTitle(stringValue(value["name"]));
+  if (id === undefined || id <= 0 || !name) {
+    return [];
+  }
+  return [
+    tvSearchCandidate(
+      {
+        id,
+        media_type: "tv",
+        name,
+        original_name: stringValue(value["original_name"]),
+        first_air_date: stringValue(value["first_air_date"]),
+        overview: stringValue(value["overview"]),
+        poster_path: optionalStringOrNull(value["poster_path"]),
+        backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+      },
+      null,
+    ),
+  ];
 }
 
 function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[] {

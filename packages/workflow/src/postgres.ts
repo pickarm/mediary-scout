@@ -351,6 +351,55 @@ const SCHEMA = `
       ALTER TABLE episode_states ADD PRIMARY KEY (tracked_season_id, connected_storage_id, episode_code);
     END IF;
   END $do$;
+  CREATE TABLE IF NOT EXISTS douban_tmdb_map (
+    douban_id text PRIMARY KEY,
+    imdb_id text,
+    media_type text NOT NULL,
+    tmdb_id integer NOT NULL,
+    season_number integer,
+    title text NOT NULL,
+    year integer,
+    confidence text NOT NULL,
+    updated_at text NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS douban_wish_sync_items (
+    account_id text NOT NULL,
+    douban_id text NOT NULL,
+    title text NOT NULL,
+    year integer,
+    media_type text,
+    tmdb_id integer,
+    season_number integer,
+    status text NOT NULL,
+    workflow_run_id text,
+    note text,
+    wished_at text,
+    synced_at text NOT NULL,
+    PRIMARY KEY (account_id, douban_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_douban_wish_sync_items_account_synced
+    ON douban_wish_sync_items (account_id, synced_at DESC);
+  CREATE TABLE IF NOT EXISTS agent_chat_sessions (
+    id text PRIMARY KEY,
+    account_id text NOT NULL,
+    channel text NOT NULL,
+    conversation_id text NOT NULL,
+    summary text,
+    created_at text NOT NULL,
+    updated_at text NOT NULL,
+    UNIQUE (account_id, channel, conversation_id)
+  );
+  CREATE TABLE IF NOT EXISTS agent_chat_messages (
+    id text PRIMARY KEY,
+    session_id text NOT NULL,
+    account_id text NOT NULL,
+    role text NOT NULL,
+    content text NOT NULL,
+    tool_calls jsonb,
+    created_at text NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_session_created
+    ON agent_chat_messages (session_id, created_at);
 `;
 
 /**

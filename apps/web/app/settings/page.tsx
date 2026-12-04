@@ -2,7 +2,7 @@ import { driveConnectionBadge } from "../../lib/settings-badge";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { Bell, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Users } from "lucide-react";
+import { Bell, Bookmark, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Users } from "lucide-react";
 import { AppSidebar } from "../../components/app-sidebar";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
@@ -12,7 +12,10 @@ import { MediaServerRefreshForm } from "../../components/media-server-refresh-fo
 import { PreferredLanguageForm } from "../../components/preferred-language-form";
 import { SelectionPreferenceForm } from "../../components/selection-preference-form";
 import { MessagingSettingsForm } from "../../components/messaging-settings-form";
+import { DoubanWishSettings } from "../../components/douban-wish-settings";
+import { getDoubanWishConfigView, listDoubanSyncItemsForAccount } from "../../lib/douban-runtime";
 import { readMessagingConnections, messagingConnectionViews } from "../../lib/messaging/config";
+import { getMessagingConnectionHealthList } from "../../lib/messaging/worker";
 import { LlmConfigForm } from "../../components/llm-config-form";
 import { RestoreFreeLlmButton } from "../../components/restore-free-llm-button";
 import { TmdbApiKeyForm } from "../../components/tmdb-api-key-form";
@@ -86,6 +89,7 @@ import {
   PANSOU_HEALTH_SETTING_KEY,
   resolveGlobalWorkspace,
   resolveIsDesktop,
+  UNAUTHENTICATED_ACCOUNT_ID,
 } from "../../lib/workflow-runtime";
 import {
   brandSupportsProwlarr,
@@ -183,6 +187,9 @@ export default function SettingsPage({
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <MessagingSection />
+                  </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <DoubanWishSection />
                   </Suspense>
                 </>
               }
@@ -975,13 +982,74 @@ async function MessagingSection() {
   const [connections, storages] = await Promise.all([
     readMessagingConnections(accountId, repository), repository.listConnectedStorages(accountId),
   ]);
+  const health = getMessagingConnectionHealthList(accountId);
   return (
     <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
       <div className="panel-header"><div>
         <h2 className="panel-title">消息机器人</h2>
         <p className="panel-note">通过本人私聊搜片、转存、查询和停止任务。开启前填写平台凭证与本人标识。</p>
       </div></div>
-      <MessagingSettingsForm initial={messagingConnectionViews(connections)} storages={storages.filter((s) => s.status === "active").map((s) => ({ id: s.id, label: s.label ?? s.provider }))} />
+      <MessagingSettingsForm
+        initial={messagingConnectionViews(connections)}
+        storages={storages.filter((s) => s.status === "active").map((s) => ({ id: s.id, label: s.label ?? s.provider }))}
+        health={health}
+      />
+    </section>
+  );
+}
+
+async function DoubanWishSection() {
+  await connection();
+  const accountId = await getCurrentAccountId();
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID) return null;
+  const repository = getWorkflowRepository();
+  const [config, storages, items] = await Promise.all([
+    getDoubanWishConfigView(accountId),
+    repository.listConnectedStorages(accountId),
+    listDoubanSyncItemsForAccount(accountId, { limit: 100 }),
+  ]);
+
+  return (
+    <section id="douban-wish" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <Bookmark size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            豆瓣「想看」自动同步
+          </h2>
+          <p className="panel-note">
+            定时抓取豆瓣想看片单，经三级 TMDB 匹配与全盘查重后自动入队或预定未上映影视
+          </p>
+        </div>
+        <span
+          className={`hub-badge ${
+            config.authExpired
+              ? "tone-amber"
+              : config.lastStatus === "blocked" || config.lastStatus === "error"
+                ? "tone-red"
+                : config.enabled
+                  ? "tone-green"
+                  : "tone-muted"
+          }`}
+        >
+          {config.authExpired
+            ? "登录已失效"
+            : config.lastStatus === "blocked"
+              ? "风控冷却中"
+              : config.lastStatus === "error"
+                ? "上次同步出错"
+                : config.enabled
+                  ? "已开启自动同步"
+                  : "未开启"}
+        </span>
+      </div>
+      <DoubanWishSettings
+        initialConfig={config}
+        initialItems={items}
+        storages={storages
+          .filter((s) => s.status === "active")
+          .map((s) => ({ id: s.id, label: s.label ?? providerLabel(s.provider) }))}
+      />
     </section>
   );
 }

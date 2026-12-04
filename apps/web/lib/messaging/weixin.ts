@@ -175,7 +175,6 @@ export function createWeixinTransport(
 
         if (signal.aborted) return;
         assertSuccessfulResponse("getupdates", response, {
-          retRequired: false,
           checkErrcode: true,
         });
         const batch = normalizeBatch(response, connection, resolved, cursor);
@@ -224,10 +223,9 @@ export function createWeixinTransport(
         "sendmessage",
       );
 
-      // HTTP 200 is only transport success. A Weixin send is successful only
-      // when the business response explicitly says ret=0.
+      // HTTP 200 返回的 Proto3 JSON 在成功（值为 0）时会省略 ret/errcode 字段，
+      // 仅当 ret 或 errcode 存在且非 0 时才判定为业务失败。
       assertSuccessfulResponse("sendmessage", response, {
-        retRequired: true,
         checkErrcode: true,
       });
     },
@@ -597,18 +595,12 @@ function parseWeixinJson(rawText: string): unknown {
 function assertSuccessfulResponse(
   api: string,
   response: Record<string, unknown>,
-  checks: { retRequired: boolean; checkErrcode: boolean },
+  checks: { checkErrcode: boolean } = { checkErrcode: true },
 ): void {
   const ret = optionalNumber(response, "ret", api);
   const errcode = checks.checkErrcode
     ? optionalNumber(response, "errcode", api)
     : undefined;
-  if (checks.retRequired && ret === undefined) {
-    throw new WeixinProtocolError(`${api} 的 HTTP 200 响应缺少业务 ret。`);
-  }
-  if (ret === undefined && errcode === undefined) {
-    throw new WeixinProtocolError(`${api} 的 HTTP 200 响应缺少业务返回码。`);
-  }
   if (ret !== undefined && ret !== 0) {
     if (ret === -14 || errcode === -14) {
       throw new WeixinReloginRequiredError();

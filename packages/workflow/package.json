@@ -52,6 +52,10 @@
     "./media-server-refresh": {
       "types": "./dist/media-server-refresh.d.ts",
       "default": "./dist/media-server-refresh.js"
+    },
+    "./douban": {
+      "types": "./dist/douban/index.d.ts",
+      "default": "./dist/douban/index.js"
     }
   },
   "dependencies": {
