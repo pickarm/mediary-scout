@@ -582,6 +582,7 @@ export async function stopLibraryOrganizationForStorage(
       stoppedPlans += 1;
     }
   }
+  const resetRunningOperations = await organizationStore.resetStaleRunningOperations(scope, now);
 
   const [autoResult, scanResult, identificationResult] = await Promise.all([
     pool.query<{ task_id: string }>(
@@ -628,7 +629,8 @@ export async function stopLibraryOrganizationForStorage(
   const stoppedAutoTasks = autoResult.rowCount ?? 0;
   const stoppedScanTasks = scanResult.rowCount ?? 0;
   const stoppedIdentificationJobs = identificationResult.rowCount ?? 0;
-  const stopped = stoppedPlans + stoppedScanTasks + stoppedIdentificationJobs + stoppedAutoTasks > 0;
+  const stopped =
+    stoppedPlans + stoppedScanTasks + stoppedIdentificationJobs + stoppedAutoTasks + resetRunningOperations > 0;
   if (stopped && !poolOverride) {
     const taskIds = new Set<string>([
       ...activePlans.map((plan) => plan.taskId),

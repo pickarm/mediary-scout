@@ -44,6 +44,7 @@ class MemoryStore implements OrganizationStore {
   async authorizeExecution() {}
   async requestExecution() { return false; }
   async pause() { return false; }
+  async resetStaleRunningOperations() { return 0; }
   async abandonStalePlan() { return false; }
   async listRequested() { return []; }
   async listPlans() { return []; }

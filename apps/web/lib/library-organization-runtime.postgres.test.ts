@@ -10,7 +10,11 @@ import {
   PostgresLibraryStore,
   PostgresScanStore,
 } from "@media-track/workflow/library";
-import { OrganizationRuntimeService, stopLibraryOrganizationForStorage } from "./library-organization-runtime";
+import {
+  OrganizationRuntimeService,
+  getStorageActiveOrganizationWork,
+  stopLibraryOrganizationForStorage,
+} from "./library-organization-runtime";
 
 const adminURL=process.env.MEDIA_TRACK_TEST_POSTGRES_ADMIN_URL;
 
@@ -431,6 +435,177 @@ describe.skipIf(!adminURL)("F08c PostgreSQL runtime recovery with a fake cloud",
       expect(abandoned?.operations[0]?.status).toBe("failed");
       expect(abandoned?.operations[0]?.error).toContain("F02导入绑定不一致");
       expect(await service.store.listRequested(scope, 10)).toEqual([]);
+    } finally {
+      await pool?.end();
+      await adminPool.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => undefined);
+      await adminPool.end();
+    }
+  }, 30_000);
+
+  it("resets stale running operations under paused plans on stop and does not count them as running", async () => {
+    const dbName = `organization_stale_running_${randomUUID().replaceAll("-", "")}`;
+    const adminPool = new Pool({ connectionString: adminURL });
+    adminPool.on("error", () => {});
+    let pool: Pool | null = null;
+    const fence = new TestFence();
+    try {
+      await adminPool.query(`CREATE DATABASE ${dbName}`);
+      const url = new URL(adminURL!);
+      url.pathname = `/${dbName}`;
+      pool = new Pool({ connectionString: url.toString() });
+      pool.on("error", () => {});
+      const provider = getStorageBrand("quark").provider;
+      const scanStore = new PostgresScanStore(pool);
+      await scanStore.ensureSchema();
+      await pool.query("INSERT INTO connected_storages(id,account_id,provider,provider_uid,payload,created_at) VALUES('drive','acct',$1,'uid','{}'::jsonb,'now')", [provider]);
+      const scope = { accountId: "acct", connectedStorageId: "drive" };
+      const configuration = {
+        configId: "config",
+        scope,
+        sourceRoots: [{ directoryId: "src", name: "Source" }, { directoryId: "target", name: "Library" }],
+        movieTargetDirectoryId: "target",
+        tvTargetDirectoryId: "target",
+        mediaKind: "mixed" as const,
+        dailyScheduleEnabled: false,
+        dailyScheduleTime: null,
+        dailyScheduleTimezone: "Asia/Shanghai" as const,
+        autoOrganize: false,
+        autoAcquire: false as const,
+        templates: DEFAULT_NAMING_TEMPLATES,
+      };
+      await scanStore.saveConfiguration(configuration);
+      await scanStore.createTask({ taskId: "task", scope, configuration, roots: configuration.sourceRoots, now: "2026-11-28T00:00:00.000Z" });
+      expect(await scanStore.claimTask(scope, "task", "lease-1", "2026-11-28T00:00:00.000Z", "2026-11-28T00:02:00.000Z")).toBe(true);
+      await pool.query("INSERT INTO library_scan_files(account_id,connected_storage_id,file_id,parent_directory_id,name,is_directory,path) VALUES('acct','drive','file-z','src','Zombie.mkv',false,'Source/Zombie.mkv')");
+      await pool.query("INSERT INTO library_scan_task_files(account_id,connected_storage_id,task_id,file_id,parent_directory_id,name,is_directory,path) VALUES('acct','drive','task','file-z','src','Zombie.mkv',false,'Source/Zombie.mkv')");
+      expect(await scanStore.finishTask({ scope, taskId: "task", leaseId: "lease-1", status: "completed", now: "2026-11-28T00:00:01.000Z" })).toBe(true);
+
+      const title = { id: "tmdb_movie_801", tmdbId: 801, type: "movie" as const, title: "ZombieFilm", originalTitle: "ZombieFilm", year: 2024, aliases: [] };
+      const season = { id: "tmdb_movie_801_movie", mediaTitleId: title.id, seasonNumber: 1, status: "active" as const, qualityPreference: "", storageDirectoryId: "src", totalEpisodes: 1, latestAiredEpisode: 0, latestAiredSource: "unknown" as const };
+      const libraryStore = new PostgresLibraryStore(pool);
+      await libraryStore.importExistingMedia({
+        accountId: "acct",
+        connectedStorageId: "drive",
+        title,
+        season,
+        episodes: [],
+        files: [{ fileId: "file-z", parentDirectoryId: "src", episodeCode: "S01E01" }],
+        directories: [{ directoryId: "src", parentDirectoryId: null }],
+        now: "2026-11-28T00:00:02.000Z",
+      });
+
+      const service = new OrganizationRuntimeService(
+        scope,
+        { storageFactory: async () => new FakeCloud(fence) },
+        pool,
+        "quark:uid",
+        fence,
+      );
+      const plan = await service.preview("task", { fileIds: ["file-z"] });
+      // 模拟历史中断后清单已处于 paused/execute_requested=false，但子表操作行遗留 status='running'。
+      await pool.query(
+        "UPDATE library_organization_plans SET status='paused', execute_requested=false WHERE account_id='acct' AND connected_storage_id='drive' AND task_id='task' AND operation_key=$1",
+        [plan.operationKey],
+      );
+      await pool.query(
+        "UPDATE library_organization_operations SET status='running' WHERE account_id='acct' AND connected_storage_id='drive' AND task_id='task' AND operation_key=$1",
+        [plan.operationKey],
+      );
+
+      const historyBeforeStop = await service.store.listOperationHistory(scope, { page: 1, pageSize: 20, status: "all" });
+      expect(historyBeforeStop.counts).toMatchObject({ all: 1, running: 0, planned: 1, verified: 0, failed: 0 });
+      expect(historyBeforeStop.items[0]?.status).toBe("planned");
+
+      const stopResult = await stopLibraryOrganizationForStorage("acct", "drive", pool);
+      expect(stopResult.stopped).toBe(true);
+
+      const opAfterStop = await pool.query<{ status: string }>(
+        "SELECT status FROM library_organization_operations WHERE account_id='acct' AND connected_storage_id='drive' AND task_id='task' AND operation_key=$1",
+        [plan.operationKey],
+      );
+      expect(opAfterStop.rows[0]?.status).toBe("planned");
+
+      const activeWork = await getStorageActiveOrganizationWork(pool, scope);
+      expect(activeWork.hasActiveWork).toBe(false);
+    } finally {
+      await pool?.end();
+      await adminPool.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => undefined);
+      await adminPool.end();
+    }
+  }, 30_000);
+
+  it("includes paused plans with failed operations in listFailedPlans and re-queues them on retry", async () => {
+    const dbName = `organization_paused_failed_${randomUUID().replaceAll("-", "")}`;
+    const adminPool = new Pool({ connectionString: adminURL });
+    adminPool.on("error", () => {});
+    let pool: Pool | null = null;
+    const fence = new TestFence();
+    try {
+      await adminPool.query(`CREATE DATABASE ${dbName}`);
+      const url = new URL(adminURL!);
+      url.pathname = `/${dbName}`;
+      pool = new Pool({ connectionString: url.toString() });
+      pool.on("error", () => {});
+      const provider = getStorageBrand("quark").provider;
+      const scanStore = new PostgresScanStore(pool);
+      await scanStore.ensureSchema();
+      await pool.query("INSERT INTO connected_storages(id,account_id,provider,provider_uid,payload,created_at) VALUES('drive','acct',$1,'uid','{}'::jsonb,'now')", [provider]);
+      const scope = { accountId: "acct", connectedStorageId: "drive" };
+      const configuration = {
+        configId: "config",
+        scope,
+        sourceRoots: [{ directoryId: "src", name: "Source" }, { directoryId: "target", name: "Library" }],
+        movieTargetDirectoryId: "target",
+        tvTargetDirectoryId: "target",
+        mediaKind: "mixed" as const,
+        dailyScheduleEnabled: false,
+        dailyScheduleTime: null,
+        dailyScheduleTimezone: "Asia/Shanghai" as const,
+        autoOrganize: false,
+        autoAcquire: false as const,
+        templates: DEFAULT_NAMING_TEMPLATES,
+      };
+      await scanStore.saveConfiguration(configuration);
+      await scanStore.createTask({ taskId: "task", scope, configuration, roots: configuration.sourceRoots, now: "2026-11-28T00:00:00.000Z" });
+      expect(await scanStore.claimTask(scope, "task", "lease-1", "2026-11-28T00:00:00.000Z", "2026-11-28T00:02:00.000Z")).toBe(true);
+      await pool.query("INSERT INTO library_scan_files(account_id,connected_storage_id,file_id,parent_directory_id,name,is_directory,path) VALUES('acct','drive','file-f','src','FailedPaused.mkv',false,'Source/FailedPaused.mkv')");
+      await pool.query("INSERT INTO library_scan_task_files(account_id,connected_storage_id,task_id,file_id,parent_directory_id,name,is_directory,path) VALUES('acct','drive','task','file-f','src','FailedPaused.mkv',false,'Source/FailedPaused.mkv')");
+      expect(await scanStore.finishTask({ scope, taskId: "task", leaseId: "lease-1", status: "completed", now: "2026-11-28T00:00:01.000Z" })).toBe(true);
+
+      const title = { id: "tmdb_movie_802", tmdbId: 802, type: "movie" as const, title: "PausedFailedFilm", originalTitle: "PausedFailedFilm", year: 2024, aliases: [] };
+      const season = { id: "tmdb_movie_802_movie", mediaTitleId: title.id, seasonNumber: 1, status: "active" as const, qualityPreference: "", storageDirectoryId: "src", totalEpisodes: 1, latestAiredEpisode: 0, latestAiredSource: "unknown" as const };
+      const libraryStore = new PostgresLibraryStore(pool);
+      await libraryStore.importExistingMedia({
+        accountId: "acct",
+        connectedStorageId: "drive",
+        title,
+        season,
+        episodes: [],
+        files: [{ fileId: "file-f", parentDirectoryId: "src", episodeCode: "S01E01" }],
+        directories: [{ directoryId: "src", parentDirectoryId: null }],
+        now: "2026-11-28T00:00:02.000Z",
+      });
+
+      const service = new OrganizationRuntimeService(
+        scope,
+        { storageFactory: async () => new FakeCloud(fence) },
+        pool,
+        "quark:uid",
+        fence,
+      );
+      const plan = await service.preview("task", { fileIds: ["file-f"] });
+      await pool.query(
+        "UPDATE library_organization_plans SET status='paused', execute_requested=false WHERE account_id='acct' AND connected_storage_id='drive' AND task_id='task' AND operation_key=$1",
+        [plan.operationKey],
+      );
+      await pool.query(
+        "UPDATE library_organization_operations SET status='failed', error='timeout' WHERE account_id='acct' AND connected_storage_id='drive' AND task_id='task' AND operation_key=$1",
+        [plan.operationKey],
+      );
+
+      expect(await service.store.listFailedPlans(scope, 10)).toEqual([{ taskId: "task", operationKey: plan.operationKey }]);
+      expect(await service.store.requestExecution(scope, "task", plan.operationKey, "2026-11-28T00:00:05.000Z")).toBe(true);
+      expect(await service.store.listRequested(scope, 10)).toEqual([{ taskId: "task", operationKey: plan.operationKey }]);
     } finally {
       await pool?.end();
       await adminPool.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`).catch(() => undefined);

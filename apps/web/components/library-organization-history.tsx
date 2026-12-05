@@ -159,10 +159,15 @@ export function LibraryOrganizationHistory({
     setActionNotice(null);
     try {
       const result = await retryFailedOrganizations(storageId, controllerRef.current?.signal);
+      const skipped = result.skippedStalePlans ?? 0;
       setActionNotice(
-        result.retriedPlans > 0
-          ? `已重新提交 ${result.retriedPlans} 个失败整理清单，后台正在实时重试…`
-          : "未发现可重试的失败整理清单。",
+        result.retriedPlans > 0 && skipped > 0
+          ? `已重新提交 ${result.retriedPlans} 个失败整理清单（同时跳过 ${skipped} 个已过时的历史清单），后台正在实时重试…`
+          : result.retriedPlans > 0
+            ? `已重新提交 ${result.retriedPlans} 个失败整理清单，后台正在实时重试…`
+            : skipped > 0
+              ? `检测到 ${skipped} 个历史失败清单已过时（原文件位置或识别记录已变更），已自动跳过；请点击「开始单次整理」重新扫描处理。`
+              : "未发现可重试的失败整理清单。",
       );
       setLiveRefresh(true);
       await fetchHistory(storageId, page, pageSize, status, false);

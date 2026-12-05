@@ -247,8 +247,8 @@ export async function loadOrganizationHistory(
 export async function retryFailedOrganizations(
   storageId: string,
   signal?: AbortSignal,
-): Promise<{ retriedPlans: number; accepted: boolean }> {
-  return requestJson<{ retriedPlans: number; accepted: boolean }>("/api/library/organization-history", {
+): Promise<{ retriedPlans: number; skippedStalePlans?: number; accepted: boolean }> {
+  return requestJson<{ retriedPlans: number; skippedStalePlans?: number; accepted: boolean }>("/api/library/organization-history", {
     method: "POST",
     ...(signal ? { signal } : {}),
     body: JSON.stringify({ storageId, action: "retry_failed" }),

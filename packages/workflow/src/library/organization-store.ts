@@ -145,6 +145,8 @@ export interface OrganizationStore {
   finish(scope: OrganizationScope, taskId: string, operationKey: string, leaseId: string, status: OrganizationTaskStatus, now: string): Promise<boolean>;
   requestExecution(scope: OrganizationScope, taskId: string, operationKey: string, now: string, options?: OrganizationExecutionRequestOptions): Promise<boolean>;
   pause(scope: OrganizationScope, taskId: string, operationKey: string, now: string): Promise<boolean>;
+  /** 将当前作用域下已停止/非运行中整理清单内残留的僵尸 running 操作复位为 planned。 */
+  resetStaleRunningOperations(scope: OrganizationScope, now: string): Promise<number>;
   /** 将确定性过时/授权失效的未完成整理计划退场（清除 execute_requested 并置为 failed），防止后台死循环重试。 */
   abandonStalePlan(scope: OrganizationScope, taskId: string, operationKey: string, reason: string, now: string): Promise<boolean>;
   listRequested(scope: OrganizationScope, limit: number): Promise<Array<{ taskId: string; operationKey: string }>>;
@@ -459,8 +461,47 @@ export class PostgresOrganizationStore implements OrganizationStore {
 
   async pause(scope: OrganizationScope, taskId: string, operationKey: string, now: string): Promise<boolean> {
     await this.ensureSchema();
-    const result = await this.pool.query(`UPDATE library_organization_plans SET execute_requested=false,status=CASE WHEN status IN ('planned','running') THEN 'paused' ELSE status END,lease_id=NULL,lease_expires_at=NULL,updated_at=$5 WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 AND operation_key=$4 AND status <> 'completed'`,[scope.accountId,scope.connectedStorageId,taskId,operationKey,now]);
-    return result.rowCount === 1;
+    return this.transaction(async (client) => {
+      const result = await client.query(
+        `UPDATE library_organization_plans
+            SET execute_requested=false,
+                status=CASE WHEN status IN ('planned','running') THEN 'paused' ELSE status END,
+                lease_id=NULL,
+                lease_expires_at=NULL,
+                updated_at=$5
+          WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 AND operation_key=$4 AND status <> 'completed'`,
+        [scope.accountId, scope.connectedStorageId, taskId, operationKey, now],
+      );
+      if (result.rowCount !== 1) return false;
+      await client.query(
+        `UPDATE library_organization_operations
+            SET status='planned',
+                updated_at=$5
+          WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 AND operation_key=$4 AND status='running'`,
+        [scope.accountId, scope.connectedStorageId, taskId, operationKey, now],
+      );
+      return true;
+    });
+  }
+
+  async resetStaleRunningOperations(scope: OrganizationScope, now: string): Promise<number> {
+    await this.ensureSchema();
+    const result = await this.pool.query(
+      `UPDATE library_organization_operations o
+          SET status='planned',
+              updated_at=$3
+         FROM library_organization_plans p
+        WHERE o.account_id=$1
+          AND o.connected_storage_id=$2
+          AND o.status='running'
+          AND p.account_id=o.account_id
+          AND p.connected_storage_id=o.connected_storage_id
+          AND p.task_id=o.task_id
+          AND p.operation_key=o.operation_key
+          AND p.status <> 'running'`,
+      [scope.accountId, scope.connectedStorageId, now],
+    );
+    return result.rowCount ?? 0;
   }
 
   async abandonStalePlan(
@@ -586,7 +627,11 @@ export class PostgresOrganizationStore implements OrganizationStore {
       ? ""
       : status === "active"
         ? " AND o.status IN ('planned','running')"
-        : " AND o.status = $3";
+        : status === "running"
+          ? " AND o.status = $3 AND p.status = 'running'"
+          : status === "planned"
+            ? " AND (o.status = $3 OR (o.status = 'running' AND p.status <> 'running'))"
+            : " AND o.status = $3";
     const client = await this.pool.connect();
     try {
       await this.assertStorage(client, scope);
@@ -598,12 +643,17 @@ export class PostgresOrganizationStore implements OrganizationStore {
         failed_count: string;
       }>(
         `SELECT COUNT(*)::text AS all_count,
-                COUNT(*) FILTER (WHERE status='running')::text AS running_count,
-                COUNT(*) FILTER (WHERE status='planned')::text AS planned_count,
-                COUNT(*) FILTER (WHERE status='verified')::text AS verified_count,
-                COUNT(*) FILTER (WHERE status='failed')::text AS failed_count
-           FROM library_organization_operations
-          WHERE account_id=$1 AND connected_storage_id=$2`,
+                COUNT(*) FILTER (WHERE o.status='running' AND p.status='running')::text AS running_count,
+                COUNT(*) FILTER (WHERE o.status='planned' OR (o.status='running' AND p.status<>'running'))::text AS planned_count,
+                COUNT(*) FILTER (WHERE o.status='verified')::text AS verified_count,
+                COUNT(*) FILTER (WHERE o.status='failed')::text AS failed_count
+           FROM library_organization_operations o
+           JOIN library_organization_plans p
+             ON p.account_id=o.account_id
+            AND p.connected_storage_id=o.connected_storage_id
+            AND p.task_id=o.task_id
+            AND p.operation_key=o.operation_key
+          WHERE o.account_id=$1 AND o.connected_storage_id=$2`,
         [scope.accountId, scope.connectedStorageId],
       );
       const countRow = countsResult.rows[0];
@@ -629,8 +679,15 @@ export class PostgresOrganizationStore implements OrganizationStore {
       const rows = await client.query<OperationRow & { task_id: string; operation_key: string; updated_at: Date }>(
         `SELECT o.task_id,o.operation_key,o.operation_id,o.file_id,o.original_parent_id,o.original_name,
                 o.target_root_id,o.target_relative_path,o.target_parent_id,o.target_name,o.identity,
-                o.paired_file_id,o.paired_video_target_path,o.status,o.error,o.updated_at
+                o.paired_file_id,o.paired_video_target_path,
+                CASE WHEN o.status='running' AND p.status<>'running' THEN 'planned' ELSE o.status END AS status,
+                o.error,o.updated_at
            FROM library_organization_operations o
+           JOIN library_organization_plans p
+             ON p.account_id=o.account_id
+            AND p.connected_storage_id=o.connected_storage_id
+            AND p.task_id=o.task_id
+            AND p.operation_key=o.operation_key
           WHERE o.account_id=$1 AND o.connected_storage_id=$2${statusClause}
           ORDER BY o.updated_at DESC, o.operation_id DESC
           LIMIT ${limitPlaceholder} OFFSET ${offsetPlaceholder}`,
@@ -779,10 +836,21 @@ export class PostgresOrganizationStore implements OrganizationStore {
       throw new RangeError("failed organization page must be 1..100");
     }
     const result = await this.pool.query<{ task_id: string; operation_key: string }>(
-      `SELECT task_id,operation_key
-         FROM library_organization_plans
-        WHERE account_id=$1 AND connected_storage_id=$2 AND status='failed'
-        ORDER BY updated_at DESC, task_id DESC, operation_key DESC
+      `SELECT p.task_id, p.operation_key
+         FROM library_organization_plans p
+        WHERE p.account_id=$1
+          AND p.connected_storage_id=$2
+          AND p.status IN ('failed','paused')
+          AND p.execute_requested=false
+          AND EXISTS (
+            SELECT 1 FROM library_organization_operations o
+             WHERE o.account_id=p.account_id
+               AND o.connected_storage_id=p.connected_storage_id
+               AND o.task_id=p.task_id
+               AND o.operation_key=p.operation_key
+               AND o.status='failed'
+          )
+        ORDER BY p.updated_at DESC, p.task_id DESC, p.operation_key DESC
         LIMIT $3`,
       [scope.accountId, scope.connectedStorageId, limit],
     );

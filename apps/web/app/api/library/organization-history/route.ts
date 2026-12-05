@@ -49,8 +49,8 @@ export async function GET(request: NextRequest): Promise<Response> {
       store.getLatestHaltState(scope, DEFAULT_MAX_CONSECUTIVE_FAILURES),
     ]);
 
-    const hasActiveWork = activeWork.hasActiveWork || historyPage.counts.running > 0;
-    const stage = hasActiveWork && activeWork.stage === "idle" ? "organizing" : activeWork.stage;
+    const hasActiveWork = activeWork.hasActiveWork;
+    const stage = activeWork.stage;
 
     return Response.json({
       ...historyPage,

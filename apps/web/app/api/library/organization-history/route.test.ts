@@ -276,4 +276,33 @@ describe("organization history API", () => {
       stopped: true,
     });
   });
+
+  it("does not report hasActiveWork=true when activeWork.hasActiveWork is false even if counts.running > 0", async () => {
+    mocks.listOperationHistory.mockResolvedValue({
+      items: [],
+      page: 1,
+      pageSize: 20,
+      total: 5,
+      totalPages: 1,
+      counts: { all: 5, running: 5, planned: 0, verified: 0, failed: 0 },
+    });
+    mocks.getActiveWork.mockResolvedValueOnce({
+      hasActiveWork: false,
+      stage: "idle",
+      latestScanTask: null,
+      activePlanCount: 0,
+      activeIdentificationCount: 0,
+      activeAutoTaskCount: 0,
+      pendingConfirmCount: 0,
+    });
+
+    const response = await GET(new NextRequest("https://app.example/api/library/organization-history?storageId=storage-a"));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      activeSummary: {
+        hasActiveWork: false,
+        stage: "idle",
+      },
+    });
+  });
 });
