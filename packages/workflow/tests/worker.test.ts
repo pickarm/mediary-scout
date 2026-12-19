@@ -503,4 +503,87 @@ describe("CPU / resource overload 5-level backoff requeue", () => {
       logSpy.mockRestore();
     }
   });
+
+  it("isolates transient vs overload retry counters so alternating failures never truncate or lie about caps", async () => {
+    const base = overloadSnapshot().workflowRun;
+    const now = "2026-06-11T00:00:00.000Z";
+
+    // 先过载 3 次（autoRequeueCount=3，transient=0，overload=3）
+    let run = base;
+    for (let i = 0; i < 3; i += 1) {
+      run = requeueWorkflowRunForRetry(run, productionOverloadMessage, now, "overload");
+    }
+    expect(run.autoRequeueCount).toBe(3);
+
+    // 紧接着遇普通瞬时错：必须从第 1/3 次、1 分钟退避开始，绝不误终态失败或跳档
+    const save1 = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const out1 = await handleWorkflowRunFailure({
+      claimed: { ...overloadSnapshot(), workflowRun: run },
+      error: new Error("fetch failed"),
+      repository: { saveWorkflowRunSnapshot: save1 },
+      now: fixedNow,
+    });
+    expect(out1.status).toBe("auto_requeued");
+    const saved1 = save1.mock.calls[0]![0];
+    expect(saved1.workflowRun.nextAttemptAt).toBe(
+      new Date(Date.parse(fixedNow()) + AUTO_REQUEUE_BACKOFF_MS[0]!).toISOString(),
+    );
+    expect(saved1.notifications[0]?.id).toBe(`notification_${run.id}_retry4`);
+    expect(saved1.notifications[0]?.report?.lines[0]).toContain("第 1 次自动重试");
+
+    // 模拟已过载 4 次 + 普通瞬时 3 次后再次普通瞬时失败 → 终态文案必须报 3 次（绝不出现 4 次）
+    let mixedRun = base;
+    for (let i = 0; i < 4; i += 1) {
+      mixedRun = requeueWorkflowRunForRetry(mixedRun, productionOverloadMessage, now, "overload");
+    }
+    for (let i = 0; i < 3; i += 1) {
+      mixedRun = requeueWorkflowRunForRetry(mixedRun, "fetch failed", now, "transient");
+    }
+    const save2 = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const out2 = await handleWorkflowRunFailure({
+      claimed: { ...overloadSnapshot(), workflowRun: mixedRun },
+      error: new Error("fetch failed"),
+      repository: { saveWorkflowRunSnapshot: save2 },
+      now: fixedNow,
+    });
+    expect(out2.status).toBe("failed");
+    expect(save2.mock.calls[0]![0].notifications[0]?.report?.lines[0]).toBe(
+      "网络中断,已自动重试 3 次仍失败",
+    );
+
+    // 先普通瞬时 3 次再遇过载 → 过载从第 1/5 次、2 分钟退避开始
+    let transRun = base;
+    for (let i = 0; i < 3; i += 1) {
+      transRun = requeueWorkflowRunForRetry(transRun, "fetch failed", now, "transient");
+    }
+    const save3 = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const out3 = await handleWorkflowRunFailure({
+      claimed: { ...overloadSnapshot(), workflowRun: transRun },
+      error: new Error(productionOverloadMessage),
+      repository: { saveWorkflowRunSnapshot: save3 },
+      now: fixedNow,
+    });
+    expect(out3.status).toBe("auto_requeued");
+    const saved3 = save3.mock.calls[0]![0];
+    expect(saved3.workflowRun.nextAttemptAt).toBe(
+      new Date(Date.parse(fixedNow()) + OVERLOAD_REQUEUE_BACKOFF_MS[0]!).toISOString(),
+    );
+    expect(saved3.notifications[0]?.report?.lines[0]).toContain("第 1/5 次，约 2 分钟后重试");
+  });
+
+  it("keeps overload terminal copy when free-tier exhausted failure is an overload 503", async () => {
+    const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const err = Object.assign(new Error("Service temporarily overloaded"), { statusCode: 503 });
+    const out = await handleWorkflowRunFailure({
+      claimed: overloadSnapshot(OVERLOAD_REQUEUE_MAX),
+      error: err,
+      repository: { saveWorkflowRunSnapshot: save },
+      now: fixedNow,
+      llmConfig: { ...FREE_LLM_PRESET },
+    });
+    expect(out.status).toBe("failed");
+    const line = save.mock.calls[0]![0].notifications[0]?.report?.lines[0] ?? "";
+    expect(line).toBe("系统或上游接口持续过载，已自动退避重试 5 次仍失败");
+    expect(line).not.toContain("Kilo");
+  });
 });

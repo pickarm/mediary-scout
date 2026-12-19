@@ -663,3 +663,26 @@ describe("user request prompts — one first step, and the order of the last cal
     expect(plain.markObtained?.description).not.toContain(note);
   });
 });
+
+describe("多盘系统提示词隔离（剧集不得误注入电影专属 transferUntilLanded 指令）", () => {
+  const drives = [
+    { storageId: "cs_gy", label: "光鸭云盘", provider: "guangya", space: { totalBytes: 10e12, usedBytes: 1e12 } },
+    { storageId: "cs_qk", label: "夸克网盘", provider: "quark", space: { totalBytes: 10e12, usedBytes: 1e12 } },
+  ];
+
+  it("剧集多盘提示词引导使用 transferCandidate + moveToSeason + inspectTargetDir，绝不要求调用 transferUntilLanded", () => {
+    const prompt = buildTvAnimeSystemPrompt({ drives, selectionPreference: "优先光鸭" });
+    expect(prompt).toContain("MULTI-DRIVE EPISODE FILL & FALLBACK");
+    expect(prompt).toContain("transferCandidate");
+    expect(prompt).toContain("moveToSeason");
+    expect(prompt).toContain("inspectTargetDir");
+    expect(prompt).not.toContain("transferUntilLanded({ candidateIds })");
+    expect(prompt).not.toContain("MULTI-DRIVE RANKING & FALLBACK");
+  });
+
+  it("电影多盘提示词保留 transferUntilLanded 跨盘排序回退引导", () => {
+    const prompt = buildMovieSystemPrompt({ drives, selectionPreference: "优先光鸭" });
+    expect(prompt).toContain("MULTI-DRIVE RANKING & FALLBACK");
+    expect(prompt).toContain("transferUntilLanded({ candidateIds })");
+  });
+});

@@ -1333,7 +1333,8 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
                 uid: config.uid,
                 nickname: config.nickname ?? null,
                 hasCookie: config.hasCookie,
-                targetStorageId: config.targetStorageId,
+                // 旧字段已废弃：豆瓣想看不再按单盘目标绑定，统一由多盘协同调度
+                targetStorageId: null,
                 lastSyncedAt: config.lastSyncedAt,
                 lastStatus: config.lastStatus,
                 lastMessage: config.lastMessage,

@@ -129,6 +129,8 @@ export function buildSandboxToolSet(
     drives?: readonly PromptDriveSummary[];
     /** Primary storageId (e.g. an ongoing show's home drive). */
     primaryStorageId?: string | null;
+    /** Whether the user configured a standing selection preference. */
+    hasSelectionPreference?: boolean;
     /** Leftover staging: no search, no transfer, no subtitle landing.
      *  renameSubtitle stays: a leftover .ass/.srt may not match its video. */
     stagingRecovery?: boolean;
@@ -156,6 +158,7 @@ export function buildSandboxToolSet(
             options.storageProvider,
             options.drives,
             options.primaryStorageId,
+            options.hasSelectionPreference === true,
           ),
         }),
     },
@@ -371,6 +374,8 @@ export interface AcquisitionAgentRequest {
   drives?: readonly PromptDriveSummary[];
   /** Primary storageId (e.g. an ongoing show's home drive). */
   primaryStorageId?: string | null;
+  /** Whether the user configured a standing selection preference. */
+  hasSelectionPreference?: boolean;
   /** Leftover staging: the tool set has no search or transfer tools. */
   stagingRecovery?: boolean;
   /** Web-reference tools (alternate titles, fan-season ↔ TMDB episode mapping).
@@ -411,6 +416,7 @@ export async function runAcquisitionAgent(
     ...(request.storageProvider === undefined ? {} : { storageProvider: request.storageProvider }),
     ...(request.drives === undefined ? {} : { drives: request.drives }),
     ...(request.primaryStorageId === undefined ? {} : { primaryStorageId: request.primaryStorageId }),
+    ...(request.hasSelectionPreference ? { hasSelectionPreference: true } : {}),
     ...(onProgress
       ? {
           onToolCall: (toolName: string, args: Record<string, unknown>) =>

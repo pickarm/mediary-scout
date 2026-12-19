@@ -55,6 +55,11 @@ Hard-won rules:
 - A foreign / different work bundled into a pack (e.g. El Camino inside a Breaking Bad pack) is NEVER moved into a season and NEVER mapped to an episode — leave it in staging and discardStaging wipes it with the rest. Do NOT isolate it for separate review or hand-classify it.
 - Residue is classified explicitly and surfaced; never silently leave or silently delete staging contents.`;
 
+function tvMultiDriveFallbackLine(options: TaskAgentPromptOptions): string {
+  if (!options.drives || options.drives.length <= 1) return "";
+  return "\nMULTI-DRIVE EPISODE FILL & FALLBACK: first call `inspectTargetDir` to verify episodes already landed on every drive. After reviewing all drives' recalled candidates, rank compatible candidates 1→N (user `<selection_preference>` drive bias overrides default drive order). Transfer episodes with `transferCandidate` (do NOT call `transferUntilLanded`, which is movie-only): when a higher-priority drive lands only partial episodes, move those verified episodes via `moveToSeason`, mark them obtained, and fill ONLY the remaining missing episodes from other candidates/drives without duplicating episodes across drives. If a drive returns `driveBlocked` or fails, skip the blocked drive and immediately switch to another available drive.\n";
+}
+
 function movieTransferFallbackLine(options: TaskAgentPromptOptions): string {
   if (!options.drives || options.drives.length <= 1) return "";
   return "\nMULTI-DRIVE RANKING & FALLBACK: after reviewing all drives' recalled candidates, build ONE globally ranked 1→N list across compatible drives (user `<selection_preference>` drive bias overrides default drive order). Pass all vetted same-film share links across drives into `transferUntilLanded({ candidateIds })` in order — it automatically verifies landed video files, skips failed/dead/empty/out-of-space/rate-limited drives, switches to the next available drive, and logs fallback reasons. For magnets, try `transferCandidate` in ranked order and switch drives on failure or `driveBlocked`.\n";
@@ -176,10 +181,10 @@ function protectExistingLine(options: Pick<TaskAgentPromptOptions, "protectExist
 /** A brand-specific transfer-model note. 夸克/天翼 = 转存分享链 only; 光鸭 and
  *  123 = dual (own 分享链 + 离线磁力, like 115); 115 keeps the
  *  existing in-prompt guidance (no extra line). Exported for unit coverage. */
-export function transferModelLine(options: TaskAgentPromptOptions): string {
+export function transferModelLine(options: TaskAgentPromptOptions, agentKind?: "movie" | "tv"): string {
   if (options.drives && options.drives.length > 1) {
     const hasPref = cleanSelectionPreferenceForPrompt(options.selectionPreference) !== "";
-    return `\n${buildMultiDriveAllocationBlock(options.drives, options.primaryStorageId, hasPref)}\n`;
+    return `\n${buildMultiDriveAllocationBlock(options.drives, options.primaryStorageId, hasPref, agentKind)}\n`;
   }
   if (options.storageProvider === "quark") {
     return `\nTRANSFER MODEL — 夸克网盘 (this drive): every candidate is a 夸克分享链 (转存分享链, the 秒传 equivalent). 夸克 has NO magnet / offline-download API, so there are NO magnet candidates and a magnet would fail loud (QUARK_NO_MAGNET); ignore any 115/magnet wording — it does not apply here. A dead/expired share fails LOUD (分享不存在 / 已取消 / 已过期 / 提取码错误) — switch to the next covering 夸克分享. Read the "dead-links-black-box" skill section: on this drive it is the 夸克 version.`;
@@ -367,10 +372,10 @@ SYSTEMIC BLOCK (别甩锅): when transferCandidate returns \`systemicBlock: { re
 
 Opaque (black-box) titles are a LAST resort — prefer candidates whose titles transparently state episodes/quality. For an ongoing show's just-aired episode, a black-box resource whose PUBLISH TIME predates that episode's air time almost certainly does NOT contain it; do not bet on it.
 ${languageLine(options)}
-${transferModelLine(options)}
+${transferModelLine(options, "tv")}
 ${searchHintsBlock(options)}
 ${qualityGuidanceBlock(options)}
-${movieTransferFallbackLine(options)}${buildSelectionPreferenceBlock(options.selectionPreference)}
+${tvMultiDriveFallbackLine(options)}${buildSelectionPreferenceBlock(options.selectionPreference)}
 ${fanSeasonBlock(options)}
 ${tvLoopGuidance(options)}`;
 }
@@ -390,7 +395,7 @@ Dead links are the norm — many shares are expired/cancelled (链接已过期 /
 
 SYSTEMIC BLOCK (别甩锅): transferUntilLanded / transferCandidate may return \`systemicBlock: { reason: "..." }\` — the transfer failed with "云下载配额不足" / "登录超时" / "VIP" / "鉴权". **立即停,不要再转存**. The resource EXISTS; the ACCOUNT is blocked (quota / auth / VIP). Every candidate will fail. DO NOT keep transferring, DO NOT report "no resource". Report honestly: the resource was found, the account cannot transfer it (actionable: top up / re-login). This is NOT a dead link (dead links iterate; a systemic block STOPS).
 ${languageLine({ ...options, subtitleFallback: true })}
-${transferModelLine(options)}
+${transferModelLine(options, "movie")}
 ${searchHintsBlock(options)}
 ${qualityGuidanceBlock(options)}
 ${movieTransferFallbackLine(options)}${buildSelectionPreferenceBlock(options.selectionPreference)}
@@ -482,6 +487,8 @@ If one pack covers multiple seasons, distribute its files in ONE plan with a mov
           ? "\nUser requests: before you finish, call reportReplacement for every requested episode, then finish (finish is refused until they are all reported — and, for a message without episode tags, until you have identified its episodes with rejectCurrentSource)."
           : ""
       }`;
+  const hasSelectionPreference =
+    cleanSelectionPreferenceForPrompt(promptOptions.selectionPreference) !== "";
   return runAcquisitionAgent({
     sandbox,
     model,
@@ -491,6 +498,7 @@ If one pack covers multiple seasons, distribute its files in ONE plan with a mov
     ...(promptOptions.storageProvider === undefined ? {} : { storageProvider: promptOptions.storageProvider }),
     ...(promptOptions.drives === undefined ? {} : { drives: promptOptions.drives }),
     ...(promptOptions.primaryStorageId === undefined ? {} : { primaryStorageId: promptOptions.primaryStorageId }),
+    ...(hasSelectionPreference ? { hasSelectionPreference: true } : {}),
     ...(promptOptions.titleResearch === undefined ? {} : { titleResearch: promptOptions.titleResearch }),
     ...(promptOptions.subtitle ? { subtitle: true } : {}),
     ...(maxSteps === undefined ? {} : { maxSteps }),
@@ -513,6 +521,8 @@ export async function runMovieTaskAgent(request: RunMovieRequest): Promise<Acqui
   const prompt = `Acquire the movie "${target.title}" (${target.year})${target.aliases.length ? ` (aliases: ${target.aliases.join(", ")})` : ""}.
 This is the coverage need: the single MOVIE token. Cross-check title AND year so you do not grab a remake or same-IP different film.
 Find the one correct film, transfer it, keep the directory clean, mark it present, then finish.${requestLine}`;
+  const hasSelectionPreference =
+    cleanSelectionPreferenceForPrompt(promptOptions.selectionPreference) !== "";
   return runAcquisitionAgent({
     sandbox,
     model,
@@ -522,6 +532,7 @@ Find the one correct film, transfer it, keep the directory clean, mark it presen
     ...(promptOptions.storageProvider === undefined ? {} : { storageProvider: promptOptions.storageProvider }),
     ...(promptOptions.drives === undefined ? {} : { drives: promptOptions.drives }),
     ...(promptOptions.primaryStorageId === undefined ? {} : { primaryStorageId: promptOptions.primaryStorageId }),
+    ...(hasSelectionPreference ? { hasSelectionPreference: true } : {}),
     ...(promptOptions.titleResearch === undefined ? {} : { titleResearch: promptOptions.titleResearch }),
     ...(promptOptions.subtitle ? { subtitle: true } : {}),
     ...(maxSteps === undefined ? {} : { maxSteps }),

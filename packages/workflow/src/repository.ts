@@ -2151,9 +2151,53 @@ export function isQueueClaimableKind(kind: WorkflowKind): boolean {
 /** Default retention for finished workflow history (activity / agent_steps). */
 export const FINISHED_RUN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
+export interface AutoRequeueCounts {
+  transient: number;
+  overload: number;
+  total: number;
+  seenEvents: number;
+}
+
+/** 从 auditEvents 中按原因分别统计最后一次手动重试之后的自动重试次数（无需改表结构或领域类型）。 */
+export function countAutoRequeuesByReason(workflowRun: WorkflowRun): AutoRequeueCounts {
+  let transient = 0;
+  let overload = 0;
+  let seenEvents = 0;
+  for (const event of workflowRun.auditEvents) {
+    if (event.type === "workflow_manual_retried") {
+      transient = 0;
+      overload = 0;
+      seenEvents = 0;
+      continue;
+    }
+    if (event.type === "workflow_auto_requeued") {
+      seenEvents += 1;
+      if (event.data?.reason === "overload") {
+        overload += 1;
+      } else {
+        transient += 1;
+      }
+    }
+  }
+  const total = Math.max(workflowRun.autoRequeueCount ?? 0, seenEvents);
+  return { transient, overload, total, seenEvents };
+}
+
+/** 解析某类重试对应的既有次数：有审计事件时按原因独立计数；无事件时回退 autoRequeueCount 以兼容旧记录与测试。 */
+export function resolvePriorAutoRequeueCount(
+  workflowRun: WorkflowRun,
+  reason: AutoRequeueReason,
+): number {
+  const counts = countAutoRequeuesByReason(workflowRun);
+  if (counts.seenEvents === 0) {
+    return workflowRun.autoRequeueCount ?? 0;
+  }
+  return reason === "overload" ? counts.overload : counts.transient;
+}
+
 /** Transient or resource-overload failure → back to `queued` with backoff.
  *  The worker's claim query (see claimableQueuedRuns) skips it until `nextAttemptAt`.
- *  Caller guarantees the prior count is below the corresponding cap
+ *  Caller guarantees the prior count for this reason is below the corresponding cap
  *  (AUTO_REQUEUE_MAX for "transient", OVERLOAD_REQUEUE_MAX for "overload"). */
 export function requeueWorkflowRunForRetry(
   workflowRun: WorkflowRun,
@@ -2164,24 +2208,37 @@ export function requeueWorkflowRunForRetry(
   const isOverload = reason === "overload";
   const maxRetries = isOverload ? OVERLOAD_REQUEUE_MAX : AUTO_REQUEUE_MAX;
   const schedule = isOverload ? OVERLOAD_REQUEUE_BACKOFF_MS : AUTO_REQUEUE_BACKOFF_MS;
-  const priorCount = workflowRun.autoRequeueCount ?? 0;
-  const nextCount = priorCount + 1;
-  const backoffMs = schedule[priorCount] ?? schedule.at(-1)!;
+  const counts = countAutoRequeuesByReason(workflowRun);
+  const priorForReason =
+    counts.seenEvents === 0
+      ? (workflowRun.autoRequeueCount ?? 0)
+      : isOverload
+        ? counts.overload
+        : counts.transient;
+  const nextForReason = priorForReason + 1;
+  const nextTotal = counts.total + 1;
+  const backoffMs = schedule[priorForReason] ?? schedule.at(-1)!;
   const minutes = Math.round(backoffMs / 60_000);
   return {
     ...workflowRun,
     status: "queued",
     finishedAt: null,
-    autoRequeueCount: nextCount,
+    autoRequeueCount: nextTotal,
     nextAttemptAt: new Date(Date.parse(now) + backoffMs).toISOString(),
     auditEvents: [
       ...workflowRun.auditEvents,
       {
         type: "workflow_auto_requeued",
         message: isOverload
-          ? `系统或上游接口负载过高，已排队等待退避重试（第 ${nextCount}/${maxRetries} 次，约 ${minutes} 分钟后重试）：${errorMessage}`
-          : `Transient failure, auto-retry ${nextCount}/${maxRetries}: ${errorMessage}`,
-        data: { attempt: nextCount, maxAttempts: maxRetries, backoffMs, reason },
+          ? `系统或上游接口负载过高，已排队等待退避重试（第 ${nextForReason}/${maxRetries} 次，约 ${minutes} 分钟后重试）：${errorMessage}`
+          : `Transient failure, auto-retry ${nextForReason}/${maxRetries}: ${errorMessage}`,
+        data: {
+          attempt: nextForReason,
+          maxAttempts: maxRetries,
+          backoffMs,
+          reason,
+          totalAttempts: nextTotal,
+        },
       },
     ],
   };

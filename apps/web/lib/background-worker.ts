@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import os from "node:os";
+import { performance } from "node:perf_hooks";
 import type { QueueClaimOptions } from "@media-track/workflow";
 import { resolveUpdateDistribution } from "./fork-release";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
@@ -9,10 +11,32 @@ export const MAX_CPU_BACKPRESSURE_PERCENT = 99;
 const DEFAULT_CPU_SAMPLE_MIN_WINDOW_MS = 200;
 const DEFAULT_CPU_SAMPLE_WINDOW_MS = 100;
 const CPU_BACKPRESSURE_LOG_INTERVAL_MS = 60_000;
+const CPU_BACKPRESSURE_ESCALATION_MS = 10 * 60_000;
+const CPU_BACKPRESSURE_ESCALATION_INTERVAL_MS = 10 * 60_000;
 
 export interface CpuTotals {
   idle: number;
   total: number;
+}
+
+export interface CpuBackpressureState {
+  lastLogAt: number;
+  backpressureStartedAt: number | null;
+  lastEscalationLogAt: number;
+  skippedSweepCount: number;
+}
+
+export function createCpuBackpressureState(): CpuBackpressureState {
+  return {
+    lastLogAt: -Infinity,
+    backpressureStartedAt: null,
+    lastEscalationLogAt: -Infinity,
+    skippedSweepCount: 0,
+  };
+}
+
+function monotonicNowMs(): number {
+  return performance.now();
 }
 
 function clampCpuBackpressureThreshold(value: number): number {
@@ -46,6 +70,132 @@ function readOsCpuTotals(): CpuTotals | null {
   return { idle, total };
 }
 
+function readTextIfExists(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
+function parseCgroupV2UsageAndCores(
+  statText: string,
+  maxText: string | null,
+  hostCpuCount: number,
+): { usageUsec: number; cores: number } | null {
+  const usageMatch = /^usage_usec\s+(\d+)$/m.exec(statText);
+  if (!usageMatch) return null;
+  const usageUsec = Number(usageMatch[1]);
+  if (!Number.isFinite(usageUsec) || usageUsec < 0) return null;
+  let cores = hostCpuCount;
+  if (maxText) {
+    const parts = maxText.split(/\s+/);
+    const quotaRaw = parts[0];
+    const periodRaw = parts[1];
+    if (quotaRaw && quotaRaw !== "max" && periodRaw) {
+      const quota = Number(quotaRaw);
+      const period = Number(periodRaw);
+      if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+        cores = quota / period;
+      }
+    }
+  }
+  if (!Number.isFinite(cores) || cores <= 0) return null;
+  return { usageUsec, cores };
+}
+
+function parseCgroupV1UsageAndCores(
+  usageNsText: string,
+  quotaText: string | null,
+  periodText: string | null,
+  hostCpuCount: number,
+): { usageUsec: number; cores: number } | null {
+  const usageNs = Number(usageNsText);
+  if (!Number.isFinite(usageNs) || usageNs < 0) return null;
+  let cores = hostCpuCount;
+  if (quotaText && periodText) {
+    const quota = Number(quotaText);
+    const period = Number(periodText);
+    if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+      cores = quota / period;
+    }
+  }
+  if (!Number.isFinite(cores) || cores <= 0) return null;
+  return { usageUsec: usageNs / 1000, cores };
+}
+
+/**
+ * 读取 Linux 容器 cgroup v2 / v1 的配额内累计 CPU 快照，并映射为统一的 { idle, total }。
+ * 非 Linux 环境、文件缺失或解析失败时返回 null，由调用方回退 os.cpus()。
+ */
+export function createCgroupCpuTotalsReader(options?: {
+  platform?: NodeJS.Platform | undefined;
+  readFile?: ((filePath: string) => string | null) | undefined;
+  now?: (() => number) | undefined;
+  hostCpuCount?: number | undefined;
+}): () => CpuTotals | null {
+  const platform = options?.platform ?? process.platform;
+  const readFile = options?.readFile ?? readTextIfExists;
+  const now = options?.now ?? monotonicNowMs;
+  const hostCpuCount = options?.hostCpuCount ?? (os.cpus().length || 1);
+  let originNowMs: number | null = null;
+  let originUsageUsec: number | null = null;
+  let lastCores: number | null = null;
+
+  const readSnapshot = (): { usageUsec: number; cores: number } | null => {
+    if (platform !== "linux") return null;
+    const v2Stat = readFile("/sys/fs/cgroup/cpu.stat");
+    if (v2Stat) {
+      const parsed = parseCgroupV2UsageAndCores(
+        v2Stat,
+        readFile("/sys/fs/cgroup/cpu.max"),
+        hostCpuCount,
+      );
+      if (parsed) return parsed;
+    }
+    const v1Usage =
+      readFile("/sys/fs/cgroup/cpuacct/cpuacct.usage") ??
+      readFile("/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage");
+    if (v1Usage) {
+      const quota =
+        readFile("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") ??
+        readFile("/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us");
+      const period =
+        readFile("/sys/fs/cgroup/cpu/cpu.cfs_period_us") ??
+        readFile("/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us");
+      const parsed = parseCgroupV1UsageAndCores(v1Usage, quota, period, hostCpuCount);
+      if (parsed) return parsed;
+    }
+    return null;
+  };
+
+  return () => {
+    const snap = readSnapshot();
+    if (!snap) return null;
+    const currentNowMs = now();
+    if (
+      originNowMs === null ||
+      originUsageUsec === null ||
+      lastCores !== snap.cores ||
+      currentNowMs < originNowMs ||
+      snap.usageUsec < originUsageUsec
+    ) {
+      originNowMs = currentNowMs;
+      originUsageUsec = snap.usageUsec;
+      lastCores = snap.cores;
+      return { idle: 0, total: 0 };
+    }
+    const capacityUsec = (currentNowMs - originNowMs) * 1000 * snap.cores;
+    const usedUsec = snap.usageUsec - originUsageUsec;
+    return { idle: capacityUsec - usedUsec, total: capacityUsec };
+  };
+}
+
+function createDefaultCpuTotalsReader(now: () => number): () => CpuTotals | null {
+  const cgroupReader = createCgroupCpuTotalsReader({ now });
+  return () => cgroupReader() ?? readOsCpuTotals();
+}
+
 function computeCpuBusyPercent(start: CpuTotals, end: CpuTotals): number | null {
   const totalDelta = end.total - start.total;
   const idleDelta = end.idle - start.idle;
@@ -56,16 +206,17 @@ function computeCpuBusyPercent(start: CpuTotals, end: CpuTotals): number | null 
 }
 
 /**
- * 基于连续快照差值的轻量本机 CPU 占用率采样器（无定时器等待，不阻塞假定时器测试）。
- * 首次调用建立基线返回 null；间隔不足 minWindowMs 时复用最近一次有效读数。
+ * 基于连续快照差值的轻量 CPU 占用率采样器（无定时器等待，不阻塞假定时器测试）。
+ * Linux 下优先读取 cgroup v2/v1 配额内真实 CPU，否则回退 os.cpus()；默认使用单调时钟。
+ * 首次调用、时钟回拨或 totalDelta <= 0 时重置基线并返回 null（放行防饿死）。
  */
 export function createCpuUsageSampler(options?: {
   readTotals?: (() => CpuTotals | null) | undefined;
   now?: (() => number) | undefined;
   minWindowMs?: number | undefined;
 }): { sample: () => number | null; prime: () => void; reset: () => void } {
-  const readTotals = options?.readTotals ?? readOsCpuTotals;
-  const now = options?.now ?? Date.now;
+  const now = options?.now ?? monotonicNowMs;
+  const readTotals = options?.readTotals ?? createDefaultCpuTotalsReader(now);
   const minWindowMs = options?.minWindowMs ?? DEFAULT_CPU_SAMPLE_MIN_WINDOW_MS;
   let prevTotals: CpuTotals | null = null;
   let prevAt = -Infinity;
@@ -83,6 +234,13 @@ export function createCpuUsageSampler(options?: {
     },
     sample: () => {
       const currentAt = now();
+      // 时钟回拨（如测试注入倒退时钟）：立即重置基线并返回 null，防止锁死旧高负载值饿死队列。
+      if (prevTotals && currentAt < prevAt) {
+        prevTotals = readTotals();
+        prevAt = currentAt;
+        lastPercent = null;
+        return null;
+      }
       if (prevTotals && currentAt - prevAt < minWindowMs) {
         return lastPercent;
       }
@@ -95,7 +253,10 @@ export function createCpuUsageSampler(options?: {
       }
       const busyPercent = computeCpuBusyPercent(prevTotals, current);
       if (busyPercent === null) {
-        return lastPercent;
+        prevTotals = current;
+        prevAt = currentAt;
+        lastPercent = null;
+        return null;
       }
       prevTotals = current;
       prevAt = currentAt;
@@ -106,14 +267,14 @@ export function createCpuUsageSampler(options?: {
 }
 
 /**
- * 短间隔差值采样本机 CPU 占用率（适合一次性诊断调用）。
+ * 短间隔差值采样 CPU 占用率（适合一次性诊断调用）。
  */
 export async function sampleCpuUsagePercent(options?: {
   windowMs?: number | undefined;
   readTotals?: (() => CpuTotals | null) | undefined;
   sleep?: ((ms: number) => Promise<void>) | undefined;
 }): Promise<number | null> {
-  const readTotals = options?.readTotals ?? readOsCpuTotals;
+  const readTotals = options?.readTotals ?? createDefaultCpuTotalsReader(monotonicNowMs);
   const sleep =
     options?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const windowMs = options?.windowMs ?? DEFAULT_CPU_SAMPLE_WINDOW_MS;
@@ -126,7 +287,20 @@ export async function sampleCpuUsagePercent(options?: {
 }
 
 const defaultCpuUsageSampler = createCpuUsageSampler();
-let lastCpuBackpressureLogAt = -Infinity;
+const backpressureStatesBySampler = new WeakMap<object, CpuBackpressureState>();
+
+function getBackpressureState(deps: DrainDeps): CpuBackpressureState {
+  if (deps.backpressureState) {
+    return deps.backpressureState;
+  }
+  const key = deps.sampleCpuUsagePercent ?? defaultCpuUsageSampler.sample;
+  let state = backpressureStatesBySampler.get(key);
+  if (!state) {
+    state = createCpuBackpressureState();
+    backpressureStatesBySampler.set(key, state);
+  }
+  return state;
+}
 
 /**
  * In-process queue drainer.
@@ -171,8 +345,10 @@ export interface DrainDeps {
   /** CPU backpressure threshold percentage (clamped 50-99). Defaults to env
    *  MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT or 90. */
   cpuBackpressureThreshold?: number | undefined;
-  /** Injectable clock in ms for rate-limiting backpressure logs (tests). */
+  /** Injectable clock in ms for rate-limiting backpressure logs (tests). Defaults to monotonic performance.now(). */
   now?: (() => number) | undefined;
+  /** Optional per-context CPU backpressure log/escalation state (avoids cross-caller suppression). */
+  backpressureState?: CpuBackpressureState | undefined;
 }
 
 async function checkAutoUpdate(deps: DrainDeps): Promise<void> {
@@ -203,12 +379,33 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     return 0;
   }
   const { drained, backpressured } = await drainQueue(deps);
+  const state = getBackpressureState(deps);
   if (!backpressured) {
+    state.backpressureStartedAt = null;
+    state.lastEscalationLogAt = -Infinity;
+    state.skippedSweepCount = 0;
     try {
       await deps.runScheduled();
     } catch (error) {
       console.error(
         `[background-worker] daily sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  } else {
+    const nowMs = (deps.now ?? monotonicNowMs)();
+    state.skippedSweepCount += 1;
+    if (state.backpressureStartedAt === null || nowMs < state.backpressureStartedAt) {
+      state.backpressureStartedAt = nowMs;
+      state.lastEscalationLogAt = -Infinity;
+    } else if (
+      nowMs - state.backpressureStartedAt >= CPU_BACKPRESSURE_ESCALATION_MS &&
+      (nowMs < state.lastEscalationLogAt ||
+        nowMs - state.lastEscalationLogAt >= CPU_BACKPRESSURE_ESCALATION_INTERVAL_MS)
+    ) {
+      state.lastEscalationLogAt = nowMs;
+      const minutes = Math.round((nowMs - state.backpressureStartedAt) / 60_000);
+      console.warn(
+        `[background-worker] 告警：本机 CPU 持续高于背压阈值（已持续约 ${minutes} 分钟，累计跳过巡检 ${state.skippedSweepCount} 次），请排查进程负载或检查容器 CPU 配额设置`,
       );
     }
   }
@@ -259,9 +456,10 @@ async function checkCpuBackpressure(deps: DrainDeps): Promise<boolean> {
   if (cpuPercent <= threshold) {
     return false;
   }
-  const nowMs = (deps.now ?? Date.now)();
-  if (nowMs - lastCpuBackpressureLogAt >= CPU_BACKPRESSURE_LOG_INTERVAL_MS) {
-    lastCpuBackpressureLogAt = nowMs;
+  const state = getBackpressureState(deps);
+  const nowMs = (deps.now ?? monotonicNowMs)();
+  if (nowMs < state.lastLogAt || nowMs - state.lastLogAt >= CPU_BACKPRESSURE_LOG_INTERVAL_MS) {
+    state.lastLogAt = nowMs;
     console.warn(
       `[background-worker] 本机 CPU 占用过高（当前 ${cpuPercent.toFixed(1)}%，阈值 ${threshold}%），本轮暂缓出队新任务与巡检，等待负载回落`,
     );
@@ -399,7 +597,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
 /** Test-only: clear the singleton guard and CPU backpressure state so a fresh loop can be started. */
 export function __resetBackgroundWorkerForTests(): void {
   started = false;
-  lastCpuBackpressureLogAt = -Infinity;
+  backpressureStatesBySampler.delete(defaultCpuUsageSampler.sample);
   defaultCpuUsageSampler.reset();
 }
 
@@ -425,6 +623,8 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
   const pollMs = options?.pollMs ?? 3000;
   console.log(`[background-worker] started (poll ${pollMs}ms)`);
   const loadRuntime = options?.runtime ? async () => options.runtime! : defaultRuntime;
+  const workerCpuSampler = createCpuUsageSampler();
+  const workerBackpressureState = createCpuBackpressureState();
   let running = false;
   const tick = async () => {
     // An update is about to replace this process: start nothing new (see update-hold.ts).
@@ -443,8 +643,9 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
           isDriveConfigured: runtime.isDriveConfigured,
           autoUpdate: runtime.autoUpdate,
           concurrency: runtime.concurrency,
-          sampleCpuUsagePercent: runtime.sampleCpuUsagePercent,
+          sampleCpuUsagePercent: runtime.sampleCpuUsagePercent ?? workerCpuSampler.sample,
           cpuBackpressureThreshold: runtime.cpuBackpressureThreshold,
+          backpressureState: workerBackpressureState,
           pollMs,
         });
         if (drained > 0) {
@@ -457,7 +658,7 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
   };
   // Recover orphaned runs BEFORE polling, then start the loop. A just-clicked
   // acquisition isn't delayed a full interval (immediate first tick).
-  defaultCpuUsageSampler.prime();
+  workerCpuSampler.prime();
   void (async () => {
     try {
       const runtime = await loadRuntime();

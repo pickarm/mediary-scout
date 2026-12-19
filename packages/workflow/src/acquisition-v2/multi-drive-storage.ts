@@ -94,8 +94,8 @@ export class MultiDriveStorageV2 implements StorageV2 {
   private readonly resolveCandidate: (candidateId: string) => MultiDriveCandidateInfo | undefined;
   private readonly fileToDrive = new Map<string, string>();
   private readonly dirToDrive = new Map<string, { storageId: string; realDirId: string }>();
-  private readonly discoveredSeasonDirs = new Set<number>();
-  private discoveredMovieDirs = false;
+  private readonly discoveredSeasonDrives = new Map<number, Set<string>>();
+  private readonly discoveredMovieDrives = new Set<string>();
   private lastTouchedStorageId: string | null = null;
 
   constructor(options: MultiDriveStorageV2Options) {
@@ -307,6 +307,11 @@ export class MultiDriveStorageV2 implements StorageV2 {
       if (channel === "magnet" && !MAGNET_CAPABLE_PROVIDERS.has(explicit.drive.provider)) {
         throw new Error(
           `SANDBOX_MAGNET_UNSUPPORTED_ON_DRIVE: ${explicit.drive.label} does not support magnet/offline transfers`,
+        );
+      }
+      if (excludeStorageIds?.has(explicit.drive.storageId)) {
+        throw new Error(
+          `SANDBOX_DRIVE_BLOCKED: ${explicit.drive.label} 当前已受阻，请勿继续写入该盘，立即切换其他可用网盘。`,
         );
       }
       this.assertDriveHasSpace(explicit.drive, candidateId, info?.sizeBytes);
@@ -664,20 +669,20 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      if (!this.discoveredMovieDirs) {
-        const missingStates = this.orderedDrives
-          .map((drive) => this.states.get(drive.storageId)!)
-          .filter((s) => s.movieDirectoryId === undefined);
+      const missingStates = this.orderedDrives
+        .map((drive) => this.states.get(drive.storageId)!)
+        .filter((s) => s.movieDirectoryId === undefined && !this.discoveredMovieDrives.has(s.drive.storageId));
+      if (missingStates.length > 0) {
         await Promise.all(
           missingStates.map(async (state) => {
             try {
               await this.findExistingMovieDirReadOnly(state);
+              this.discoveredMovieDrives.add(state.drive.storageId);
             } catch {
-              // 单盘只读探测失败不阻断其他可用盘
+              // 单盘只读探测失败不标记已完成，也不阻断其他可用盘；后续探测会重试该盘
             }
           }),
         );
-        this.discoveredMovieDirs = true;
       }
       const activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
       if (activeStates.length === 0) {
@@ -728,24 +733,28 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
     if (seasonNum !== null) {
-      if (!this.discoveredSeasonDirs.has(seasonNum)) {
-        // Check all connected drives not yet mapped so episodes already stored on a
-        // secondary drive (e.g. Quark when the run was queued on Tianyi, issue #359,
-        // or after partial landing on a higher-priority drive) are always visible to
-        // `inspectTargetDir` and can be marked obtained without re-downloading.
-        const missingStates = this.orderedDrives
-          .map((drive) => this.states.get(drive.storageId)!)
-          .filter((s) => !s.seasonDirectoryIds.has(seasonNum));
+      let doneDrives = this.discoveredSeasonDrives.get(seasonNum);
+      if (!doneDrives) {
+        doneDrives = new Set<string>();
+        this.discoveredSeasonDrives.set(seasonNum, doneDrives);
+      }
+      // Check all connected drives not yet discovered successfully so episodes already
+      // stored on a secondary drive (issue #359, or after partial landing on a
+      // higher-priority drive) are always visible, while transient read errors retry next time.
+      const missingStates = this.orderedDrives
+        .map((drive) => this.states.get(drive.storageId)!)
+        .filter((s) => !s.seasonDirectoryIds.has(seasonNum) && !doneDrives.has(s.drive.storageId));
+      if (missingStates.length > 0) {
         await Promise.all(
           missingStates.map(async (state) => {
             try {
               await this.findExistingSeasonDirReadOnly(state, seasonNum);
+              doneDrives.add(state.drive.storageId);
             } catch {
-              // 单盘只读探测失败不阻断其他可用盘
+              // 单盘只读探测失败不标记已完成，也不阻断其他可用盘；后续探测会重试该盘
             }
           }),
         );
-        this.discoveredSeasonDirs.add(seasonNum);
       }
       const statesWithSeason = [...this.states.values()].filter((s) => s.seasonDirectoryIds.has(seasonNum));
       if (statesWithSeason.length === 0) {

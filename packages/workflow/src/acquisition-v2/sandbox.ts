@@ -8,7 +8,7 @@ import {
 import type { AssrtCandidate, AssrtSubtitleFile, AssrtProviderPort } from "../subtitle-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
 import type { SimTreeFile, StorageV2, TransferAttemptResult } from "./storage-115-simulator.js";
-import { isSystemicTransferBlockMessage } from "./transfer-block.js";
+import { isDriveHardBlockMessage, isSystemicTransferBlockMessage } from "./transfer-block.js";
 import { animeSearchTabooWarnings, type SearchProfile } from "./search-profile.js";
 import type { AuditEvent } from "../domain.js";
 import { isMergedSourceEvidenceUsable, type MergedSourceHealth } from "../resource-source-health.js";
@@ -422,7 +422,7 @@ interface MultiDriveProbeSurface {
 }
 
 const FALLBACKABLE_DRIVE_ERROR_RE =
-  /^(?:SANDBOX_DRIVE_OUT_OF_SPACE|SANDBOX_NO_COMPATIBLE_DRIVE|SANDBOX_MAGNET_UNSUPPORTED_ON_DRIVE|SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN)\b/;
+  /^(?:SANDBOX_DRIVE_OUT_OF_SPACE|SANDBOX_DRIVE_BLOCKED|SANDBOX_NO_COMPATIBLE_DRIVE|SANDBOX_MAGNET_UNSUPPORTED_ON_DRIVE|SANDBOX_CROSS_BRAND_TRANSFER_FORBIDDEN)\b/;
 
 function isFallbackableDriveError(message: string): boolean {
   return FALLBACKABLE_DRIVE_ERROR_RE.test(message.trim());
@@ -436,19 +436,33 @@ function formatDriveSuffix(label?: string): string {
   return label ? `（${label}）` : "";
 }
 
-function hasValidLandedVideo(
+type LandedVideoCheck =
+  | { valid: true; status: "valid"; confirmedJunkIds: [] }
+  | { valid: false; status: "empty"; confirmedJunkIds: [] }
+  | { valid: false; status: "unverified_lag"; confirmedJunkIds: [] }
+  | { valid: false; status: "junk"; confirmedJunkIds: string[] };
+
+function inspectLandedVideo(
   attempt: TransferAttemptResult,
   staging: readonly SimTreeFile[],
-): boolean {
+): LandedVideoCheck {
   if (attempt.materializedFileIds.length === 0) {
-    return false;
+    return { valid: false, status: "empty", confirmedJunkIds: [] };
   }
   const idSet = new Set(attempt.materializedFileIds);
   const matched = staging.filter((file) => idSet.has(file.id));
-  if (matched.length > 0) {
-    return matched.some((file) => file.isVideo && file.sizeBytes > 0);
+  if (matched.length === 0) {
+    // 回读尚未看到本次新落盘文件 ID：严禁回退扫描整目录旧视频（防误放行），
+    // 也严禁把这些 ID 标为确认垃圾（防回读滞后误删正片）。
+    return { valid: false, status: "unverified_lag", confirmedJunkIds: [] };
   }
-  return staging.some((file) => file.isVideo && file.sizeBytes > 0);
+  if (matched.some((file) => file.isVideo && file.sizeBytes > 0)) {
+    return { valid: true, status: "valid", confirmedJunkIds: [] };
+  }
+  const confirmedJunkIds = matched
+    .filter((file) => !file.isVideo || file.sizeBytes <= 0)
+    .map((file) => file.id);
+  return { valid: false, status: "junk", confirmedJunkIds };
 }
 
 export interface TransferToolResult {
@@ -1156,14 +1170,22 @@ export class TaskSandbox {
       throw new Error("SANDBOX: no storage configured");
     }
     const surface = this.multiDriveSurface();
+    if (input.storageId !== undefined && this.blockedDriveKeys.has(input.storageId)) {
+      const blockedReason = this.blockedDriveKeys.get(input.storageId)!;
+      const driveInfo = this.driveInfoForCandidate(input.candidateId, input.storageId);
+      const label = driveInfo?.label ?? input.storageId;
+      throw new Error(
+        `SANDBOX_DRIVE_BLOCKED: ${label} 当前已受阻（${blockedReason}），请勿继续写入该盘，立即切换其他可用网盘。`,
+      );
+    }
     if (
       surface?.transferCandidate &&
-      input.storageId === undefined &&
       this.blockedDriveKeys.size > 0
     ) {
       return surface.transferCandidate({
         candidateId: input.candidateId,
         intoDirectoryId: input.intoDirectoryId,
+        ...(input.storageId === undefined ? {} : { storageId: input.storageId }),
         excludeStorageIds: new Set(this.blockedDriveKeys.keys()),
       });
     }
@@ -1174,9 +1196,20 @@ export class TaskSandbox {
     });
   }
 
-  private async cleanupJunkMaterializedFiles(fileIds: readonly string[]): Promise<void> {
-    if (!this.storage || !this.stagingDirectoryId) return;
-    const removable = fileIds.filter((id) => !this.protectedFiles.has(id));
+  private async cleanupJunkMaterializedFiles(
+    fileIds: readonly string[],
+    stagingSnapshot: readonly SimTreeFile[],
+  ): Promise<void> {
+    if (!this.storage || !this.stagingDirectoryId || fileIds.length === 0) return;
+    const requested = new Set(fileIds);
+    const removable = stagingSnapshot
+      .filter(
+        (file) =>
+          requested.has(file.id) &&
+          !this.protectedFiles.has(file.id) &&
+          (!file.isVideo || file.sizeBytes <= 0),
+      )
+      .map((file) => file.id);
     if (removable.length === 0) return;
     try {
       await this.storage.deleteFiles({
@@ -1184,8 +1217,13 @@ export class TaskSandbox {
         fileIds: removable,
       });
       this.markThrown(removable);
-    } catch {
-      // 残留清理失败不阻断向下一顺位候选回退
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.auditEvents.push({
+        type: "junk_cleanup_failed",
+        message: `清理已证实无效残留文件失败（不阻断回退）：${reason}`,
+        data: { fileIds: removable, error: reason },
+      });
     }
   }
 
@@ -1274,28 +1312,27 @@ export class TaskSandbox {
       }
       throw error;
     }
-    if (attempt.status === "succeeded" || attempt.materializedFileIds.length > 0) {
-      this.succeededCandidates.add(input.candidateId);
-      this.recordMaterialized(input.candidateId, attempt.materializedFileIds);
-    }
-    // An empty id list landed nothing, even when the status says succeeded.
-    if (attempt.materializedFileIds.length > 0) this.keepLink(input.candidateId);
-    else this.releaseLink(input.candidateId);
+    const multiDrive = this.isMultiDriveMode();
     const staging = await this.listTreeOf(this.stagingDirectoryId);
     // A systemic block ONLY when nothing actually landed — a provider can mark an
     // attempt failed yet materialize files (e.g. quark); the truth is the landing
     // point (staging / materializedFileIds), not the status flag.
     const nothingLanded = staging.length === 0 && attempt.materializedFileIds.length === 0;
+    const isHardDriveBlock =
+      attempt.status === "failed" && nothingLanded && isDriveHardBlockMessage(attempt.providerMessage);
     const isSystemic =
-      attempt.status === "failed" && nothingLanded && isSystemicTransferBlockMessage(attempt.providerMessage);
+      attempt.status === "failed" &&
+      nothingLanded &&
+      (multiDrive ? isHardDriveBlock : isSystemicTransferBlockMessage(attempt.providerMessage));
     let systemicBlock: { reason: string } | undefined;
     let driveBlocked: { drive: string; reason: string } | undefined;
     let landingWarning: string | undefined;
     let returnedAttempt = attempt;
 
     if (isSystemic) {
+      this.releaseLink(input.candidateId);
       const reason = attempt.providerMessage!.trim();
-      if (driveInfo && this.hasOtherUnblockedDrive(driveInfo.storageId)) {
+      if (driveInfo && isHardDriveBlock && this.hasOtherUnblockedDrive(driveInfo.storageId)) {
         this.blockedDriveKeys.set(driveInfo.storageId, reason);
         driveBlocked = { drive: driveInfo.label, reason };
         returnedAttempt = {
@@ -1308,7 +1345,7 @@ export class TaskSandbox {
           reason,
         });
       } else {
-        if (driveInfo) {
+        if (driveInfo && isHardDriveBlock) {
           this.blockedDriveKeys.set(driveInfo.storageId, reason);
         }
         systemicBlock = { reason };
@@ -1319,22 +1356,41 @@ export class TaskSandbox {
         });
       }
     } else if (attempt.status === "failed" && attempt.materializedFileIds.length === 0) {
+      this.releaseLink(input.candidateId);
       this.recordCandidateFailure({
         candidateId: input.candidateId,
         driveLabel: driveInfo?.label,
         reason: attempt.providerMessage?.trim() || "转存失败，未落盘文件",
       });
-    } else if (
-      (attempt.status === "succeeded" || attempt.materializedFileIds.length > 0) &&
-      !hasValidLandedVideo(attempt, staging)
-    ) {
-      landingWarning =
-        "本次落盘验货未检测到有效正片视频（可能为空文件夹、仅含压缩包/图片或 0 字节文件）。请立即顺延尝试下一顺位候选（包括切换其他可用网盘），并清理残留。";
-      this.recordCandidateFailure({
-        candidateId: input.candidateId,
-        driveLabel: driveInfo?.label,
-        reason: landingWarning,
-      });
+    } else if (attempt.status === "succeeded" || attempt.materializedFileIds.length > 0) {
+      const check = inspectLandedVideo(attempt, staging);
+      if (check.valid) {
+        this.succeededCandidates.add(input.candidateId);
+        this.recordMaterialized(input.candidateId, attempt.materializedFileIds);
+        this.keepLink(input.candidateId);
+      } else {
+        // 验货未通过（空包/纯垃圾/回读滞后）：严禁提前写入 succeededCandidates，
+        // 防止击穿替换任务的 SANDBOX_REPLACEMENT_NOT_LANDED 防伪门禁。
+        this.releaseLink(input.candidateId);
+        if (check.status === "junk") {
+          await this.cleanupJunkMaterializedFiles(check.confirmedJunkIds, staging);
+          landingWarning =
+            "本次落盘验货未检测到有效正片视频（可能为空文件夹、仅含压缩包/图片或 0 字节文件）。请立即顺延尝试下一顺位候选（包括切换其他可用网盘），并清理残留。";
+        } else if (check.status === "unverified_lag") {
+          landingWarning =
+            "回读暂未看到本次新落盘文件（可能是网盘同步滞后），未计入成功且未删除任何文件；请先调用 inspectStaging 核实后再决定是否切换候选。";
+        } else {
+          landingWarning =
+            "本次落盘验货未检测到有效正片视频（可能为空文件夹、仅含压缩包/图片或 0 字节文件）。请立即顺延尝试下一顺位候选（包括切换其他可用网盘），并清理残留。";
+        }
+        this.recordCandidateFailure({
+          candidateId: input.candidateId,
+          driveLabel: driveInfo?.label,
+          reason: landingWarning,
+        });
+      }
+    } else {
+      this.releaseLink(input.candidateId);
     }
 
     return {
@@ -1364,6 +1420,7 @@ export class TaskSandbox {
     transferredCandidateId: string | null;
     attempts: Array<{ candidateId: string; status: "succeeded" | "failed"; providerMessage?: string }>;
     systemicBlock?: { reason: string };
+    driveBlocked?: { drive: string; reason: string };
     fallbacks?: CandidateFallbackEvent[];
   }> {
     if (!this.storage || !this.stagingDirectoryId) {
@@ -1404,6 +1461,7 @@ export class TaskSandbox {
     let pendingFallback: { candidateId: string; driveLabel?: string | undefined; reason: string } | null = null;
     let transferredCandidateId: string | null = null;
     let systemicBlock: { reason: string } | undefined;
+    let driveBlocked: { drive: string; reason: string } | undefined;
     let lastSystemicReason: string | undefined;
     const multiDrive = this.isMultiDriveMode();
 
@@ -1417,7 +1475,24 @@ export class TaskSandbox {
       this.recordCandidateFailure({ candidateId, driveLabel, reason });
     };
 
-    const hasRemainingAlternativeDrive = (
+    const recordSkippedCandidate = (
+      candidateId: string,
+      driveLabel: string | undefined,
+      reason: string,
+    ): void => {
+      attempts.push({ candidateId, status: "failed", providerMessage: reason });
+      this.auditEvents.push({
+        type: "candidate_skipped",
+        message: `候选 ${candidateId}${formatDriveSuffix(driveLabel)} 已跳过：${reason}`,
+        data: {
+          candidateId,
+          ...(driveLabel ? { drive: driveLabel } : {}),
+          reason,
+        },
+      });
+    };
+
+    const hasRemainingAlternativeDriveInBatch = (
       fromIndex: number,
       currentStorageId: string | undefined,
     ): boolean => {
@@ -1441,40 +1516,15 @@ export class TaskSandbox {
       const candidateId = input.candidateIds[i]!;
       const driveInfo = this.driveInfoForCandidate(candidateId);
 
-      // A copy of what the user rejected is skipped like a dead link (recorded, not
-      // transferred) so the rest of the agent's ordered list still runs.
+      // 跳项分支只记 attempts / 跳过审计，绝不误发 candidate_fallback 或覆盖首错 pendingFallback。
       if (this.isRejected && (await this.isRejected({ id: candidateId, title: observed.get(candidateId)!.title }))) {
-        if (pendingFallback) {
-          const fb: CandidateFallbackEvent = {
-            fromCandidateId: pendingFallback.candidateId,
-            fromDrive: pendingFallback.driveLabel,
-            toCandidateId: candidateId,
-            toDrive: driveInfo?.label,
-            reason: pendingFallback.reason,
-          };
-          fallbacks.push(fb);
-          this.recordCandidateFallback(fb);
-          pendingFallback = null;
-        }
-        recordAttemptFailure(candidateId, driveInfo?.label, "user rejected");
+        recordSkippedCandidate(candidateId, driveInfo?.label, "user rejected");
         continue;
       }
 
       if (driveInfo && this.blockedDriveKeys.has(driveInfo.storageId)) {
         const blockedReason = this.blockedDriveKeys.get(driveInfo.storageId)!;
-        if (pendingFallback) {
-          const fb: CandidateFallbackEvent = {
-            fromCandidateId: pendingFallback.candidateId,
-            fromDrive: pendingFallback.driveLabel,
-            toCandidateId: candidateId,
-            toDrive: driveInfo.label,
-            reason: pendingFallback.reason,
-          };
-          fallbacks.push(fb);
-          this.recordCandidateFallback(fb);
-          pendingFallback = null;
-        }
-        recordAttemptFailure(
+        recordSkippedCandidate(
           candidateId,
           driveInfo.label,
           `跳过已受阻网盘 ${driveInfo.label}：${blockedReason}`,
@@ -1487,19 +1537,7 @@ export class TaskSandbox {
       // transfer of this link that has not returned yet.
       const held = this.reserveLink(candidateId);
       if (held) {
-        if (pendingFallback) {
-          const fb: CandidateFallbackEvent = {
-            fromCandidateId: pendingFallback.candidateId,
-            fromDrive: pendingFallback.driveLabel,
-            toCandidateId: candidateId,
-            toDrive: driveInfo?.label,
-            reason: pendingFallback.reason,
-          };
-          fallbacks.push(fb);
-          this.recordCandidateFallback(fb);
-          pendingFallback = null;
-        }
-        recordAttemptFailure(candidateId, driveInfo?.label, this.sameLinkNote(held));
+        recordSkippedCandidate(candidateId, driveInfo?.label, this.sameLinkNote(held));
         continue;
       }
 
@@ -1544,11 +1582,23 @@ export class TaskSandbox {
           multiDrive ||
           hasMoreCandidates ||
           (attempt.materializedFileIds.length > 0 && stagingAfter.length > 0);
-        if (shouldEnforceLandingVideo && !hasValidLandedVideo(attempt, stagingAfter)) {
+        const check = inspectLandedVideo(attempt, stagingAfter);
+        if (shouldEnforceLandingVideo && !check.valid) {
           this.releaseLink(candidateId);
-          await this.cleanupJunkMaterializedFiles(attempt.materializedFileIds);
+          if (check.status === "junk") {
+            await this.cleanupJunkMaterializedFiles(check.confirmedJunkIds, stagingAfter);
+          }
+          if (check.status === "unverified_lag") {
+            const lagReason =
+              "回读滞后：暂未在目录中看到本次新落盘文件，已暂停继续尝试以免误删或重复落盘，请先调用 inspectStaging 核实。";
+            const detail = attempt.providerMessage?.trim()
+              ? `${lagReason}（原提示：${attempt.providerMessage.trim()}）`
+              : lagReason;
+            recordAttemptFailure(candidateId, driveInfo?.label, detail);
+            break;
+          }
           const verifyReason =
-            attempt.materializedFileIds.length === 0
+            check.status === "empty"
               ? "落盘验货失败：空文件夹，未产生任何文件"
               : "落盘验货失败：未检测到有效正片视频（可能仅含压缩包/图片或 0 字节文件）";
           const detail = attempt.providerMessage?.trim()
@@ -1581,30 +1631,51 @@ export class TaskSandbox {
         status: attempt.status,
         ...(attempt.providerMessage ? { providerMessage: attempt.providerMessage } : {}),
       });
-      // Failed-but-landed (quark) counts too: the landing point, not the status flag.
-      // The loop still stops only on succeeded.
+      // Failed-but-landed (quark) counts only if landing verification confirms valid video.
       if (attempt.materializedFileIds.length > 0) {
-        this.succeededCandidates.add(candidateId);
-        this.recordMaterialized(candidateId, attempt.materializedFileIds);
-        this.keepLink(candidateId);
+        const stagingAfter = await this.listTreeOf(this.stagingDirectoryId);
+        const check = inspectLandedVideo(attempt, stagingAfter);
+        if (check.valid) {
+          this.succeededCandidates.add(candidateId);
+          this.recordMaterialized(candidateId, attempt.materializedFileIds);
+          this.keepLink(candidateId);
+        } else {
+          this.releaseLink(candidateId);
+          if (check.status === "junk") {
+            await this.cleanupJunkMaterializedFiles(check.confirmedJunkIds, stagingAfter);
+          }
+        }
       } else {
         this.releaseLink(candidateId);
       }
 
       // Layer-1: stop on systemic block in single-drive mode (or when no alternative
-      // unblocked drive remains in the ranked list). In multi-drive mode, when another
-      // available drive still has candidates ahead, mark only this drive blocked and
-      // keep walking so e.g. Guangya rate-limit falls back automatically to Quark.
-      if (attempt.materializedFileIds.length === 0 && isSystemicTransferBlockMessage(attempt.providerMessage)) {
+      // unblocked drive remains globally). In multi-drive mode, only whole-drive hard
+      // blocks enter blockedDriveKeys (per-candidate VIP/upgrade limits keep iterating).
+      // When the account still has another healthy drive globally, never emit
+      // systemicBlock (which would kill the whole agent loop); break with driveBlocked
+      // if this batch has no other drive candidates left.
+      const isHardBlock =
+        attempt.materializedFileIds.length === 0 && isDriveHardBlockMessage(attempt.providerMessage);
+      const isSingleDriveSystemic =
+        !multiDrive &&
+        attempt.materializedFileIds.length === 0 &&
+        isSystemicTransferBlockMessage(attempt.providerMessage);
+      if (isHardBlock || isSingleDriveSystemic) {
         const reason = attempt.providerMessage!.trim();
         lastSystemicReason = reason;
-        if (driveInfo) {
+        if (driveInfo && isHardBlock) {
           this.blockedDriveKeys.set(driveInfo.storageId, reason);
         }
         pendingFallback = { candidateId, driveLabel: driveInfo?.label, reason };
         this.recordCandidateFailure({ candidateId, driveLabel: driveInfo?.label, reason });
-        if (!multiDrive || !hasRemainingAlternativeDrive(i, driveInfo?.storageId)) {
+        const hasGlobalAlternative = multiDrive && this.hasOtherUnblockedDrive(driveInfo?.storageId);
+        if (!hasGlobalAlternative) {
           systemicBlock = { reason };
+          break;
+        }
+        if (!hasRemainingAlternativeDriveInBatch(i, driveInfo?.storageId)) {
+          driveBlocked = driveInfo ? { drive: driveInfo.label, reason } : undefined;
           break;
         }
         continue;
@@ -1618,6 +1689,11 @@ export class TaskSandbox {
       // writing the candidate off). Loud dead links (non-ntc) keep iterating —
       // their death is proven, not pending.
       if (attempt.noTargetChange === true && attempt.materializedFileIds.length === 0) {
+        this.recordCandidateFailure({
+          candidateId,
+          driveLabel: driveInfo?.label,
+          reason: attempt.providerMessage?.trim() || "转存结果待回读确认（no_target_change）",
+        });
         break;
       }
 
@@ -1626,7 +1702,7 @@ export class TaskSandbox {
       this.recordCandidateFailure({ candidateId, driveLabel: driveInfo?.label, reason: failReason });
     }
     const landed = await this.listTreeOf(this.stagingDirectoryId);
-    if (!systemicBlock && lastSystemicReason && !transferredCandidateId && landed.every((f) => !f.isVideo)) {
+    if (!systemicBlock && !driveBlocked && lastSystemicReason && !transferredCandidateId && landed.every((f) => !f.isVideo)) {
       const anyUnblockedDrive = multiDrive
         ? this.hasOtherUnblockedDrive(undefined)
         : false;
@@ -1634,11 +1710,14 @@ export class TaskSandbox {
         systemicBlock = { reason: lastSystemicReason };
       }
     }
+    // 非成功退出统一清空跨工具失败状态，防止后续 transferCandidate 误拼跨工具回退链。
+    this.lastFailedAttempt = null;
     return {
       landed,
       transferredCandidateId,
       attempts,
       ...(systemicBlock ? { systemicBlock } : {}),
+      ...(driveBlocked ? { driveBlocked } : {}),
       ...(fallbacks.length > 0 ? { fallbacks } : {}),
     };
   }

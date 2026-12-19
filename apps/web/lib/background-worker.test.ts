@@ -13,6 +13,7 @@ vi.mock("./workflow-runtime", () => ({
 
 import {
   DEFAULT_CPU_BACKPRESSURE_PERCENT,
+  createCgroupCpuTotalsReader,
   createCpuUsageSampler,
   defaultRuntime,
   drainQueueOnce,
@@ -804,6 +805,97 @@ describe("CPU backpressure buffer before claiming queued runs", () => {
       expect(d4).toBe(1);
       expect(recoveredRunNext).toHaveBeenCalledTimes(2);
       expect(runScheduled).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("supports Linux cgroup v2 and v1 quota-aware CPU sampling and resets baseline on clock rollback / zero delta", () => {
+    // cgroup v2：配额 2 核（200000 / 100000），1000ms 内消耗 1600ms CPU → 80%
+    let nowV2 = 1_000;
+    let usageV2 = 10_000_000;
+    const readerV2 = createCgroupCpuTotalsReader({
+      platform: "linux",
+      hostCpuCount: 16,
+      now: () => nowV2,
+      readFile: (filePath) => {
+        if (filePath === "/sys/fs/cgroup/cpu.stat") return `usage_usec ${usageV2}\nuser_usec ${usageV2}`;
+        if (filePath === "/sys/fs/cgroup/cpu.max") return "200000 100000";
+        return null;
+      },
+    });
+    const samplerV2 = createCpuUsageSampler({ readTotals: readerV2, now: () => nowV2, minWindowMs: 200 });
+    expect(samplerV2.sample()).toBeNull();
+    nowV2 = 2_000;
+    usageV2 = 11_600_000;
+    expect(samplerV2.sample()).toBeCloseTo(80, 3);
+
+    // 时钟回拨 → 重置基线并返回 null，不锁死旧高负载读数
+    nowV2 = 1_500;
+    expect(samplerV2.sample()).toBeNull();
+
+    // cgroup v1：配额 1 核（100000 / 100000），1000ms 内消耗 900ms → 90%
+    let nowV1 = 500;
+    let usageNs = 1_000_000_000;
+    const readerV1 = createCgroupCpuTotalsReader({
+      platform: "linux",
+      hostCpuCount: 16,
+      now: () => nowV1,
+      readFile: (filePath) => {
+        if (filePath === "/sys/fs/cgroup/cpuacct/cpuacct.usage") return String(usageNs);
+        if (filePath === "/sys/fs/cgroup/cpu/cpu.cfs_quota_us") return "100000";
+        if (filePath === "/sys/fs/cgroup/cpu/cpu.cfs_period_us") return "100000";
+        return null;
+      },
+    });
+    const samplerV1 = createCpuUsageSampler({ readTotals: readerV1, now: () => nowV1, minWindowMs: 200 });
+    expect(samplerV1.sample()).toBeNull();
+    nowV1 = 1_500;
+    usageNs = 1_900_000_000;
+    expect(samplerV1.sample()).toBeCloseTo(90, 3);
+
+    // totalDelta <= 0 → 重置基线并返回 null（放行防饿死）
+    let tZero = 0;
+    const zeroDeltas = [
+      { idle: 100, total: 200 },
+      { idle: 105, total: 300 }, // 95%
+      { idle: 105, total: 300 }, // totalDelta = 0
+    ];
+    let zIdx = 0;
+    const zeroSampler = createCpuUsageSampler({
+      readTotals: () => zeroDeltas[zIdx++] ?? null,
+      now: () => tZero,
+      minWindowMs: 100,
+    });
+    expect(zeroSampler.sample()).toBeNull();
+    tZero = 200;
+    expect(zeroSampler.sample()).toBeCloseTo(95, 3);
+    tZero = 400;
+    expect(zeroSampler.sample()).toBeNull();
+  });
+
+  it("isolates log throttling across different callers and emits an escalation warning after prolonged sweep skips", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const clock = 10_000;
+      const runNext = vi.fn(async () => ({ status: "ran" }));
+      const runScheduled = vi.fn(async () => undefined);
+      const samplerA = async () => 95;
+      const samplerB = async () => 96;
+
+      await drainQueueOnce({ runNext, runScheduled, sampleCpuUsagePercent: samplerA, now: () => clock });
+      // 不同调用方互不压制日志
+      await drainQueueOnce({ runNext, runScheduled, sampleCpuUsagePercent: samplerB, now: () => clock + 1_000 });
+      expect(warn).toHaveBeenCalledTimes(2);
+
+      // 持续背压跳过巡检满 10 分钟，触发升级告警
+      await drainQueueOnce({
+        runNext,
+        runScheduled,
+        sampleCpuUsagePercent: samplerA,
+        now: () => clock + 11 * 60_000,
+      });
+      expect(warn.mock.calls.some((call) => String(call[0]).includes("累计跳过巡检"))).toBe(true);
     } finally {
       warn.mockRestore();
     }

@@ -549,4 +549,57 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
       provider: "quark",
     });
   });
+
+  it("retries read-only dir discovery for a drive whose previous probe threw transiently", async () => {
+    const simGuangya = new Storage115Simulator({ packs: {} });
+    const simQuark = new Storage115Simulator({
+      packs: { preseed: { files: [{ path: "S01E01.mkv", sizeBytes: 1200 }] } },
+    });
+    const quarkShowDir = await simQuark.createDirectory({
+      name: "抖动剧 (2026) {tmdb-777777}",
+      parentId: "root",
+    });
+    const quarkSeasonDir = await simQuark.createDirectory({
+      name: "Season 01",
+      parentId: quarkShowDir,
+    });
+    await simQuark.transferCandidate({ candidateId: "preseed", intoDirectoryId: quarkSeasonDir });
+
+    const driveGuangya = makeDrive({ storageId: "cs_guangya", provider: "guangya", label: "光鸭云盘", sim: simGuangya });
+    const driveQuark = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克网盘", sim: simQuark });
+    let probeAttempts = 0;
+    driveQuark.storage.listChildDirectories = async (parentId) => {
+      if (parentId === "root") {
+        probeAttempts += 1;
+        if (probeAttempts === 1) {
+          throw new Error("transient network blip");
+        }
+        return [{ id: quarkShowDir, name: "抖动剧 (2026) {tmdb-777777}" }];
+      }
+      if (parentId === quarkShowDir) return [{ id: quarkSeasonDir, name: "Season 01" }];
+      return [];
+    };
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [driveGuangya, driveQuark],
+      target: {
+        kind: "tv",
+        categoryKey: "tv",
+        title: "抖动剧",
+        year: 2026,
+        tmdbId: 777777,
+        seasons: [1],
+        workflowRunId: "run_probe_retry",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_guangya" ? simGuangya : simQuark),
+      resolveCandidate: () => undefined,
+    });
+
+    // 首次探测抛错，返回空但不得永久跳过夸克盘
+    expect(await coordinator.listTree({ directoryId: multiDriveSeasonHandle(1) })).toEqual([]);
+    // 第二次探测重新请求夸克盘并成功发现已有 S01E01.mkv
+    const files = await coordinator.listTree({ directoryId: multiDriveSeasonHandle(1) });
+    expect(files.map((f) => f.path)).toEqual(["S01E01.mkv"]);
+    expect(probeAttempts).toBe(2);
+  });
 });

@@ -54,7 +54,6 @@ import type {
 import { sendMessagingNotifications } from "./messaging/proactive-notify";
 import {
   UNAUTHENTICATED_ACCOUNT_ID,
-  frozenDriveMessage,
   getAccountScopedSettings,
   getAgentModel,
   getAgentModelForSearch,
@@ -443,11 +442,13 @@ export async function pollDoubanQrLoginForAccount(
     const merged = mergeDoubanConfigInput(existing, {
       authMode: "cookie",
       cookie: poll.cookie,
+      targetStorageId: null,
       ...(poll.uid ?? parsedCookie.uid ? { uid: poll.uid ?? parsedCookie.uid } : {}),
       ...(poll.nickname ? { nickname: poll.nickname } : {}),
     });
     const nextConfig: DoubanWishConfig = {
       ...merged,
+      targetStorageId: null,
       cooldownUntil: null,
       lastStatus: "idle",
       lastMessage: "豆瓣扫码登录成功",
@@ -523,7 +524,7 @@ export async function syncDoubanWishForAccount(
     const message = workspace.unknown
       ? "无法确认账号下可用网盘状态，请稍后重试或检查网盘设置。"
       : workspace.frozen
-        ? `账号下已绑定网盘均已掉线，${frozenDriveMessage(workspace.provider, "获取")}`
+        ? "账号下已绑定的网盘均已掉线，请前往「设置 → 网盘」重新扫码登录恢复后再同步。"
         : "当前账号尚未绑定可用网盘，请先绑定网盘后再同步豆瓣想看。";
     await writeDoubanWishConfig(validAccountId, {
       ...config,
@@ -827,7 +828,7 @@ export async function bindDoubanUnmatchedItemForAccount(
     throw new Error("无法确认账号下可用网盘状态，请稍后重试或检查网盘配置。");
   }
   if (workspace.frozen) {
-    throw new Error(`账号下已绑定网盘均已掉线，${frozenDriveMessage(workspace.provider, "获取")}`);
+    throw new Error("账号下已绑定的网盘均已掉线，请前往「设置 → 网盘」重新扫码登录恢复后再入队。");
   }
   if (!workspace.id) {
     throw new Error("当前账号尚未绑定可用网盘，无法自动入队，请先绑定网盘。");

@@ -18,8 +18,10 @@ import {
   OVERLOAD_REQUEUE_BACKOFF_MS,
   OVERLOAD_REQUEUE_MAX,
   claimNextQueuedRun,
+  countAutoRequeuesByReason,
   failWorkflowRun,
   requeueWorkflowRunForRetry,
+  resolvePriorAutoRequeueCount,
 } from "./repository.js";
 import {
   isResourceOverloadError,
@@ -353,24 +355,16 @@ export async function handleWorkflowRunFailure(input: {
   // message. The raw `error` object is untouched, so transient classification +
   // any logging stay accurate.
   const errorMessage = describeAgentRunError(error);
-  const priorCount = claimed.workflowRun.autoRequeueCount ?? 0;
-  // HTTP 状态类退避（429/5xx）是免费池专属恢复策略（spec：已配置 DB/env 的
-  // 用户行为不变）：仅当「当前生效配置 == 出厂免费预设（isFreeLlmPreset）且
-  // 错误能明确识别为 LLM 调用失败」时，才让 transient 判定追加 HTTP 状态类
-  // 匹配。识别 = agent-error.ts 的 isLlm* 分类器任一命中，**或**
-  // isLlmHttpStatusError —— message-only 的状态形态（"Request failed with
-  // status code 429" / "HTTP 520 from gateway"，isLlm* 的短语/数值分类器
-  // 刻意不认裸数字）与 transient 层（开关打开后）实际匹配的形态同源
-  // （nodeCarriesHttpStatusShape），保证门控不再比被门控的能力窄（Copilot
-  // r6 M）。非 LLM 排除保留：网盘/PanSou/Prowlarr 的 429/5xx 不因此进门，
-  // BYO 维持既有保守连接类分类 —— Kilo 免费池的恢复策略不扩大到别人的
-  // 失败上（Copilot r5 M）。
   const overload = isResourceOverloadError(error);
   const transient = overload || isTransientForRun(error, input.llmConfig);
+  const requeueReason = overload ? "overload" : "transient";
+  const counts = countAutoRequeuesByReason(claimed.workflowRun);
+  const priorCount = resolvePriorAutoRequeueCount(claimed.workflowRun, requeueReason);
   const maxRetries = overload ? OVERLOAD_REQUEUE_MAX : AUTO_REQUEUE_MAX;
   const backoffSchedule = overload ? OVERLOAD_REQUEUE_BACKOFF_MS : AUTO_REQUEUE_BACKOFF_MS;
   const retryMinutes = Math.round((backoffSchedule[priorCount] ?? backoffSchedule.at(-1)!) / 60_000);
   const willRetry = transient && priorCount < maxRetries;
+  const nextNotificationSeq = counts.total + 1;
 
   // A staging dir that survived the harness cleanup on this failed body rides on
   // the error (attachStagingLeaks). This handler is the ONLY persist path for a
@@ -401,9 +395,9 @@ export async function handleWorkflowRunFailure(input: {
     ]);
   } else {
     workflowRun = failWorkflowRun(claimedRun, errorMessage, nowIso);
-    // 免费档 + 可明确识别的 LLM 调用失败 → 首行换成点名 Kilo 的指引；其余
-    // （含重试耗尽的网络中断与过载）保持 agnostic 现状。
-    const headline = failureHeadline({ error, llmConfig: input.llmConfig });
+    // 免费档 + 可明确识别的非过载 LLM 调用失败 → 首行换成点名 Kilo 的指引；
+    // 末次失败为过载时保留过载终态文案，保证与重试期间通知口径一致。
+    const headline = overload ? null : failureHeadline({ error, llmConfig: input.llmConfig });
     report = failureReport(claimed, "failed", [
       headline ??
         (overload
@@ -417,7 +411,7 @@ export async function handleWorkflowRunFailure(input: {
     ]);
   }
   const notification: NotificationEvent = {
-    id: `notification_${claimed.workflowRun.id}_${willRetry ? `retry${priorCount + 1}` : "failed"}`,
+    id: `notification_${claimed.workflowRun.id}_${willRetry ? `retry${nextNotificationSeq}` : "failed"}`,
     workflowRunId: claimed.workflowRun.id,
     kind: claimed.workflowRun.kind,
     title: claimed.title.title,
@@ -984,6 +978,7 @@ async function patrolTrackedState(args: {
         result = await runOnce();
       } catch (firstError) {
         if (
+          isResourceOverloadError(firstError) ||
           !isTransientForRun(firstError, deps.llmConfig) ||
           stagingFailureAuditEvents(firstError).length > 0 ||
           hasTransferAttemptedOnThrow(firstError)
@@ -1206,6 +1201,7 @@ async function patrolMovie(args: {
       result = await runOnce();
     } catch (firstError) {
       if (
+        isResourceOverloadError(firstError) ||
         !isTransientForRun(firstError, deps.llmConfig) ||
         stagingFailureAuditEvents(firstError).length > 0 ||
         hasTransferAttemptedOnThrow(firstError)

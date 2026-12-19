@@ -430,6 +430,7 @@ export function buildMultiDriveAllocationBlock(
   drives: readonly PromptDriveSummary[],
   primaryStorageId?: string | null,
   hasSelectionPreference = false,
+  agentKind?: "movie" | "tv",
 ): string {
   if (drives.length <= 1) {
     return "";
@@ -442,6 +443,10 @@ export function buildMultiDriveAllocationBlock(
   const preferenceLine = hasSelectionPreference
     ? "\n> **已启用用户选源偏好（`<selection_preference>`）**：其中明确指定的网盘品牌或渠道倾向（如「优先选择光鸭的资源」）**优先级高于上面的默认网盘连接顺序**；仅在覆盖完整、剩余空间充足且链接存活的前提下置顶，失败或不足时必须立即顺延切换其他可用网盘。\n"
     : "";
+  const fallbackToolGuidance =
+    agentKind === "tv"
+      ? "剧集请按排序逐条调 `transferCandidate` 并结合 `inspectStaging` / `inspectTargetDir` 检查真实落盘与缺集补齐。"
+      : "电影可把跨盘筛选排序后的分享链（1→N）一并交给 `transferUntilLanded({ candidateIds })`，由系统自动逐条试错、验货并跨盘回退；磁力链逐条调 `transferCandidate` 并检查真实落盘。";
   return `## 你手上有这几块盘（多盘统一获取规则 — 必读）
 
 当前已连接的可用网盘（以下序号仅为默认连接顺序，低于用户选源偏好优先级）：
@@ -451,7 +456,7 @@ ${preferenceLine}
 
 ### 多盘决策流程：全盘搜索 → 全局排序 → 1→N 依次试错 → 失败切盘 / 部分命中补齐
 - **全盘汇总后先全局排序**：从所有可用网盘的召回候选里先排除明显错片和超额网盘，结合用户 \`<selection_preference>\`（优先级最高，高于默认网盘连接顺序）、画质/中字、资源透明度与历史转存记录，排出从第 1 顺位到第 N 顺位的**完整跨盘有序候选清单**。严禁只盯单一网盘放弃其他可用网盘。
-- **1→N 依次试错与失败自动回退切换他盘**：当第 1 顺位候选转存失败、死链、空文件夹、落盘验货无有效正片（出现 \`landingWarning\`）、单盘空间不足或触发单盘风控/限流/配额阻塞（出现 \`driveBlocked\`）时，记录失败原因并**自动顺延尝试第 2、3… 顺位候选（含自动切换另一块可用网盘，如光鸭切夸克）**，绝不能因为一块盘失败就整任务放弃。电影可把跨盘筛选排序后的分享链（1→N）一并交给 \`transferUntilLanded({ candidateIds })\`，由系统自动逐条试错、验货并跨盘回退；磁力链逐条调 \`transferCandidate\` 并检查真实落盘。
+- **1→N 依次试错与失败自动回退切换他盘**：当第 1 顺位候选转存失败、死链、空文件夹、落盘验货无有效正片（出现 \`landingWarning\`）、单盘空间不足或触发单盘风控/限流/配额阻塞（出现 \`driveBlocked\`）时，记录失败原因并**自动顺延尝试第 2、3… 顺位候选（含自动切换另一块可用网盘，如光鸭切夸克）**，绝不能因为一块盘失败就整任务放弃。${fallbackToolGuidance}
 - **剧集部分命中跨盘补齐且零重复**：当剧集第 1 顺位高优先盘只成功落盘部分集数（例如 20 集里光鸭只落了 5 集）时，**保留已成功落盘并验货确认的集数**（移入对应季目录并记为已获取），继续按 1→N 排序从后续候选（同盘其他链或其他可用网盘如夸克）中**只补齐剩余缺失集数**；若后续全集包里包含已落盘的集数，只移动缺失集数到季目录，重复集留在暂存随 \`discardStaging\` 丢弃，严禁重复转存或在双盘保留同一集。
 
 ### 7 条硬铁律

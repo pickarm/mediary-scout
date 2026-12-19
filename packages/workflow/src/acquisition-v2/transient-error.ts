@@ -37,21 +37,43 @@ const TRANSIENT_PATTERNS = [
 // 线上真实报错示例："Failed after 3 attempts. Last error: system cpu overloaded
 // (current: 99.6%, threshold: 90%)"。这类错误不属于「无资源」或「模型已下架」，
 // 无论是否传 httpStatusClassified、无论是否免费预设，都应放通自动退避重排。
-const RESOURCE_OVERLOAD_PATTERNS = [
+const RESOURCE_OVERLOAD_PHRASES = [
   "system cpu overloaded",
   "cpu overloaded",
+  "cpu overload",
   "memory overloaded",
+  "memory overload",
   "resource exhausted",
+  "resource_exhausted",
   "server overloaded",
   "service overloaded",
   "temporarily overloaded",
-  "overloaded",
-  "high load",
-  "capacity exceeded",
-  "too busy",
+  "upstream overloaded",
+  "model overloaded",
+  "api overloaded",
+  "server too busy",
+  "system too busy",
+  "service too busy",
+  "system is busy",
+  "server is busy",
+  "service is busy",
   "worker busy",
   "system busy",
+  "load shedding",
+  "capacity exceeded",
 ];
+
+const RESOURCE_OVERLOAD_REGEXES: RegExp[] = [
+  /\boverloaded\b/,
+  /\bhigh load\b/,
+  /\btoo busy\b/,
+  /\b529\b/,
+];
+
+// 明确属于网盘/存储/空间容量而非系统/计算过载的报错上下文，避免把容量已满等错误
+// 误送入 67 分钟的 5 级过载退避队列。
+const STORAGE_CAPACITY_EXCLUSION_RE =
+  /(?:storage|disk|drive|space|quota|bucket|volume|upload|download|网盘|存储|空间|配额).{0,24}capacity exceeded|capacity exceeded.{0,24}(?:storage|disk|drive|space|quota|bucket|volume|网盘|存储|空间|配额)|(?:pan115|quark|guangya|tianyi|pan123|uc)[_-].*capacity exceeded/;
 
 // 明确永久性 HTTP 状态码：即使消息含过载表述也绝不自动重排。
 const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 501]);
@@ -102,26 +124,29 @@ function messageOf(error: unknown): string {
 }
 
 /**
- * 提取错误节点上携带的 HTTP 状态码：AI SDK 的 APICallError 放在数值字段
- * `statusCode` 上，部分 fetch 封装用同义字段 `responseStatus` —— 两个都认，
- * `statusCode` 优先。只认 number（字符串形态的 "503" 由文本模式覆盖）。
- * 无则 null。
+ * 提取错误节点上携带的 HTTP 状态码：兼容 `statusCode`、`responseStatus` 与标准
+ * Fetch/HTTP 封装的 `status` 字段（按此优先级读取，只认有限数值）。无则 null。
  *
  * 共享给两处按状态码分类的判定器 —— 本文件的退避闸门和 agent-error.ts 的
- * 免费档 headline 桶 —— 保证口径不漂移（Copilot r3 C：`{responseStatus:503}`
- * 退避重试耗尽后，headline 分类器因只读 statusCode 把它读成 generic 网络标题
- * 而不是 Kilo 指引）。
+ * 免费档 headline 桶 —— 保证口径不漂移。
  */
 export function extractHttpStatus(error: unknown): number | null {
   if (error === null || typeof error !== "object") {
     return null;
   }
-  const { statusCode, responseStatus } = error as { statusCode?: unknown; responseStatus?: unknown };
-  if (typeof statusCode === "number") {
+  const { statusCode, responseStatus, status } = error as {
+    statusCode?: unknown;
+    responseStatus?: unknown;
+    status?: unknown;
+  };
+  if (typeof statusCode === "number" && Number.isFinite(statusCode)) {
     return statusCode;
   }
-  if (typeof responseStatus === "number") {
+  if (typeof responseStatus === "number" && Number.isFinite(responseStatus)) {
     return responseStatus;
+  }
+  if (typeof status === "number" && Number.isFinite(status)) {
+    return status;
   }
   return null;
 }
@@ -175,32 +200,58 @@ export interface TransientClassificationOptions {
   httpStatusClassified?: boolean;
 }
 
-function hasPermanentHttpStatus(error: unknown, depth = 0): boolean {
+function resolveOuterHttpStatusOutcome(
+  error: unknown,
+  depth = 0,
+): "transient" | "permanent" | "none" {
   if (error === null || error === undefined || depth > 5) {
-    return false;
+    return "none";
   }
   const status = extractHttpStatus(error);
-  if (status !== null && PERMANENT_HTTP_STATUSES.has(status)) {
-    return true;
+  if (status !== null) {
+    if (PERMANENT_HTTP_STATUSES.has(status)) {
+      return "permanent";
+    }
+    if (isTransientHttpStatus(status)) {
+      return "transient";
+    }
   }
   const cause = (error as { cause?: unknown }).cause;
-  return cause === undefined ? false : hasPermanentHttpStatus(cause, depth + 1);
+  return cause === undefined ? "none" : resolveOuterHttpStatusOutcome(cause, depth + 1);
+}
+
+function matchesResourceOverloadMessage(msg: string): boolean {
+  if (!msg) {
+    return false;
+  }
+  const hasExplicitOverload =
+    RESOURCE_OVERLOAD_PHRASES.some((phrase) =>
+      phrase === "capacity exceeded"
+        ? msg.includes(phrase) && !STORAGE_CAPACITY_EXCLUSION_RE.test(msg)
+        : msg.includes(phrase),
+    ) || RESOURCE_OVERLOAD_REGEXES.some((re) => re.test(msg));
+  return hasExplicitOverload;
 }
 
 /**
  * 识别系统资源 / CPU 过载类错误（递归检查 cause 链）。
- * 只要错误链上任意节点携带永久性 HTTP 状态码（400/401/403/404/501），
- * 一律排除返回 false，避免把配置错误、鉴权失效或资源不存在误判为可重试过载。
+ * 自外向内判定 HTTP 状态码：外层明确携带瞬时码（如 503/529）时优先采信外层，
+ * 不被内层子请求的 404 误排；外层未带瞬时码而链上节点携带永久码（400/401/403/404/501）
+ * 时一律排除返回 false，避免把配置错误、鉴权失效或资源不存在误判为可重试过载。
  */
 export function isResourceOverloadError(error: unknown, depth = 0): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
   }
-  if (hasPermanentHttpStatus(error, depth)) {
+  if (resolveOuterHttpStatusOutcome(error, depth) === "permanent") {
     return false;
   }
+  const status = extractHttpStatus(error);
+  if (status === 529) {
+    return true;
+  }
   const msg = messageOf(error);
-  if (RESOURCE_OVERLOAD_PATTERNS.some((pattern) => msg.includes(pattern))) {
+  if (matchesResourceOverloadMessage(msg)) {
     return true;
   }
   const cause = (error as { cause?: unknown }).cause;

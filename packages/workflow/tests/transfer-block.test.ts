@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { classifyTransferBlock, isSystemicTransferBlockMessage } from "../src/acquisition-v2/transfer-block.js";
+import {
+  classifyTransferBlock,
+  isDriveHardBlockMessage,
+  isSystemicTransferBlockMessage,
+} from "../src/acquisition-v2/transfer-block.js";
 import type { TransferAttempt } from "../src/domain.js";
 
 function attempt(over: Partial<TransferAttempt>): TransferAttempt {
@@ -114,5 +118,25 @@ describe("isSystemicTransferBlockMessage (per-message predicate, reused by the s
     expect(isSystemicTransferBlockMessage("   ")).toBe(false);
     expect(isSystemicTransferBlockMessage(undefined)).toBe(false);
     expect(isSystemicTransferBlockMessage(null)).toBe(false);
+  });
+});
+
+describe("isDriveHardBlockMessage (whole-drive hard block vs per-candidate VIP limit)", () => {
+  it("matches whole-drive hard blocks (quota / auth / full / rate-limit / maintenance)", () => {
+    expect(isDriveHardBlockMessage("云下载配额不足，请升级VIP获得赠送配额")).toBe(true);
+    expect(isDriveHardBlockMessage("登录超时，请重新登录。")).toBe(true);
+    expect(isDriveHardBlockMessage("PAN115_AUTH_FAILED: token invalid")).toBe(true);
+    expect(isDriveHardBlockMessage("网盘容量已满")).toBe(true);
+    expect(isDriveHardBlockMessage("当前账号触发风控限流，请稍后再试")).toBe(true);
+    expect(isDriveHardBlockMessage("系统维护中")).toBe(true);
+  });
+
+  it("does NOT block an entire healthy drive for single-candidate VIP / upgrade / per-file limits", () => {
+    expect(isDriveHardBlockMessage("该文件需升级 VIP 后转存")).toBe(false);
+    expect(isDriveHardBlockMessage("普通会员限制，请开通会员")).toBe(false);
+    expect(isDriveHardBlockMessage("单文件容量超过上限，需升级VIP")).toBe(false);
+    expect(isDriveHardBlockMessage("此分享仅限会员转存")).toBe(false);
+    expect(isDriveHardBlockMessage("当前分享配额超限，仅限VIP")).toBe(false);
+    expect(isDriveHardBlockMessage("链接已过期")).toBe(false);
   });
 });

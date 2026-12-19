@@ -116,4 +116,22 @@ describe("readSkill description — section list derived from the single source 
       expect(description).toContain(section);
     }
   });
+
+  it("readSkill 透传 hasSelectionPreference，重读规则时保留偏好优先提示", async () => {
+    const { sandbox } = await setup();
+    const drives = [
+      { storageId: "cs_gy", label: "光鸭云盘", provider: "guangya", space: { totalBytes: 10e12, usedBytes: 1e12 } },
+      { storageId: "cs_qk", label: "夸克网盘", provider: "quark", space: { totalBytes: 10e12, usedBytes: 1e12 } },
+    ];
+    const withPref = buildSandboxToolSet(sandbox, { drives, hasSelectionPreference: true });
+    const withoutPref = buildSandboxToolSet(sandbox, { drives, hasSelectionPreference: false });
+
+    const protocolWith = (await call(withPref.readSkill, { section: "protocol" })) as unknown as { body: string };
+    const deadLinksWith = (await call(withPref.readSkill, { section: "dead-links-black-box" })) as unknown as { body: string };
+    const protocolWithout = (await call(withoutPref.readSkill, { section: "protocol" })) as unknown as { body: string };
+
+    expect(protocolWith.body).toContain("已启用用户选源偏好");
+    expect(deadLinksWith.body).toContain("已启用用户选源偏好");
+    expect(protocolWithout.body).not.toContain("已启用用户选源偏好");
+  });
 });

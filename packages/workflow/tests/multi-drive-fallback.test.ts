@@ -503,4 +503,243 @@ describe("多盘 1→N 全局试错、验货回退与跨盘补齐", () => {
     expect(fallbackAudit.length).toBeGreaterThanOrEqual(2);
     expect(fallbackAudit.some((e) => e.message.includes("光鸭云盘 → 123网盘"))).toBe(true);
   });
+
+  it("高危2：回读滞后时不回退扫描整目录旧视频，且绝不误删未在快照中确证为垃圾的新文件 ID", async () => {
+    const simGuangya = new Storage115Simulator({
+      packs: {
+        old_film: { files: [{ path: "OldFilm.2020.mkv", sizeBytes: 5000 }] },
+      },
+      linkKinds: { lag_cand: "share" },
+    });
+    const movieDir = await simGuangya.createDirectory({ name: "Movie (2020)", parentId: "root" });
+    await simGuangya.transferCandidate({ candidateId: "old_film", intoDirectoryId: movieDir });
+    const deletedIds: string[] = [];
+
+    const storage: StorageV2 = {
+      createDirectory: (i) => simGuangya.createDirectory(i),
+      transferCandidate: async () => ({
+        status: "succeeded",
+        materializedFileIds: ["fresh_video_not_visible_yet"],
+      }),
+      transferSubtitleUrls: (i) => simGuangya.transferSubtitleUrls(i),
+      candidateLinkKind: () => "share",
+      listTree: (i) => simGuangya.listTree(i),
+      listSubdirectories: (i) => simGuangya.listSubdirectories(i),
+      moveFiles: (i) => simGuangya.moveFiles(i),
+      renameFile: (i) => simGuangya.renameFile(i),
+      deleteFiles: async (i) => {
+        deletedIds.push(...i.fileIds);
+        return simGuangya.deleteFiles(i);
+      },
+      removeDirectory: (i) => simGuangya.removeDirectory(i),
+    };
+
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({
+        results: { film: [{ id: "lag_cand", title: "Movie Lag" }] },
+      }),
+      storage,
+      stagingDirectoryId: movieDir,
+      targetMovieDirectoryId: movieDir,
+      need: ["MOVIE"],
+    });
+    await sandbox.searchResources("film");
+
+    const res = await sandbox.transferUntilLanded({ candidateIds: ["lag_cand"] });
+    expect(res.transferredCandidateId).toBeNull();
+    expect(res.attempts[0]?.providerMessage).toContain("回读滞后");
+    // 绝不盲删回读滞后的新文件 ID
+    expect(deletedIds).toEqual([]);
+  });
+
+  it("高危3 & 低危14：transferCandidate 验货失败不计入 succeededCandidates（防击穿替换门禁），垃圾清理失败记审计", async () => {
+    const sim = new Storage115Simulator({
+      packs: { junk_pack: { files: [{ path: "readme.txt", sizeBytes: 100 }] } },
+    });
+    const staging = await sim.createDirectory({ name: "staging", parentId: "root" });
+    const season = await sim.createDirectory({ name: "Season 1", parentId: "root" });
+    const deleted: string[] = [];
+
+    const storage: StorageV2 = {
+      createDirectory: (i) => sim.createDirectory(i),
+      transferCandidate: (i) => sim.transferCandidate(i),
+      transferSubtitleUrls: (i) => sim.transferSubtitleUrls(i),
+      candidateLinkKind: () => "share",
+      listTree: (i) => sim.listTree(i),
+      listSubdirectories: (i) => sim.listSubdirectories(i),
+      moveFiles: (i) => sim.moveFiles(i),
+      renameFile: (i) => sim.renameFile(i),
+      deleteFiles: async (i) => {
+        deleted.push(...i.fileIds);
+        throw new Error("delete permission denied");
+      },
+      removeDirectory: (i) => sim.removeDirectory(i),
+    };
+
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({
+        results: { show: [{ id: "junk_pack", title: "Show Junk" }] },
+      }),
+      storage,
+      stagingDirectoryId: staging,
+      targetSeasonDirectoryIds: { 1: season },
+      need: ["S01E01"],
+      replace: {
+        requestedEpisodes: ["S01E01"],
+        hasMessages: true,
+        untaggedMessages: 0,
+        onReject: async () => undefined,
+        onReport: async () => undefined,
+      },
+    });
+    const snap = (await sandbox.searchResources("show")).snapshot!.id;
+    await sandbox.rejectCurrentSource({ rejections: [{ episode: "S01E01", fileIds: [] }], reason: "bad" });
+
+    const r = await sandbox.transferCandidate({ snapshotId: snap, candidateId: "junk_pack" });
+    expect(r.landingWarning).toContain("未检测到有效正片视频");
+    expect(deleted.length).toBe(1);
+    expect(sandbox.auditTrail().some((e) => e.type === "junk_cleanup_failed")).toBe(true);
+    // 验货失败未写入 succeededCandidates，markObtained 必须仍被 SANDBOX_REPLACEMENT_NOT_LANDED 拦住
+    await expect(sandbox.markObtained({ codes: ["S01E01"] })).rejects.toThrow(/SANDBOX_REPLACEMENT_NOT_LANDED/);
+  });
+
+  it("高危4：transferUntilLanded 仅传入光鸭候选但账号仍有健康夸克盘时，只返回 driveBlocked 而不误发 systemicBlock", async () => {
+    const simGuangya = new Storage115Simulator({ packs: {}, linkKinds: { gy1: "share", gy2: "share" } });
+    const simQuark = new Storage115Simulator({ packs: {}, linkKinds: {} });
+    const driveGuangya = makeDrive({ storageId: "cs_guangya", provider: "guangya", label: "光鸭云盘", sim: simGuangya });
+    const driveQuark = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克网盘", sim: simQuark });
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [driveGuangya, driveQuark],
+      target: {
+        kind: "movie",
+        categoryKey: "movies",
+        title: "局部批测试",
+        year: 2026,
+        tmdbId: 3001,
+        seasons: [1],
+        workflowRunId: "run_partial_batch",
+      },
+      buildDriveAdapter: (d) =>
+        d.storageId === "cs_guangya"
+          ? wrapCustomTransfer(simGuangya, {
+              gy1: async () => ({
+                status: "failed",
+                materializedFileIds: [],
+                providerMessage: "当前网盘触发风控限流",
+              }),
+            })
+          : simQuark,
+      resolveCandidate: (id) =>
+        id.startsWith("gy") ? { url: `https://guangyapan.com/s/${id}` } : undefined,
+    });
+
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({
+        results: { movie: [{ id: "gy1", title: "光鸭1" }, { id: "gy2", title: "光鸭2" }] },
+      }),
+      storage: coordinator,
+      stagingDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
+      targetMovieDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
+      need: ["MOVIE"],
+    });
+    await sandbox.searchResources("movie");
+
+    const res = await sandbox.transferUntilLanded({ candidateIds: ["gy1", "gy2"] });
+    expect(res.systemicBlock).toBeUndefined();
+    expect(res.driveBlocked).toEqual({ drive: "光鸭云盘", reason: "当前网盘触发风控限流" });
+  });
+
+  it("高危5 & 中危12 & 低危13：单链VIP不拉黑整盘；跳项不覆盖首错候选；显式受阻盘被拒；退出清空 lastFailedAttempt", async () => {
+    const simGuangya = new Storage115Simulator({
+      packs: { gy_ok: { files: [{ path: "Movie.2026.mkv", sizeBytes: 4000 }] } },
+      linkKinds: { gy_vip: "share", gy_rl1: "share", gy_rl2: "share", gy_ok: "share" },
+    });
+    const simQuark = new Storage115Simulator({
+      packs: { qk_ok: { files: [{ path: "Movie.Quark.2026.mkv", sizeBytes: 4000 }] } },
+      linkKinds: { qk_ok: "share" },
+    });
+    const driveGuangya = makeDrive({ storageId: "cs_guangya", provider: "guangya", label: "光鸭云盘", sim: simGuangya });
+    const driveQuark = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克网盘", sim: simQuark });
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [driveGuangya, driveQuark],
+      target: {
+        kind: "movie",
+        categoryKey: "movies",
+        title: "多盘细粒度测试",
+        year: 2026,
+        tmdbId: 3002,
+        seasons: [1],
+        workflowRunId: "run_vip_skip",
+      },
+      buildDriveAdapter: (d) =>
+        d.storageId === "cs_guangya"
+          ? wrapCustomTransfer(simGuangya, {
+              gy_vip: async () => ({
+                status: "failed",
+                materializedFileIds: [],
+                providerMessage: "该文件需升级 VIP 后转存",
+              }),
+              gy_rl1: async () => ({
+                status: "failed",
+                materializedFileIds: [],
+                providerMessage: "当前账号触发风控限流",
+              }),
+            })
+          : simQuark,
+      resolveCandidate: (id) =>
+        id.startsWith("gy")
+          ? { url: `https://guangyapan.com/s/${id}` }
+          : { url: `https://pan.quark.cn/s/${id}` },
+    });
+
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({
+        results: {
+          movie: [
+            { id: "gy_vip", title: "光鸭VIP单链" },
+            { id: "gy_ok", title: "光鸭正常链" },
+            { id: "gy_rl1", title: "光鸭限流1" },
+            { id: "gy_rl2", title: "光鸭限流2" },
+            { id: "qk_ok", title: "夸克正常链" },
+          ],
+        },
+      }),
+      storage: coordinator,
+      stagingDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
+      targetMovieDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
+      need: ["MOVIE"],
+    });
+    const snapId = (await sandbox.searchResources("movie")).snapshot!.id;
+
+    // 1. 单链 VIP 失败后不会拉黑光鸭，紧接着的 gy_ok 依然能在光鸭成功转存
+    const vipRes = await sandbox.transferUntilLanded({ candidateIds: ["gy_vip", "gy_ok"] });
+    expect(vipRes.transferredCandidateId).toBe("gy_ok");
+    expect(vipRes.systemicBlock).toBeUndefined();
+
+    // 2. [gy_rl1, gy_rl2, qk_ok]：gy_rl1 拉黑光鸭，gy_rl2 被跳过但不覆盖首错，qk_ok 看到的回退源仍是 gy_rl1
+    const fbRes = await sandbox.transferUntilLanded({ candidateIds: ["gy_rl1", "gy_rl2", "qk_ok"] });
+    expect(fbRes.transferredCandidateId).toBe("qk_ok");
+    expect(fbRes.fallbacks).toHaveLength(1);
+    expect(fbRes.fallbacks?.[0]).toMatchObject({
+      fromCandidateId: "gy_rl1",
+      fromDrive: "光鸭云盘",
+      toCandidateId: "qk_ok",
+      toDrive: "夸克网盘",
+      reason: "当前账号触发风控限流",
+    });
+
+    // 3. 低危13：显式传 storageId 指向已受阻的光鸭盘时被拦截
+    await expect(
+      sandbox.transferCandidate({ snapshotId: snapId, candidateId: "gy_ok", storageId: "cs_guangya" }),
+    ).rejects.toThrow(/SANDBOX_DRIVE_BLOCKED/);
+
+    // 4. 非成功退出清空 lastFailedAttempt，不串链到后续 transferCandidate
+    const auditBefore = sandbox.auditTrail().filter((e) => e.type === "candidate_fallback").length;
+    await sandbox.transferUntilLanded({ candidateIds: ["gy_rl2"] });
+    await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "qk_ok" });
+    const auditAfter = sandbox.auditTrail().filter((e) => e.type === "candidate_fallback").length;
+    expect(auditAfter).toBe(auditBefore);
+  });
 });

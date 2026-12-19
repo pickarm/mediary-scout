@@ -262,4 +262,48 @@ describe("isResourceOverloadError & transient overload pass-through", () => {
       expect(isTransientAcquisitionError(err), `transient status ${statusCode}`).toBe(true);
     }
   });
+
+  it("extractHttpStatus reads error.status and enforces outer-transient vs inner-permanent priority", () => {
+    expect(extractHttpStatus({ status: 400 })).toBe(400);
+    expect(extractHttpStatus({ statusCode: 503, status: 404 })).toBe(503);
+    expect(extractHttpStatus({ responseStatus: 529, status: 500 })).toBe(529);
+
+    // 携带 error.status=400 必须排除
+    const badReq = Object.assign(new Error("bad request: overloaded"), { status: 400 });
+    expect(isResourceOverloadError(badReq)).toBe(false);
+    expect(isTransientAcquisitionError(badReq)).toBe(false);
+
+    // 外层明确携带 503/529 瞬时码时，不被内层子请求 404 误排
+    const sub404 = Object.assign(new Error("subrequest not found"), { status: 404 });
+    const outer503 = Object.assign(new Error("server overloaded"), { status: 503, cause: sub404 });
+    expect(isResourceOverloadError(outer503)).toBe(true);
+
+    const outer529 = Object.assign(new Error("upstream busy"), { status: 529, cause: sub404 });
+    expect(isResourceOverloadError(outer529)).toBe(true);
+  });
+
+  it("matches real-world overload variants and avoids storage capacity false positives", () => {
+    for (const msg of [
+      "RESOURCE_EXHAUSTED: quota throttled temporarily",
+      "cpu overload detected",
+      "memory overload detected",
+      "system is busy, please try later",
+      "server is busy right now",
+      "service is busy",
+      "load shedding active",
+      "HTTP 529 Overloaded",
+    ]) {
+      expect(isResourceOverloadError(new Error(msg)), msg).toBe(true);
+    }
+
+    for (const storageMsg of [
+      "storage capacity exceeded",
+      "disk capacity exceeded",
+      "drive capacity exceeded",
+      "网盘容量已满: capacity exceeded",
+      "PAN115_UPLOAD_FAILED: capacity exceeded",
+    ]) {
+      expect(isResourceOverloadError(new Error(storageMsg)), storageMsg).toBe(false);
+    }
+  });
 });
