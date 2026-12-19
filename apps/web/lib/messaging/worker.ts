@@ -310,7 +310,7 @@ export function createMessagingWorker(
       workflowRunId: `msg_relogin_${connection.id}`,
       kind: "messaging_relogin_required",
       title: "微信机器人会话已过期",
-      body: "微信机器人会话已失效（错误码 -14），后台已暂停轮询。请前往「设置 → 巡检与通知 → 消息机器人」重新扫码登录。",
+      body: "微信机器人会话已失效（错误码 -14），后台已暂停轮询。请前往「设置 → 消息机器人」重新扫码登录。",
       createdAt: runtime.now(),
       accountId: connection.accountId,
       connectedStorageId: connection.defaultStorageId ?? null,
