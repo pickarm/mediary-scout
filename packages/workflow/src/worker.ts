@@ -304,6 +304,22 @@ function failureHeadline(input: {
   return null;
 }
 
+function isHardCpuOrMemoryOverload(error: unknown, depth = 0): boolean {
+  if (error === null || error === undefined || depth > 5) return false;
+  const msg = error instanceof Error ? `${error.name} ${error.message}` : typeof error === "string" ? error : "";
+  if (/\b(?:system\s+cpu|cpu|memory)\s+overload(?:ed)?\b/i.test(msg)) return true;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause === undefined ? false : isHardCpuOrMemoryOverload(cause, depth + 1);
+}
+
+function shouldSkipImmediatePatrolRetry(
+  error: unknown,
+  llmConfig: { baseURL?: string; modelId?: string } | undefined,
+): boolean {
+  if (isHardCpuOrMemoryOverload(error)) return true;
+  return isResourceOverloadError(error) && !(isFreeLlmPreset(llmConfig ?? {}) && isLlmServerError(error));
+}
+
 function isTransientForRun(
   error: unknown,
   llmConfig: { baseURL?: string; modelId?: string } | undefined,
@@ -978,7 +994,7 @@ async function patrolTrackedState(args: {
         result = await runOnce();
       } catch (firstError) {
         if (
-          isResourceOverloadError(firstError) ||
+          shouldSkipImmediatePatrolRetry(firstError, deps.llmConfig) ||
           !isTransientForRun(firstError, deps.llmConfig) ||
           stagingFailureAuditEvents(firstError).length > 0 ||
           hasTransferAttemptedOnThrow(firstError)
@@ -1201,7 +1217,7 @@ async function patrolMovie(args: {
       result = await runOnce();
     } catch (firstError) {
       if (
-        isResourceOverloadError(firstError) ||
+        shouldSkipImmediatePatrolRetry(firstError, deps.llmConfig) ||
         !isTransientForRun(firstError, deps.llmConfig) ||
         stagingFailureAuditEvents(firstError).length > 0 ||
         hasTransferAttemptedOnThrow(firstError)
