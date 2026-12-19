@@ -248,6 +248,12 @@ describe("getDetailView 定向查询与扩展元数据透传", () => {
                   ],
                 } as T;
               }
+              if (key === "ratings-v1:tv:1396") {
+                return {
+                  tmdb: { score: 9.5, votes: 14500 },
+                  douban: { score: 9.7, votes: 266262 },
+                } as T;
+              }
               return null;
             }
           },
@@ -276,6 +282,10 @@ describe("getDetailView 定向查询与扩展元数据透传", () => {
         runtime: 47,
         creators: ["文斯·吉里根"],
         cast: [{ id: 17419, name: "布莱恩·科兰斯顿", character: "Walter White", profilePath: "/ww.jpg" }],
+        ratings: {
+          tmdb: { score: 9.5, votes: 14500 },
+          douban: { score: 9.7, votes: 266262 },
+        },
       });
       if (view?.kind === "tv") {
         expect(view.seasons[0]?.episodes[0]).toMatchObject({

@@ -119,6 +119,11 @@ export const demoCandidates: MediaSearchCandidate[] = [
     ],
     voteAverage: 8.9,
     voteCount: 14500,
+    ratings: {
+      tmdb: { score: 8.9, votes: 14500 },
+      douban: { score: 9.7, votes: 266262 },
+      imdb: { score: 9.5, votes: 2716889 },
+    },
   },
   {
     tmdbId: 1311031,
@@ -132,5 +137,9 @@ export const demoCandidates: MediaSearchCandidate[] = [
     seasons: [],
     voteAverage: 7.4,
     voteCount: 120,
+    ratings: {
+      tmdb: { score: 7.4, votes: 120 },
+      douban: { score: 7.1, votes: 18500 },
+    },
   },
 ];

@@ -63,3 +63,9 @@ export {
   type DoubanWishConfigPatch,
   type DoubanWishConfigView,
 } from "./douban-sync-service.js";
+
+export {
+  resetDoubanFrodoSearchStateForTests,
+  searchDoubanFrodoMedia,
+  type DoubanFrodoSearchItem,
+} from "./douban-frodo-search.js";

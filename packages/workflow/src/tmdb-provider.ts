@@ -326,6 +326,7 @@ export interface TmdbMovieDetails {
   backdrop_path: string | null;
   genres: number[];
   origin_country: string[];
+  imdbId?: string | null;
   voteAverage?: number | null;
   genreNames?: string[];
   runtime?: number | null;
@@ -554,13 +555,17 @@ export class TmdbSearchProvider implements MediaSearchProvider {
       .slice(0, tvLimit);
     const tvDetailsById = new Map<number, TmdbTvDetails | null>();
 
-    await mapWithConcurrency(tvItems, TV_DETAILS_CONCURRENCY, async (entry) => {
-      try {
-        tvDetailsById.set(entry.result.id, await this.getTvDetails(entry.result.id));
-      } catch {
-        tvDetailsById.set(entry.result.id, null);
-      }
-    });
+    // 给剧集分季预取加 1800ms 总时间预算，避免单部冷门剧详情慢响应拖住整页搜索结果
+    await runWithTimeBudget(
+      mapWithConcurrency(tvItems, TV_DETAILS_CONCURRENCY, async (entry) => {
+        try {
+          tvDetailsById.set(entry.result.id, await this.getTvDetails(entry.result.id));
+        } catch {
+          tvDetailsById.set(entry.result.id, null);
+        }
+      }),
+      1800,
+    );
 
     return selected.map((entry) => {
       const base =
@@ -699,6 +704,54 @@ export class TmdbSearchProvider implements MediaSearchProvider {
       addEntry(item);
     }
     return [...byKey.values()];
+  }
+
+  async findByImdbId(imdbId: string): Promise<MediaSearchCandidate[]> {
+    const normalized = imdbId.trim().toLowerCase();
+    if (!/^tt\d+$/.test(normalized)) {
+      return [];
+    }
+    let raw: unknown;
+    try {
+      raw = await this.get(`find/${encodeURIComponent(normalized)}`, {
+        external_source: "imdb_id",
+        language: this.language,
+      });
+    } catch (error) {
+      if (error instanceof TmdbNotFoundError) {
+        return [];
+      }
+      throw error;
+    }
+    const found = parseFindResults(raw);
+    const tvItems = found.tvResults.slice(0, Math.max(0, this.tvDetailsLimit));
+    const tvDetailsById = new Map<number, TmdbTvDetails | null>();
+    if (tvItems.length > 0) {
+      await runWithTimeBudget(
+        mapWithConcurrency(tvItems, TV_DETAILS_CONCURRENCY, async (tv) => {
+          try {
+            tvDetailsById.set(tv.tmdbId, await this.getTvDetails(tv.tmdbId));
+          } catch {
+            tvDetailsById.set(tv.tmdbId, null);
+          }
+        }),
+        1800,
+      );
+    }
+    const enrichedTv = found.tvResults.map((tv) => {
+      const details = tvDetailsById.get(tv.tmdbId);
+      if (!details) return tv;
+      const voteAverage =
+        typeof tv.voteAverage === "number" && tv.voteAverage > 0
+          ? tv.voteAverage
+          : details.voteAverage ?? tv.voteAverage;
+      return {
+        ...tv,
+        seasons: searchSeasonsFromTvDetails(details),
+        ...(voteAverage !== undefined && voteAverage !== null ? { voteAverage } : {}),
+      };
+    });
+    return [...found.movieResults, ...enrichedTv];
   }
 
   private async getTvDetails(tmdbId: number): Promise<TmdbTvDetails> {
@@ -876,6 +929,7 @@ function seasonGroupNameMatches(name: string, seasonNumber: number): boolean {
 export interface PreparedMovieTarget {
   title: MediaTitle;
   keyword: string;
+  imdbId?: string | null;
   voteAverage?: number | null;
   genreNames?: string[];
   runtime?: number | null;
@@ -918,6 +972,7 @@ export async function prepareMovieTarget(input: {
     // original title) to maximize coverage. Quality is a preference it applies,
     // not a hardcoded filter baked into the search.
     keyword: title,
+    imdbId: details.imdbId ?? null,
     voteAverage: details.voteAverage ?? null,
     genreNames: details.genreNames ?? [],
     runtime: details.runtime ?? null,
@@ -1130,6 +1185,7 @@ function parseMovieDetails(value: unknown): TmdbMovieDetails {
           .map((country) => country["iso_3166_1"])
           .filter((code): code is string => typeof code === "string")
       : [],
+    imdbId: optionalStringOrNull(value["imdb_id"]),
     voteAverage: parseVoteAverage(value["vote_average"]),
     genreNames: parseGenreNames(value["genres"]),
     runtime: parseMovieRuntime(value),
@@ -1756,6 +1812,24 @@ function dedupeSearchResults(results: readonly TmdbSearchResult[]): TmdbSearchRe
     deduped.push(item);
   }
   return deduped;
+}
+
+async function runWithTimeBudget(task: Promise<unknown>, budgetMs: number): Promise<void> {
+  if (budgetMs <= 0) {
+    await task;
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      task,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, budgetMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function mapWithConcurrency<T, R>(

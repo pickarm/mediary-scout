@@ -3,6 +3,8 @@ import type { SearchCandidateCard } from "@media-track/workflow/search-view";
 
 const h = vi.hoisted(() => ({
   filter: "all" as "all" | "movie" | "tv",
+  sortMode: "composite" as string,
+  highRatedOnly: false,
 }));
 
 vi.mock("react", async (importOriginal) => {
@@ -17,6 +19,22 @@ vi.mock("react", async (importOriginal) => {
             h.filter = (
               typeof next === "function" ? (next as (p: "all" | "movie" | "tv") => "all" | "movie" | "tv")(h.filter) : next
             ) as "all" | "movie" | "tv";
+          },
+        ] as const;
+      }
+      if (initial === "composite") {
+        return [
+          h.sortMode as unknown as T,
+          (next: T | ((prev: T) => T)) => {
+            h.sortMode = (typeof next === "function" ? (next as (p: string) => string)(h.sortMode) : next) as string;
+          },
+        ] as const;
+      }
+      if (initial === false) {
+        return [
+          h.highRatedOnly as unknown as T,
+          (next: T | ((prev: T) => T)) => {
+            h.highRatedOnly = (typeof next === "function" ? (next as (p: boolean) => boolean)(h.highRatedOnly) : next) as boolean;
           },
         ] as const;
       }
@@ -41,6 +59,7 @@ import {
   filterSearchResultItems,
   formatTmdbRating,
   SearchResultsView,
+  sortSearchResultItems,
   type SearchResultCardItem,
 } from "./search-results-view";
 
@@ -112,6 +131,8 @@ describe("filterSearchResultItems", () => {
 describe("SearchResultsView", () => {
   beforeEach(() => {
     h.filter = "all";
+    h.sortMode = "composite";
+    h.highRatedOnly = false;
   });
 
   it("展示搜索命中总数、筛选胶囊、站内图片代理与无预取分季剧集的查看详情按钮", () => {
@@ -256,5 +277,123 @@ describe("SearchResultsView", () => {
     expect(markup).toContain("导演作品");
     expect(markup).toContain("饰 至尊宝");
     expect(markup).toContain("导演 · 宫崎骏");
+  });
+
+  it("展示豆瓣/IMDb/Bangumi/TMDB 四平台彩色评分徽章、汇总文案与简介补位", () => {
+    const items: SearchResultCardItem[] = [
+      item({
+        tmdbId: 1396,
+        mediaType: "tv",
+        title: "绝命毒师",
+        year: 2008,
+        overview: "",
+        doubanSubtitle: "2008 / 美国 / 犯罪 剧情 / 文斯·吉里根",
+        voteAverage: 8.9,
+        voteCount: 14500,
+        relevanceRank: 1,
+        ratings: {
+          tmdb: { score: 8.9, votes: 14500 },
+          douban: { score: 9.7, votes: 266262 },
+          imdb: { score: 9.5, votes: 2716889 },
+        },
+        seasonNumbers: [1, 2, 3, 4, 5],
+      }),
+      item({
+        tmdbId: 1429,
+        mediaType: "tv",
+        title: "进击的巨人",
+        year: 2013,
+        voteAverage: 8.7,
+        voteCount: 6500,
+        relevanceRank: 0,
+        ratings: {
+          tmdb: { score: 8.7, votes: 6500 },
+          douban: { score: 9.4, votes: 198000 },
+          imdb: { score: 9.1, votes: 540000 },
+          bangumi: { score: 8.2, votes: 32454 },
+        },
+        seasonNumbers: [1, 2, 3, 4],
+      }),
+    ];
+
+    const markup = renderToStaticMarkup(
+      createElement(SearchResultsView, {
+        query: "神作",
+        cacheStatus: "miss",
+        activeSources: ["tmdb", "douban", "imdb", "bangumi"],
+        items,
+      }),
+    );
+
+    expect(markup).toContain("已聚合 豆瓣 / IMDb / TMDB / Bangumi 评分");
+    expect(markup).toContain("豆瓣 9.7");
+    expect(markup).toContain("IMDb 9.5");
+    expect(markup).toContain("BGM 8.2");
+    expect(markup).toContain("TMDB 8.9");
+    expect(markup).toContain("rating-badge-douban");
+    expect(markup).toContain("rating-badge-imdb");
+    expect(markup).toContain("rating-badge-bgm");
+    expect(markup).toContain("2008 / 美国 / 犯罪 剧情 / 文斯·吉里根");
+    expect(markup).toContain("8分以上 (2)");
+    expect(markup).toContain("豆瓣分");
+    expect(markup).toContain("IMDb 分");
+    expect(markup).toContain("Bangumi 分");
+  });
+
+  it("支持多维度纯函数排序（豆瓣/IMDb/TMDB/Bangumi/年份/相关度）与 8 分以上高分筛选", () => {
+    const list: SearchResultCardItem[] = [
+      item({
+        tmdbId: 1,
+        mediaType: "movie",
+        title: "片甲",
+        year: 2010,
+        relevanceRank: 2,
+        voteAverage: 7.2,
+        voteCount: 300,
+        ratings: {
+          tmdb: { score: 7.2, votes: 300 },
+          douban: { score: 9.3, votes: 500000 },
+          imdb: { score: 8.1, votes: 200000 },
+        },
+      }),
+      item({
+        tmdbId: 2,
+        mediaType: "tv",
+        title: "番剧乙",
+        year: 2024,
+        relevanceRank: 0,
+        voteAverage: 8.8,
+        voteCount: 4000,
+        ratings: {
+          tmdb: { score: 8.8, votes: 4000 },
+          douban: { score: 8.5, votes: 80000 },
+          imdb: { score: 8.9, votes: 150000 },
+          bangumi: { score: 8.6, votes: 20000 },
+        },
+      }),
+      item({
+        tmdbId: 3,
+        mediaType: "movie",
+        title: "普通片",
+        year: 2025,
+        relevanceRank: 1,
+        voteAverage: 6.4,
+        voteCount: 150,
+        ratings: {
+          tmdb: { score: 6.4, votes: 150 },
+        },
+      }),
+    ];
+
+    expect(sortSearchResultItems(list, "douban").map((x) => x.candidate.tmdbId)).toEqual([1, 2, 3]);
+    expect(sortSearchResultItems(list, "imdb").map((x) => x.candidate.tmdbId)).toEqual([2, 1, 3]);
+    expect(sortSearchResultItems(list, "tmdb").map((x) => x.candidate.tmdbId)).toEqual([2, 1, 3]);
+    expect(sortSearchResultItems(list, "bangumi").map((x) => x.candidate.tmdbId)).toEqual([2, 1, 3]);
+    expect(sortSearchResultItems(list, "year").map((x) => x.candidate.tmdbId)).toEqual([3, 2, 1]);
+    expect(sortSearchResultItems(list, "relevance").map((x) => x.candidate.tmdbId)).toEqual([2, 3, 1]);
+    expect(filterSearchResultItems(list, "all", true).map((x) => x.candidate.tmdbId)).toEqual([1, 2]);
+    expect(filterSearchResultItems(list, "movie", true).map((x) => x.candidate.tmdbId)).toEqual([1]);
+    // 2 参数兼容调用不受影响
+    expect(filterSearchResultItems(list, "movie").map((x) => x.candidate.tmdbId)).toEqual([1, 3]);
   });
 });

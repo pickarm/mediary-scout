@@ -6046,6 +6046,94 @@ button.filter-pill {
   font-variant-numeric: tabular-nums;
 }
 
+.rating-badge-douban,
+.candidate-meta .rating-badge-douban {
+  color: #6ee7a0;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.42);
+  font-variant-numeric: tabular-nums;
+}
+
+.rating-badge-imdb,
+.candidate-meta .rating-badge-imdb {
+  color: #fde047;
+  background: rgba(245, 197, 24, 0.16);
+  border: 1px solid rgba(245, 197, 24, 0.48);
+  font-variant-numeric: tabular-nums;
+}
+
+.rating-badge-bgm,
+.candidate-meta .rating-badge-bgm {
+  color: #f9a8d4;
+  background: rgba(240, 145, 153, 0.16);
+  border: 1px solid rgba(240, 145, 153, 0.45);
+  font-variant-numeric: tabular-nums;
+}
+
+.hub-rating-link {
+  text-decoration: none;
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+
+.hub-rating-link:hover {
+  filter: brightness(1.16);
+  transform: translateY(-1px);
+}
+
+.search-toolbar {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.search-sort-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.sort-pill {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.sort-pill:hover {
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.sort-pill.is-active {
+  color: var(--accent, #1ed760);
+  background: rgba(30, 215, 96, 0.14);
+  border-color: rgba(30, 215, 96, 0.45);
+}
+
+.filter-pill-high-rated.is-active {
+  background: rgba(245, 197, 24, 0.2);
+  color: #fde047;
+}
+
+@media (max-width: 720px) {
+  .search-toolbar {
+    align-items: flex-start;
+  }
+
+  .search-sort-bar {
+    justify-content: flex-start;
+  }
+}
+
 .hub-genre-tags {
   display: flex;
   flex-wrap: wrap;

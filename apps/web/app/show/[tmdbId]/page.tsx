@@ -175,6 +175,113 @@ async function ShowContent({
   );
 }
 
+function formatRatingVotes(votes?: number | null): string | null {
+  if (typeof votes !== "number" || !Number.isFinite(votes) || votes <= 0) return null;
+  if (votes >= 10_000) {
+    return `${(votes / 10_000).toFixed(1)} 万人评分`;
+  }
+  return `${Math.trunc(votes)} 人评分`;
+}
+
+function HubRatingBadges({
+  voteAverage,
+  ratings,
+}: {
+  voteAverage?: number | null | undefined;
+  ratings?: TitleHubView["ratings"];
+}) {
+  const douban = ratings?.douban && ratings.douban.score > 0 ? ratings.douban : null;
+  const imdb = ratings?.imdb && ratings.imdb.score > 0 ? ratings.imdb : null;
+  const bangumi = ratings?.bangumi && ratings.bangumi.score > 0 ? ratings.bangumi : null;
+  const tmdbScore =
+    ratings?.tmdb && ratings.tmdb.score > 0
+      ? ratings.tmdb.score
+      : typeof voteAverage === "number" && voteAverage > 0
+        ? voteAverage
+        : null;
+  const tmdbVotes = ratings?.tmdb?.votes ?? null;
+
+  if (!douban && !imdb && !bangumi && tmdbScore === null) {
+    return null;
+  }
+
+  const renderBadge = (
+    key: string,
+    className: string,
+    label: string,
+    title: string,
+    url?: string | null,
+    withStar?: boolean,
+  ) => {
+    const content = (
+      <>
+        {withStar ? <Star size={11} aria-hidden /> : null} {label}
+      </>
+    );
+    if (url && /^https?:\/\//i.test(url)) {
+      return (
+        <a
+          key={key}
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={`hub-badge ${className} hub-rating-link`}
+          title={title}
+        >
+          {content}
+        </a>
+      );
+    }
+    return (
+      <span key={key} className={`hub-badge ${className}`} title={title}>
+        {content}
+      </span>
+    );
+  };
+
+  return (
+    <>
+      {douban
+        ? renderBadge(
+            "douban",
+            "rating-badge-douban",
+            `豆瓣 ${douban.score.toFixed(1)}`,
+            ["豆瓣评分", douban.score.toFixed(1), formatRatingVotes(douban.votes)].filter(Boolean).join(" · "),
+            douban.url,
+          )
+        : null}
+      {imdb
+        ? renderBadge(
+            "imdb",
+            "rating-badge-imdb",
+            `IMDb ${imdb.score.toFixed(1)}`,
+            ["IMDb 评分", imdb.score.toFixed(1), formatRatingVotes(imdb.votes)].filter(Boolean).join(" · "),
+            imdb.url,
+          )
+        : null}
+      {bangumi
+        ? renderBadge(
+            "bangumi",
+            "rating-badge-bgm",
+            `BGM ${bangumi.score.toFixed(1)}`,
+            ["Bangumi 评分", bangumi.score.toFixed(1), formatRatingVotes(bangumi.votes)].filter(Boolean).join(" · "),
+            bangumi.url,
+          )
+        : null}
+      {tmdbScore !== null
+        ? renderBadge(
+            "tmdb",
+            "hub-rating-badge",
+            `TMDB ${tmdbScore.toFixed(1)}`,
+            ["TMDB 评分", tmdbScore.toFixed(1), formatRatingVotes(tmdbVotes)].filter(Boolean).join(" · "),
+            null,
+            true,
+          )
+        : null}
+    </>
+  );
+}
+
 function TvHub({
   view,
   storageId,
@@ -191,10 +298,6 @@ function TvHub({
   const badge = aggregateBadge[view.aggregate];
   const backdropUrl = tmdbImageUrl(view.backdropPath, "w1280");
   const posterUrl = tmdbImageUrl(view.posterPath, "w342");
-  const ratingLabel =
-    typeof view.voteAverage === "number" && view.voteAverage > 0
-      ? view.voteAverage.toFixed(1)
-      : null;
   const tvAttributes = [
     `${view.seasons.length} 季`,
     view.runtime ? `单集约 ${view.runtime} 分钟` : null,
@@ -238,18 +341,14 @@ function TvHub({
           {/* 缺集 and 在更 are orthogonal: a partial title whose latest season is
               still releasing shows 追更中 alongside 部分入库 (斗破苍穹) — side by
               side in a row, not stacked. */}
-          {badge || ratingLabel ? (
+          {badge || (typeof view.voteAverage === "number" && view.voteAverage > 0) || view.ratings?.douban || view.ratings?.imdb || view.ratings?.bangumi ? (
             <div className="hub-badges">
               {badge ? <span className={`hub-badge tone-${badge.tone}`}>{badge.label}</span> : null}
               {badge && view.airing && view.aggregate === "partial" ? (
                 <span className="hub-badge tone-indigo">追更中</span>
               ) : null}
               {badge ? <SwapBadge tmdbId={view.tmdbId} mediaType="tv" storageId={storageId} /> : null}
-              {ratingLabel ? (
-                <span className="hub-badge hub-rating-badge" title="TMDB 评分">
-                  <Star size={11} aria-hidden /> {ratingLabel}
-                </span>
-              ) : null}
+              <HubRatingBadges voteAverage={view.voteAverage} ratings={view.ratings} />
             </div>
           ) : null}
           <h1>
@@ -345,10 +444,6 @@ function MovieHub({
   const meta = movieStateMeta[view.state];
   const backdropUrl = tmdbImageUrl(view.backdropPath, "w1280");
   const posterUrl = tmdbImageUrl(view.posterPath, "w342");
-  const ratingLabel =
-    typeof view.voteAverage === "number" && view.voteAverage > 0
-      ? view.voteAverage.toFixed(1)
-      : null;
   const movieAttributes = [
     "电影",
     view.runtime ? `${view.runtime} 分钟` : null,
@@ -418,11 +513,7 @@ function MovieHub({
                 {view.state !== "untracked" ? (
                   <SwapBadge tmdbId={view.tmdbId} mediaType="movie" storageId={storageId} />
                 ) : null}
-                {ratingLabel ? (
-                  <span className="hub-badge hub-rating-badge" title="TMDB 评分">
-                    <Star size={11} aria-hidden /> {ratingLabel}
-                  </span>
-                ) : null}
+                <HubRatingBadges voteAverage={view.voteAverage} ratings={view.ratings} />
               </div>
               <h1>
                 {view.title} <span className="hub-year">({view.year})</span>

@@ -32,6 +32,29 @@ export interface SearchMatchedPerson {
   profilePath: string | null;
 }
 
+export type SearchSortMode =
+  | "composite"
+  | "douban"
+  | "imdb"
+  | "tmdb"
+  | "bangumi"
+  | "year"
+  | "relevance";
+
+export interface PlatformRating {
+  score: number;
+  votes?: number | null;
+  id?: string | null;
+  url?: string | null;
+}
+
+export interface MediaPlatformRatings {
+  tmdb?: PlatformRating | null;
+  douban?: PlatformRating | null;
+  imdb?: PlatformRating | null;
+  bangumi?: PlatformRating | null;
+}
+
 export interface MediaSearchCandidate {
   tmdbId: number;
   mediaType: Extract<MediaType, "movie" | "tv">;
@@ -46,6 +69,9 @@ export interface MediaSearchCandidate {
   seasons: MediaSearchSeason[];
   voteAverage?: number | null;
   voteCount?: number | null;
+  ratings?: MediaPlatformRatings | null;
+  doubanSubtitle?: string | null;
+  relevanceRank?: number;
   matchedPerson?: SearchMatchedPerson | null;
   characterName?: string | null;
   creditRole?: "cast" | "director" | null;
@@ -105,6 +131,9 @@ export interface SearchCandidateCard {
   seasonNumbers: number[];
   voteAverage?: number | null;
   voteCount?: number | null;
+  ratings?: MediaPlatformRatings | null;
+  doubanSubtitle?: string | null;
+  relevanceRank?: number;
   matchedPerson?: SearchMatchedPerson | null;
   characterName?: string | null;
   creditRole?: "cast" | "director" | null;
@@ -117,6 +146,13 @@ export interface SearchPageView {
   cacheStatus: SearchCacheStatus;
   candidates: SearchCandidateCard[];
   matchedPeople?: SearchMatchedPerson[];
+  activeSources?: string[];
+  parsedQuery?: {
+    coreQuery: string;
+    yearHint: number | null;
+    seasonHint: number | null;
+    imdbId: string | null;
+  };
   /** Set when the typed query was a description (or carried an unofficial
    *  season/arc name) and a real title was found instead — the UI says which. */
   interpretedQuery?: string;
@@ -272,6 +308,153 @@ function normalizedVoteCount(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
 }
 
+function normalizeSingleRating(value: PlatformRating | null | undefined): PlatformRating | null {
+  if (!value || typeof value.score !== "number" || !Number.isFinite(value.score) || value.score <= 0) {
+    return null;
+  }
+  const votes = normalizedVoteCount(value.votes);
+  if (votes !== null && votes <= 0) {
+    return null;
+  }
+  return {
+    score: value.score,
+    ...(votes !== null ? { votes } : {}),
+    ...(value.id ? { id: value.id } : {}),
+    ...(value.url ? { url: value.url } : {}),
+  };
+}
+
+export function normalizePlatformRatings(candidate: {
+  voteAverage?: number | null;
+  voteCount?: number | null;
+  ratings?: MediaPlatformRatings | null;
+}): MediaPlatformRatings {
+  const existing = candidate.ratings ?? {};
+  const fallbackTmdb = effectiveTmdbRating(candidate);
+  const tmdb =
+    normalizeSingleRating(existing.tmdb) ??
+    (fallbackTmdb !== null
+      ? {
+          score: fallbackTmdb,
+          ...(normalizedVoteCount(candidate.voteCount) !== null
+            ? { votes: normalizedVoteCount(candidate.voteCount) }
+            : {}),
+        }
+      : null);
+  const douban = normalizeSingleRating(existing.douban);
+  const imdb = normalizeSingleRating(existing.imdb);
+  const bangumi = normalizeSingleRating(existing.bangumi);
+  return {
+    ...(tmdb ? { tmdb } : {}),
+    ...(douban ? { douban } : {}),
+    ...(imdb ? { imdb } : {}),
+    ...(bangumi ? { bangumi } : {}),
+  };
+}
+
+const RATING_WEIGHTS: Record<keyof MediaPlatformRatings, number> = {
+  douban: 1.25,
+  imdb: 1.15,
+  bangumi: 1.1,
+  tmdb: 1.0,
+};
+
+function bayesianAdjustedScore(rating: PlatformRating): number {
+  const votes = normalizedVoteCount(rating.votes);
+  if (votes === null || votes >= 20) {
+    return rating.score;
+  }
+  // 小样本防刷榜：极少评价人数时适度向 6.5 基准分收缩
+  return (votes * rating.score + 10 * 6.5) / (votes + 10);
+}
+
+export function computeCompositeRating(candidate: {
+  voteAverage?: number | null;
+  voteCount?: number | null;
+  ratings?: MediaPlatformRatings | null;
+}): number | null {
+  const ratings = normalizePlatformRatings(candidate);
+  let weightedSum = 0;
+  let weightTotal = 0;
+  for (const key of ["douban", "imdb", "bangumi", "tmdb"] as const) {
+    const r = ratings[key];
+    if (!r) continue;
+    const w = RATING_WEIGHTS[key];
+    weightedSum += bayesianAdjustedScore(r) * w;
+    weightTotal += w;
+  }
+  if (weightTotal <= 0) return null;
+  return weightedSum / weightTotal;
+}
+
+function totalVotesForCandidate(candidate: {
+  voteCount?: number | null;
+  ratings?: MediaPlatformRatings | null;
+}): number {
+  const r = normalizePlatformRatings(candidate);
+  return (
+    (r.douban?.votes ?? 0) +
+    (r.imdb?.votes ?? 0) +
+    (r.bangumi?.votes ?? 0) +
+    (r.tmdb?.votes ?? 0)
+  );
+}
+
+export function sortSearchCandidates<
+  T extends {
+    year?: number;
+    voteAverage?: number | null;
+    voteCount?: number | null;
+    ratings?: MediaPlatformRatings | null;
+    relevanceRank?: number;
+  },
+>(candidates: readonly T[], mode: SearchSortMode = "composite"): T[] {
+  return candidates
+    .map((item, index) => {
+      const ratings = normalizePlatformRatings(item);
+      const rank = typeof item.relevanceRank === "number" && Number.isFinite(item.relevanceRank)
+        ? item.relevanceRank
+        : index;
+      let score: number | null = null;
+      let votes = 0;
+      if (mode === "composite") {
+        score = computeCompositeRating(item);
+        votes = totalVotesForCandidate(item);
+      } else if (mode === "douban") {
+        score = ratings.douban?.score ?? null;
+        votes = ratings.douban?.votes ?? 0;
+      } else if (mode === "imdb") {
+        score = ratings.imdb?.score ?? null;
+        votes = ratings.imdb?.votes ?? 0;
+      } else if (mode === "tmdb") {
+        score = ratings.tmdb?.score ?? null;
+        votes = ratings.tmdb?.votes ?? 0;
+      } else if (mode === "bangumi") {
+        score = ratings.bangumi?.score ?? null;
+        votes = ratings.bangumi?.votes ?? 0;
+      } else if (mode === "year") {
+        score = typeof item.year === "number" && item.year > 0 ? item.year : null;
+        votes = totalVotesForCandidate(item);
+      }
+      return { item, index, rank, score, votes };
+    })
+    .sort((left, right) => {
+      if (mode === "relevance") {
+        if (left.rank !== right.rank) return left.rank - right.rank;
+        return left.index - right.index;
+      }
+      if (left.score !== null && right.score === null) return -1;
+      if (left.score === null && right.score !== null) return 1;
+      if (left.score !== null && right.score !== null) {
+        if (left.score !== right.score) return right.score - left.score;
+        if (left.votes !== right.votes) return right.votes - left.votes;
+      }
+      if (left.rank !== right.rank) return left.rank - right.rank;
+      return left.index - right.index;
+    })
+    .map((entry) => entry.item);
+}
+
 export function sortSearchCandidatesByRating<
   T extends { voteAverage?: number | null; voteCount?: number | null },
 >(candidates: readonly T[]): T[] {
@@ -363,8 +546,13 @@ export async function getSearchPageView(input: {
     }
   }
 
-  const sortedCandidates = sortSearchCandidatesByRating(candidates);
+  const withRank = candidates.map((candidate, index) => ({
+    ...candidate,
+    ...(typeof candidate.relevanceRank === "number" ? {} : { relevanceRank: index }),
+  }));
+  const sortedCandidates = sortSearchCandidates(withRank, "composite");
   const matchedPeople = collectMatchedPeople(sortedCandidates);
+  const activeSources = collectActiveSources(sortedCandidates);
   const movieLookup = await buildMovieActionLookup(sortedCandidates, input.repository, now(), input.scope);
 
   return {
@@ -372,11 +560,24 @@ export async function getSearchPageView(input: {
     state: "ready",
     cacheStatus: cached ? "hit" : "miss",
     ...(matchedPeople.length > 0 ? { matchedPeople } : {}),
+    ...(activeSources.length > 0 ? { activeSources } : {}),
     ...(interpretedQuery === undefined ? {} : { interpretedQuery }),
     candidates: await Promise.all(
       sortedCandidates.map((candidate) => toCandidateCard(candidate, input.repository, movieLookup)),
     ),
   };
+}
+
+function collectActiveSources(candidates: readonly MediaSearchCandidate[]): string[] {
+  if (candidates.length === 0) return [];
+  const present = new Set<string>(["tmdb"]);
+  for (const candidate of candidates) {
+    const r = normalizePlatformRatings(candidate);
+    if (r.douban) present.add("douban");
+    if (r.imdb) present.add("imdb");
+    if (r.bangumi) present.add("bangumi");
+  }
+  return ["douban", "imdb", "tmdb", "bangumi"].filter((s) => present.has(s));
 }
 
 function collectMatchedPeople(candidates: readonly MediaSearchCandidate[]): SearchMatchedPerson[] {
@@ -490,6 +691,13 @@ async function toCandidateCard(
   // counts, or action (those were vestigial and misleading for multi-season
   // shows). A movie is the only single-anchor case whose card-level action
   // gates its one button.
+  const normalizedRatings = normalizePlatformRatings(candidate);
+  const hasAnyRating = Boolean(
+    normalizedRatings.tmdb ||
+      normalizedRatings.douban ||
+      normalizedRatings.imdb ||
+      normalizedRatings.bangumi,
+  );
   return {
     id: mediaTitleId(candidate.mediaType, candidate.tmdbId),
     tmdbId: candidate.tmdbId,
@@ -509,6 +717,9 @@ async function toCandidateCard(
         : [],
     voteAverage: effectiveTmdbRating(candidate),
     voteCount: normalizedVoteCount(candidate.voteCount),
+    ...(hasAnyRating ? { ratings: normalizedRatings } : {}),
+    ...(candidate.doubanSubtitle ? { doubanSubtitle: candidate.doubanSubtitle } : {}),
+    ...(typeof candidate.relevanceRank === "number" ? { relevanceRank: candidate.relevanceRank } : {}),
     ...(candidate.matchedPerson ? { matchedPerson: candidate.matchedPerson } : {}),
     ...(candidate.characterName ? { characterName: candidate.characterName } : {}),
     ...(candidate.creditRole ? { creditRole: candidate.creditRole } : {}),

@@ -1,6 +1,7 @@
 import {
   createTmdbMetadataProvider,
   episodeNumberFromCode,
+  fetchMultiPlatformRatingsForTitle,
   getStorageBrand,
   getTrackedSeasonStatusView,
   isMovieUnreleased,
@@ -11,6 +12,7 @@ import {
   queueSeriesInitialization,
   queueTrackingInitialization,
   type EpisodeStatusCell,
+  type MediaPlatformRatings,
   type MediaTitle,
   type PreparedMovieTarget,
   type PreparedSeriesTarget,
@@ -81,6 +83,7 @@ export interface TitleHubView {
   posterPath: string | null;
   backdropPath: string | null;
   voteAverage?: number | null;
+  ratings?: MediaPlatformRatings | null;
   genreNames?: string[];
   runtime?: number | null;
   cast?: TmdbCastMember[];
@@ -107,6 +110,7 @@ export interface MovieHubView {
   backdropPath: string | null;
   releaseDate: string | null;
   voteAverage?: number | null;
+  ratings?: MediaPlatformRatings | null;
   genreNames?: string[];
   runtime?: number | null;
   cast?: TmdbCastMember[];
@@ -125,6 +129,8 @@ export interface MovieHubView {
 export type DetailView = TitleHubView | MovieHubView;
 
 const SERIES_TARGET_TTL_MS = 6 * 60 * 60 * 1000;
+const RATINGS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 天
+const RATINGS_MISS_CACHE_TTL_MS = 5 * 60 * 1000; // 无外部评分时 5 分钟后再试
 /** A miss (unknown id, or TMDB timed out) must not be retried on the refresh
  *  that follows the load which just learned it. Short on purpose: a real
  *  outage should not hide season metadata for the success TTL. */
@@ -143,6 +149,52 @@ function getDurableTargetCache(): DurableJsonCache {
     ? new InMemoryJsonCache()
     : new PostgresMediaSearchCache({ connectionString: postgresConnectionString() });
   return durableTargetCache;
+}
+
+async function loadMultiPlatformRatingsWithCache(input: {
+  mediaType: "movie" | "tv";
+  tmdbId: number;
+  title: string;
+  originalTitle?: string | null;
+  year?: number | null;
+  imdbId?: string | null;
+  tmdbVoteAverage?: number | null;
+  genreNames?: readonly string[];
+}): Promise<MediaPlatformRatings | null> {
+  if (process.env.MEDIA_TRACK_SEARCH_PROVIDER !== "tmdb") {
+    return null;
+  }
+  const cacheKey = `ratings-v1:${input.mediaType}:${input.tmdbId}`;
+  let durable: DurableJsonCache | null = null;
+  try {
+    durable = getDurableTargetCache();
+    const cached = await durable.getJson<MediaPlatformRatings>(cacheKey);
+    if (cached) {
+      return cached;
+    }
+  } catch {
+    // 缓存不可用时直接降级尝试实时拉取评分
+  }
+  try {
+    const ratings = await fetchMultiPlatformRatingsForTitle({
+      title: input.title,
+      originalTitle: input.originalTitle ?? null,
+      year: input.year ?? null,
+      mediaType: input.mediaType,
+      imdbId: input.imdbId ?? null,
+      tmdbVoteAverage: input.tmdbVoteAverage ?? null,
+      ...(input.genreNames ? { genreNames: input.genreNames } : {}),
+    });
+    const hasExternal = Boolean(ratings.douban || ratings.imdb || ratings.bangumi);
+    if (durable) {
+      await durable
+        .setJson(cacheKey, ratings, hasExternal ? RATINGS_CACHE_TTL_MS : RATINGS_MISS_CACHE_TTL_MS)
+        .catch(() => {});
+    }
+    return ratings;
+  } catch {
+    return null;
+  }
 }
 
 async function loadTargetWithCache<T>(
@@ -421,11 +473,21 @@ export async function getTitleHubView(tmdbId: number, storageId?: string): Promi
   const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
     (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
   );
+  const ratings = await loadMultiPlatformRatingsWithCache({
+    mediaType: "tv",
+    tmdbId,
+    title: meta.title,
+    originalTitle: meta.originalTitle,
+    year: meta.year,
+    tmdbVoteAverage: meta.voteAverage,
+    genreNames: meta.genreNames,
+  });
 
   return {
     kind: "tv",
     tmdbId,
     ...meta,
+    ...(ratings ? { ratings } : {}),
     aggregate,
     airing,
     seasons,
@@ -508,6 +570,16 @@ export async function getDetailView(
     }
     const reserved = isMovieUnreleased(movieState.title.releaseDate, now);
     const state = acquiring ? "acquiring" : reserved ? "reserved" : obtained ? "acquired" : "missing";
+    const ratings = await loadMultiPlatformRatingsWithCache({
+      mediaType: "movie",
+      tmdbId,
+      title: movieState.title.title,
+      originalTitle: movieState.title.originalTitle,
+      year: movieState.title.year,
+      imdbId: movieTarget?.imdbId ?? null,
+      tmdbVoteAverage: movieTarget?.voteAverage ?? null,
+      genreNames: movieTarget?.genreNames ?? [],
+    });
     return movieHubViewFromTitle(
       movieState.title,
       state,
@@ -515,6 +587,7 @@ export async function getDetailView(
       obtained,
       driveBadges,
       movieTarget,
+      ratings,
     );
   }
 
@@ -527,8 +600,18 @@ export async function getDetailView(
     if (!movieTarget) {
       return null;
     }
+    const ratings = await loadMultiPlatformRatingsWithCache({
+      mediaType: "movie",
+      tmdbId,
+      title: movieTarget.title.title,
+      originalTitle: movieTarget.title.originalTitle,
+      year: movieTarget.title.year,
+      imdbId: movieTarget.imdbId ?? null,
+      tmdbVoteAverage: movieTarget.voteAverage ?? null,
+      genreNames: movieTarget.genreNames ?? [],
+    });
     // Untracked stays untracked even if unreleased — `reserved` means tracked + waiting.
-    return movieHubViewFromTitle(movieTarget.title, "untracked", false, false, undefined, movieTarget);
+    return movieHubViewFromTitle(movieTarget.title, "untracked", false, false, undefined, movieTarget, ratings);
   };
 
   if (typeHint === "movie") {
@@ -552,6 +635,7 @@ function movieHubViewFromTitle(
   obtained: boolean,
   driveBadges?: EpisodeDriveBadge[],
   movieTarget?: PreparedMovieTarget | null,
+  ratings?: MediaPlatformRatings | null,
 ): MovieHubView {
   return {
     kind: "movie",
@@ -564,6 +648,7 @@ function movieHubViewFromTitle(
     backdropPath: title.backdropPath ?? null,
     releaseDate: title.releaseDate ?? null,
     voteAverage: movieTarget?.voteAverage ?? null,
+    ...(ratings ? { ratings } : {}),
     genreNames: movieTarget?.genreNames ?? [],
     runtime: movieTarget?.runtime ?? null,
     cast: movieTarget?.cast ?? [],
