@@ -3,8 +3,26 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "release-notes/**"
+      - "README.md"
+      - "README.en.md"
+      - "LICENSE"
+      - "AGENTS.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "release-notes/**"
+      - "README.md"
+      - "README.en.md"
+      - "LICENSE"
+      - "AGENTS.md"
   workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 jobs:
   build-and-test:
@@ -139,6 +157,7 @@ jobs:
           fi
 
   image-smoke:
+    if: github.event_name == 'pull_request'
     needs: build-and-test
     runs-on: ubuntu-latest
 
@@ -159,9 +178,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v3
       - name: Build the same Dockerfile used by the Fork release
         run: |
-          docker build \
+          docker buildx build \
+            --platform linux/amd64 \
+            --load \
+            --cache-from type=gha,scope=docker-autobuild \
             --build-arg GIT_SHA="${GITHUB_SHA}" \
             --build-arg VERSION=ci \
             -t xunying-ci .

@@ -98,6 +98,7 @@ jobs:
           docker buildx build \
             --platform linux/amd64 \
             --load \
+            --cache-from type=gha,scope=docker-autobuild \
             --build-arg GIT_SHA="${GITHUB_SHA}" \
             --build-arg VERSION="${TAG}" \
             --label "org.opencontainers.image.title=巡影" \

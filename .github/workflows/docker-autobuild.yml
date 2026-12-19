@@ -14,6 +14,16 @@ on:
       - "README.md"
       - "README.en.md"
       - "LICENSE"
+      - "AGENTS.md"
+      - "**/*.test.ts"
+      - "**/*.test.tsx"
+      - "**/*.test.mjs"
+      - "packages/workflow/tests/**"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/fork-image.yml"
+      - ".github/workflows/release-desktop.yml"
+      - "apps/desktop/**"
+      - "workers/**"
   workflow_dispatch:
     inputs:
       image_tag:

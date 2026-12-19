@@ -108,11 +108,22 @@ describe("CI workflow", () => {
 
   it("boots the image against an isolated database with fake adapters and no worker", () => {
     expect(smokeJob).toBeDefined();
+    expect(smokeJob.if).toBe("github.event_name == 'pull_request'");
     expect(smokeRun).toContain("MEDIA_TRACK_REHEARSAL=1");
     expect(smokeRun).toContain("MEDIA_TRACK_INPROCESS_WORKER=0");
     expect(smokeRun).toContain("MEDIA_TRACK_STORAGE_ADAPTER=fake");
     expect(smokeRun).toContain("MEDIA_TRACK_WORKFLOW_ADAPTER=fake");
     expect(smokeRun).toContain("/api/health");
+  });
+
+  it("cancels superseded runs and ignores pure documentation changes", () => {
+    const concurrency = obj(ci.concurrency);
+    const on = obj(ci.on);
+    const pushIgnore = arr(obj(on.push)["paths-ignore"]);
+    const prIgnore = arr(obj(on.pull_request)["paths-ignore"]);
+    expect(text(concurrency.group)).toContain("ci-");
+    expect(pushIgnore).toContain("docs/**");
+    expect(prIgnore).toContain("docs/**");
   });
 });
 
@@ -243,6 +254,11 @@ describe("Auto build Docker image workflow", () => {
     expect(metaRun).toContain('PRIMARY_TAG="edge"');
     expect(metaRun).toContain('if [ "$EVENT" = "push" ] || [ "$INPUT_PUSH_LATEST" = "true" ]; then');
     expect(metaRun).toContain('PUSH_LATEST="true"');
+    const pathsIgnore = arr(push["paths-ignore"]);
+    expect(pathsIgnore).toEqual(
+      expect.arrayContaining(["**/*.test.ts", "packages/workflow/tests/**", ".github/workflows/ci.yml"]),
+    );
+    expect(pathsIgnore).not.toContain("scripts/**");
   });
 
   it("builds linux/amd64 once, smoke-tests /api/health, /login and / gate, then pushes same image ID to GHCR", () => {
