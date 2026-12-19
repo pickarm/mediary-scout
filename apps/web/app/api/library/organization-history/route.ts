@@ -1,6 +1,7 @@
 import type { NextRequest } from "next/server";
 import {
   DEFAULT_MAX_CONSECUTIVE_FAILURES,
+  emitLibraryTaskLog,
   OrganizationAuthorizationError,
   type OrganizationHistoryStatusFilter,
 } from "@media-track/workflow/library";
@@ -115,6 +116,13 @@ export async function POST(request: NextRequest): Promise<Response> {
       }
     }
     if (retriedPlans > 0) {
+      emitLibraryTaskLog({
+        accountId: service.scope.accountId,
+        connectedStorageId: service.scope.connectedStorageId,
+        stage: "organize",
+        level: "info",
+        message: `已重新提交 ${retriedPlans} 个失败整理清单，开始重试…`,
+      });
       wakeLibraryOrganizationWorker();
     }
     return Response.json({ retriedPlans, skippedStalePlans, accepted: retriedPlans > 0 });

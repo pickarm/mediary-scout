@@ -27,12 +27,14 @@ export function LibraryPendingConfirmations({
   refreshTrigger = 0,
   onConfirmed,
   onCountsChange,
+  onAiRetryStarted,
 }: {
   storageId: string | null;
   frozen: boolean;
   refreshTrigger?: number;
   onConfirmed?: () => void;
   onCountsChange?: (pendingTotal: number) => void;
+  onAiRetryStarted?: () => void;
 }) {
   const [filter, setFilter] = useState<PendingFilter>("pending");
   const [page, setPage] = useState<PendingConfirmationPage | null>(null);
@@ -142,6 +144,7 @@ export function LibraryPendingConfirmations({
         return;
       }
       setNotice(`已提交 ${result.resetFiles} 个文件交由规则与 AI 重新识别，正在后台处理并自动刷新…`);
+      onAiRetryStarted?.();
       if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
 
       let attempts = 0;

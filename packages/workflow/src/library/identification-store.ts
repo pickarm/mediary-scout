@@ -709,6 +709,23 @@ export class PostgresIdentificationStore {
     });
   }
 
+  async getTaskProgressCounts(scope: ScanScope, taskId: string): Promise<{ totalFiles: number; doneFiles: number }> {
+    await this.ensureSchema();
+    const [totalRes, doneRes] = await Promise.all([
+      this.pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM library_scan_task_files WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 AND is_directory=false",
+        [scope.accountId, scope.connectedStorageId, taskId],
+      ),
+      this.pool.query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM library_scan_identifications WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3",
+        [scope.accountId, scope.connectedStorageId, taskId],
+      ),
+    ]);
+    const totalFiles = Number(totalRes.rows[0]?.count ?? 0);
+    const doneFiles = Number(doneRes.rows[0]?.count ?? 0);
+    return { totalFiles: Math.max(totalFiles, doneFiles), doneFiles };
+  }
+
   async getSummary(scope: ScanScope, taskId: string): Promise<{ job: IdentificationJob | null; total: number; confirmed: number; pending: number; ignored: number; failed: number; imported: number; reused: number }> {
     await this.ensureSchema();
     const job = await this.withTransaction((client) => this.selectJob(client, scope, taskId));

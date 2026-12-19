@@ -1,4 +1,5 @@
 import {
+  emitLibraryTaskLog,
   LibraryAutoOrganizationScheduler,
   PostgresOrganizationStore,
   PostgresAutoOrganizationStore,
@@ -39,7 +40,18 @@ export class LibraryAutoOrganizationExecutionPort implements AutoOrganizationExe
 
   async requestExecution(scope: OrganizationScope, taskId: string, operationKey: string, now: string, authorization: { batchId: string; leaseId: string }): Promise<boolean> {
     const service = await getLibraryOrganizationService(scope.accountId, scope.connectedStorageId);
-    return service.store.requestExecution(service.scope, taskId, operationKey, now, { autoOrganization: authorization });
+    const accepted = await service.store.requestExecution(service.scope, taskId, operationKey, now, { autoOrganization: authorization });
+    if (accepted) {
+      emitLibraryTaskLog({
+        accountId: service.scope.accountId,
+        connectedStorageId: service.scope.connectedStorageId,
+        stage: "organize",
+        level: "info",
+        taskId,
+        message: "自动整理：已生成归档计划并加入并发整理队列。",
+      });
+    }
+    return accepted;
   }
 }
 

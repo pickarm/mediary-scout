@@ -5,6 +5,7 @@ import { ExistingMediaImportHookError, LibraryImportConflictError, LibraryStorag
 import type { ScanConfiguration, ScanScope, ScanTask } from "./scanner.js";
 import { PostgresScanStore } from "./scan-store.js";
 import { PostgresOrganizedIndexStore } from "./organized-index-store.js";
+import { emitLibraryTaskLog, updateLibraryLiveActivity } from "./task-execution-log.js";
 import {
   identifyScanFile,
   inspectFilenameForReuse,
@@ -132,11 +133,21 @@ export class IdentificationService {
       const files = await this.identificationStore.listNextUnidentifiedFiles(scope, taskId, after, IDENTIFICATION_BATCH_SIZE + 1);
       const batch = files.slice(0, IDENTIFICATION_BATCH_SIZE);
       if (batch.length > 0) await this.library.ensureSchema();
+      const progressBase = await this.identificationStore.getTaskProgressCounts(scope, taskId)
+        .catch(() => ({ totalFiles: batch.length, doneFiles: 0 }));
+      let processedInBatch = 0;
       const reusableBindings = await this.identificationStore.listReusableBindings(scope, batch.map((file) => file.fileId));
       const records = await mapConcurrent(batch, NETWORK_CONCURRENCY, async (file) => {
         try {
           const current = await this.scans.getTask(scope, taskId);
           if (!current || current.status === "cancelled") return null;
+          updateLibraryLiveActivity(scope, {
+            stage: "identify",
+            activeFile: file.name,
+            actionText: `正在识别：${file.name}`,
+            done: progressBase.doneFiles + processedInBatch,
+            total: Math.max(progressBase.totalFiles, progressBase.doneFiles + processedInBatch),
+          });
           const ancestors = await this.identificationStore.listAncestors(scope, taskId, file.parentDirectoryId);
           const directoryMap = new Map(ancestors.map((directory) => [directory.directoryId, directory]));
           const orderedAncestors = [...directoryMap.values()];
@@ -233,10 +244,81 @@ export class IdentificationService {
         if (!saved && !(record.status === "confirmed" && record.importStatus === "imported")) return;
         if (cancelled) continue;
         if (!(await this.identificationStore.advanceJob(scope, taskId, leaseId, file.fileId, this.now()))) return;
+        processedInBatch += 1;
+        const doneNow = progressBase.doneFiles + processedInBatch;
+        const totalNow = Math.max(progressBase.totalFiles, doneNow);
+        const progress = { done: doneNow, total: totalNow };
+        if (record.status === "confirmed") {
+          const reusedEvidence = record.evidence.some((entry) => isEvidenceKind(entry, "library_reuse"));
+          const aiEvidence = record.evidence.some((entry) => isEvidenceKind(entry, "ai_confirmed") || isEvidenceKind(entry, "ai_episode_hint"));
+          const matchedTitle = "result" in prepared && prepared.result.title
+            ? `${prepared.result.title.title}${prepared.result.title.year ? ` (${prepared.result.title.year})` : ""}`
+            : record.tmdbId ? `TMDB ${record.tmdbId}` : "已匹配作品";
+          const epText = record.mediaType !== "movie" && record.episodeCodes.length > 0 ? ` ${record.episodeCodes.join("/")}` : "";
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "identify",
+            level: reusedEvidence ? "info" : "success",
+            taskId,
+            fileName: file.name,
+            progress,
+            message: reusedEvidence
+              ? `复用入库身份：${file.name} → ${matchedTitle}${epText}`
+              : `${aiEvidence ? "[AI] " : ""}识别成功：${file.name} → ${matchedTitle}${epText}`,
+          });
+        } else if (record.status === "ignored") {
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "identify",
+            level: "info",
+            taskId,
+            fileName: file.name,
+            progress,
+            message: `已忽略：${file.name}（${record.reason}）`,
+          });
+        } else if (record.status === "pending") {
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "identify",
+            level: "warn",
+            taskId,
+            fileName: file.name,
+            progress,
+            message: `待手动确认：${file.name}（${record.reason}）`,
+          });
+        } else {
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "identify",
+            level: "error",
+            taskId,
+            fileName: file.name,
+            progress,
+            message: `识别异常：${file.name}（${record.reason}）`,
+          });
+        }
       }
       if (cancelled) { await this.identificationStore.finishJob(scope, taskId, leaseId, "cancelled", this.now()); return; }
       const more = files.length > IDENTIFICATION_BATCH_SIZE;
       await this.identificationStore.finishJob(scope, taskId, leaseId, more ? "pending" : "completed", this.now());
+      if (!more) {
+        const finalDone = progressBase.doneFiles + processedInBatch;
+        const finalTotal = Math.max(progressBase.totalFiles, finalDone);
+        emitLibraryTaskLog({
+          accountId: scope.accountId,
+          connectedStorageId: scope.connectedStorageId,
+          stage: "identify",
+          level: "success",
+          taskId,
+          actionText: null,
+          progress: { done: finalDone, total: finalTotal },
+          message: `文件识别已完成（共处理 ${finalDone} / ${finalTotal} 个文件）`,
+        });
+      }
     } catch (error) {
       const message = error instanceof Error && error.message.startsWith("识别") ? error.message : "识别服务暂不可用，可稍后重试";
       await this.identificationStore.finishJob(scope, taskId, leaseId, "failed", this.now(), message);
@@ -421,6 +503,10 @@ export async function listIdentificationResults(input: {
   const trackingById = new Map(tracking.map((fact) => [fact.fileId, { trackedSeasonId: fact.trackedSeasonId, autoAcquire: fact.autoAcquire }]));
   const items = page.map((row) => ({ ...row, file: factById.get(row.fileId) ?? null, tracking: trackingById.get(row.fileId) ?? null }));
   return { summary, items, nextCursor: hasMore && page.length ? page[page.length - 1]!.fileId : null, hasMore };
+}
+
+function isEvidenceKind(entry: unknown, kind: string): boolean {
+  return Boolean(entry && typeof entry === "object" && "kind" in entry && (entry as { kind?: unknown }).kind === kind);
 }
 
 function boundedEnv(name: string, fallback: number, min: number, max: number): number {

@@ -18,6 +18,7 @@ import {
   matchesVideoCompanionSubtitle,
 } from "./media-quality-policy.js";
 import { PostgresOrganizationStore, type OrganizationStore } from "./organization-store.js";
+import { emitLibraryTaskLog, updateLibraryLiveActivity } from "./task-execution-log.js";
 
 export interface OrganizationScope { accountId: string; connectedStorageId: string; }
 export interface OrganizationDirectoryFact { directoryId: string; parentDirectoryId: string | null; name: string; }
@@ -244,6 +245,8 @@ export class LibraryOrganizer {
     const dirInFlight = new Map<string, { name: string; promise: Promise<string> }>();
     try {
       plan = (await this.options.store.get(scope, taskId, operationKey))!;
+      const totalOps = plan.operations.length;
+      let completedOps = plan.operations.filter((item) => item.status === "verified" || item.status === "failed").length;
       const pending: OrganizationOperation[] = [];
       for (const original of plan.operations) {
         if (original.status === "verified") {
@@ -266,6 +269,13 @@ export class LibraryOrganizer {
         }
         const operation: OrganizationOperation = { ...original, status: "running", error: null };
         await this.persist(scope, taskId, operationKey, leaseId, operation);
+        updateLibraryLiveActivity(scope, {
+          stage: "organize",
+          activeFile: original.originalName,
+          actionText: `正在整理：${original.originalName} → ${original.targetRelativePath}`,
+          done: completedOps,
+          total: totalOps,
+        });
         try {
           const target = await this.ensureTarget(operation, dirInFlight);
           operation.targetParentId = target.parentId;
@@ -273,10 +283,31 @@ export class LibraryOrganizer {
           const collision = targetListing.find((item) => item.name.toLocaleLowerCase("en-US") === operation.targetName.toLocaleLowerCase("en-US") && item.fileId !== operation.fileId);
           if (collision) {
             const handled = await this.handleSameNameCollision(operation, collision, target.parentId, targetListing);
-            if (handled.kind === "keep_existing") {
+            if (handled.kind === "overwritten") {
+              emitLibraryTaskLog({
+                accountId: scope.accountId,
+                connectedStorageId: scope.connectedStorageId,
+                stage: "organize",
+                level: "info",
+                taskId,
+                fileName: operation.originalName,
+                message: `同名择优覆盖：${operation.originalName} 已替换较小旧文件`,
+              });
+            } else if (handled.kind === "keep_existing") {
               operation.status = "failed";
               operation.error = handled.reason;
               await this.persist(scope, taskId, operationKey, leaseId, operation);
+              completedOps += 1;
+              emitLibraryTaskLog({
+                accountId: scope.accountId,
+                connectedStorageId: scope.connectedStorageId,
+                stage: "organize",
+                level: "warn",
+                taskId,
+                fileName: operation.originalName,
+                progress: { done: completedOps, total: totalOps },
+                message: `跳过覆盖：${operation.originalName}（${handled.reason}）`,
+              });
               processed += 1;
               return;
             }
@@ -287,8 +318,20 @@ export class LibraryOrganizer {
           operation.status = "verified";
           operation.error = null;
           await this.persist(scope, taskId, operationKey, leaseId, operation);
+          completedOps += 1;
           consecutiveFailures = 0;
           locations.push({ fileId: operation.fileId, parentId: result.parentId, name: result.name });
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "organize",
+            level: "success",
+            taskId,
+            fileName: operation.originalName,
+            detail: operation.targetRelativePath,
+            progress: { done: completedOps, total: totalOps },
+            message: `整理完成：${operation.originalName} → ${operation.targetRelativePath}`,
+          });
         } catch (error) {
           if (error instanceof OrganizationConflictError && error.message.includes("整理租约已失效")) {
             leaseLost = true;
@@ -298,8 +341,20 @@ export class LibraryOrganizer {
           operation.status = "failed";
           operation.error = message;
           await this.persist(scope, taskId, operationKey, leaseId, operation);
+          completedOps += 1;
           consecutiveFailures += 1;
           lastFailureError = message;
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "organize",
+            level: "error",
+            taskId,
+            fileName: operation.originalName,
+            detail: message,
+            progress: { done: completedOps, total: totalOps },
+            message: `整理失败：${operation.originalName}（${message}）`,
+          });
           if (consecutiveFailures >= maxConsecutiveFailures) {
             tripped = true;
           }
@@ -337,6 +392,29 @@ export class LibraryOrganizer {
             lastError: lastFailureError,
           }
         : undefined;
+      if (tripped) {
+        emitLibraryTaskLog({
+          accountId: scope.accountId,
+          connectedStorageId: scope.connectedStorageId,
+          stage: "organize",
+          level: "error",
+          taskId,
+          actionText: null,
+          progress: { done: completedOps, total: totalOps },
+          message: `触发熔断保护：连续失败 ${consecutiveFailures} 项，已暂停剩余 ${remainingPlanned} 项`,
+        });
+      } else if (taskStatus === "completed") {
+        emitLibraryTaskLog({
+          accountId: scope.accountId,
+          connectedStorageId: scope.connectedStorageId,
+          stage: "organize",
+          level: "success",
+          taskId,
+          actionText: null,
+          progress: { done: totalOps, total: totalOps },
+          message: `整理批次全部完成（共 ${totalOps} 项已归档核验）`,
+        });
+      }
       return {
         plan: finalPlan,
         verifiedLocations: locations,

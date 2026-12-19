@@ -7,6 +7,7 @@ import { LibraryMissingEpisodes } from "./library-missing-episodes";
 import { LibraryQualityDuplicates } from "./library-quality-duplicates";
 import { LibraryOrganizationHistory } from "./library-organization-history";
 import { LibraryOrganizedDriftPanel } from "./library-organized-drift-panel";
+import { LibraryTaskExecutionPanel } from "./library-task-execution-panel";
 import type { SafeLibraryStorage } from "./library-scan-client";
 import type { NamingTemplateKind } from "@media-track/workflow/library";
 import styles from "./library-management.module.css";
@@ -35,6 +36,8 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
   const [missingRefreshTrigger, setMissingRefreshTrigger] = useState(0);
   const [duplicatesRefreshTrigger, setDuplicatesRefreshTrigger] = useState(0);
   const [hasActiveWork, setHasActiveWork] = useState(false);
+  const [executionActive, setExecutionActive] = useState(false);
+  const [executionFocusTrigger, setExecutionFocusTrigger] = useState(0);
   const [pendingConfirmCount, setPendingConfirmCount] = useState(0);
   const [duplicateCount, setDuplicateCount] = useState(0);
 
@@ -42,6 +45,7 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
     setSelectedStorageId((current) => {
       if (current === id) return current;
       setHasActiveWork(false);
+      setExecutionActive(false);
       setPendingConfirmCount(0);
       setDuplicateCount(0);
       return id;
@@ -52,6 +56,7 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
     setSelection((current) => {
       if (current.storageId !== next.storageId) {
         setHasActiveWork(false);
+        setExecutionActive(false);
         setPendingConfirmCount(0);
         setDuplicateCount(0);
       }
@@ -61,16 +66,27 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
 
   const onScanStarted = useCallback(() => {
     setHistoryRefreshTrigger((count) => count + 1);
+    setExecutionFocusTrigger((count) => count + 1);
   }, []);
 
   const onStopWork = useCallback(() => {
     setHasActiveWork(false);
+    setExecutionActive(false);
     setHistoryRefreshTrigger((count) => count + 1);
   }, []);
 
   const onActiveSummaryChange = useCallback((summary: { hasActiveWork: boolean; pendingConfirmCount: number }) => {
     setHasActiveWork(summary.hasActiveWork);
     setPendingConfirmCount(summary.pendingConfirmCount);
+  }, []);
+
+  const onExecutionFinished = useCallback(() => {
+    setHistoryRefreshTrigger((count) => count + 1);
+    setConfirmRefreshTrigger((count) => count + 1);
+  }, []);
+
+  const onAiRetryStarted = useCallback(() => {
+    setExecutionFocusTrigger((count) => count + 1);
   }, []);
 
   const onManualConfirmed = useCallback(() => {
@@ -131,6 +147,17 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
         </header>
       )}
 
+      {storages.length > 0 && (activeTab === "organize" || activeTab === "confirm" || executionActive) && (
+        <LibraryTaskExecutionPanel
+          storageId={activeStorageId}
+          frozen={frozen}
+          focusTrigger={executionFocusTrigger}
+          onActiveChange={setExecutionActive}
+          onTaskFinished={onExecutionFinished}
+          onStopWork={onStopWork}
+        />
+      )}
+
       <div className={activeTab === "organize" ? undefined : styles.hiddenPanel}>
         <LibraryScanSettings
           storages={storages}
@@ -139,7 +166,7 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
           activeTab={activeTab}
           controlledStorageId={activeStorageId}
           hideStoragePills
-          hasActiveWork={hasActiveWork}
+          hasActiveWork={hasActiveWork || executionActive}
           onStopWork={onStopWork}
           onSwitchTab={setActiveTab}
           onScanStarted={onScanStarted}
@@ -175,6 +202,7 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
           refreshTrigger={confirmRefreshTrigger}
           onConfirmed={onManualConfirmed}
           onCountsChange={setPendingConfirmCount}
+          onAiRetryStarted={onAiRetryStarted}
         />
       )}
 

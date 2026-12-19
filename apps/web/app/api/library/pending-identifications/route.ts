@@ -1,5 +1,5 @@
 import type { NextRequest } from "next/server";
-import type { PendingConfirmationFilter } from "@media-track/workflow/library";
+import { emitLibraryTaskLog, type PendingConfirmationFilter } from "@media-track/workflow/library";
 import { apiErrorResponse, decodeCursor, encodeCursor, LibraryApiError, libraryAccount, parseLimit, readJson, requireString } from "../../../../lib/library-api";
 import {
   drainLibraryIdentifications,
@@ -62,6 +62,13 @@ export async function POST(request: NextRequest): Promise<Response> {
     const service = await getLibraryIdentificationService(scope);
     const reset = await service.identificationStore.requeuePendingWithAi(scope, new Date().toISOString(), fileIds);
     if (reset.resetFiles > 0) {
+      emitLibraryTaskLog({
+        accountId: scope.accountId,
+        connectedStorageId: scope.connectedStorageId,
+        stage: "identify",
+        level: "info",
+        message: `已提交 ${reset.resetFiles} 个待确认文件重新识别（规则 + AI）…`,
+      });
       void drainLibraryIdentifications(scope, 10).catch(() => undefined);
     }
     return Response.json({ ...reset, accepted: reset.resetFiles > 0 }, { status: 202 });

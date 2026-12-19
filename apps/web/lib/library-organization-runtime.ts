@@ -5,6 +5,7 @@ import {
   buildOrganizationPlan,
   createStorageOrganizationStorage,
   DEFAULT_MAX_CONSECUTIVE_FAILURES,
+  emitLibraryTaskLog,
   getGuangYaWriteCoordinator,
   LibraryOrganizer,
   OrganizationAuthorizationError,
@@ -721,6 +722,16 @@ export async function stopLibraryOrganizationForStorage(
   const stoppedIdentificationJobs = identificationResult.rowCount ?? 0;
   const stopped =
     stoppedPlans + stoppedScanTasks + stoppedIdentificationJobs + stoppedAutoTasks + resetRunningOperations > 0;
+  if (stopped) {
+    emitLibraryTaskLog({
+      accountId,
+      connectedStorageId,
+      stage: "system",
+      level: "warn",
+      actionText: null,
+      message: "已手动停止当前网盘的扫描、识别与整理任务。",
+    });
+  }
   if (stopped && !poolOverride) {
     const taskIds = new Set<string>([
       ...activePlans.map((plan) => plan.taskId),

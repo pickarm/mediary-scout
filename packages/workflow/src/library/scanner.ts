@@ -1,6 +1,7 @@
 import type { GuangYaClient, GuangYaItem } from "../guangya-client.js";
 import type { Pool } from "pg";
 import { PostgresScanStore } from "./scan-store.js";
+import { emitLibraryTaskLog, updateLibraryLiveActivity } from "./task-execution-log.js";
 
 export type ScanMediaKind = "movie" | "tv" | "mixed";
 export type ScanTaskStatus = "queued" | "running" | "paused" | "cancelling" | "cancelled" | "completed" | "partial" | "failed";
@@ -226,7 +227,17 @@ export class LibraryScanner {
     const leaseId = globalThis.crypto.randomUUID();
     const now = this.now();
     const leaseExpiresAt = new Date(Date.parse(now) + this.leaseDurationMs).toISOString();
-    if (await this.store.claimTask(scope, taskId, leaseId, now, leaseExpiresAt)) this.launch(scope, taskId, leaseId);
+    if (await this.store.claimTask(scope, taskId, leaseId, now, leaseExpiresAt)) {
+      emitLibraryTaskLog({
+        accountId: scope.accountId,
+        connectedStorageId: scope.connectedStorageId,
+        stage: "scan",
+        level: "info",
+        taskId,
+        message: "开始扫描网盘目录…",
+      });
+      this.launch(scope, taskId, leaseId);
+    }
   }
 
   private launch(scope: ScanScope, taskId: string, leaseId: string): void {
@@ -250,6 +261,17 @@ export class LibraryScanner {
           ? "completed"
           : task.directoriesDone === 0 && task.filesDiscovered === 0 ? "failed" : "partial";
         await this.store.finishTask({ scope, taskId, leaseId, status: finalStatus as "completed" | "partial" | "failed", now: this.now() });
+        const statusLabel = finalStatus === "completed" ? "已完成" : finalStatus === "partial" ? "部分完成" : "失败";
+        emitLibraryTaskLog({
+          accountId: scope.accountId,
+          connectedStorageId: scope.connectedStorageId,
+          stage: "scan",
+          level: finalStatus === "completed" ? "success" : "warn",
+          taskId,
+          actionText: null,
+          progress: { done: task.directoriesDone, total: Math.max(task.directoriesDiscovered, task.directoriesDone, 1) },
+          message: `目录扫描结束（${statusLabel}）：共扫描 ${task.directoriesDone} 个目录，发现 ${task.filesDiscovered} 个文件`,
+        });
         return;
       }
       await Promise.all(pending.map(async (directory) => {
@@ -266,6 +288,13 @@ export class LibraryScanner {
           return;
         }
         try {
+          updateLibraryLiveActivity(scope, {
+            stage: "scan",
+            activeFile: directory.path,
+            actionText: `正在扫描目录：${directory.path}（第 ${directory.nextPage + 1} 页）`,
+            done: task.directoriesDone,
+            total: Math.max(task.directoriesDiscovered, 1),
+          });
           const page = await this.reader.listPage({
             directoryId: directory.directoryId,
             directoryPath: directory.path,
@@ -281,6 +310,7 @@ export class LibraryScanner {
             nextPage: 0,
             status: "pending" as const,
           }));
+          const fileCount = page.items.filter((fact) => !fact.isDirectory).length;
           await this.store.commitPage({
             scope,
             taskId,
@@ -292,11 +322,34 @@ export class LibraryScanner {
             nextCursor: page.nextCursor ?? null,
             now: this.now(),
           });
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "scan",
+            level: "success",
+            taskId,
+            fileName: directory.path,
+            progress: {
+              done: task.directoriesDone + (page.nextPage === null ? 1 : 0),
+              total: Math.max(task.directoriesDiscovered + children.length, 1),
+            },
+            message: `已扫描目录 ${directory.path}（第 ${directory.nextPage + 1} 页）：发现 ${fileCount} 个文件、${children.length} 个子目录`,
+          });
         } catch (error) {
           const currentTask = await this.requireTask(scope, taskId);
           if (currentTask.status !== "running") return;
           const message = safeError(error);
           await this.store.failPage({ scope, taskId, leaseId, directoryId: directory.directoryId, page: directory.nextPage, message, now: this.now() });
+          emitLibraryTaskLog({
+            accountId: scope.accountId,
+            connectedStorageId: scope.connectedStorageId,
+            stage: "scan",
+            level: "error",
+            taskId,
+            fileName: directory.path,
+            detail: message,
+            message: `目录扫描失败 ${directory.path}：${message}`,
+          });
         }
       }));
     }

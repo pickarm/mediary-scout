@@ -21,3 +21,4 @@ export * from "./acquisition-naming.js";
 export * from "./storage-adapter.js";
 export * from "./media-quality-policy.js";
 export * from "./duplicate-quality-detector.js";
+export * from "./task-execution-log.js";
