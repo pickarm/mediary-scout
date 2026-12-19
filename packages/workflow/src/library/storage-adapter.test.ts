@@ -118,8 +118,8 @@ describe("storage directory adapter", () => {
     const storage = createStorageOrganizationStorage(executor);
 
     await expect(storage.list("root")).resolves.toEqual([
-      { fileId: "folder", parentId: "root", name: "Folder", isDirectory: true },
-      { fileId: "file-a", parentId: "root", name: "Old.mkv", isDirectory: false },
+      { fileId: "folder", parentId: "root", name: "Folder", isDirectory: true, sizeBytes: null },
+      { fileId: "file-a", parentId: "root", name: "Old.mkv", isDirectory: false, sizeBytes: 10 },
     ]);
     expect(listDirectoryPage).toHaveBeenNthCalledWith(2, {
       directoryId: "root",
@@ -132,6 +132,7 @@ describe("storage directory adapter", () => {
       parentId: "root",
       name: "Old.mkv",
       isDirectory: false,
+      sizeBytes: 10,
     });
     await storage.rename("file-a", "New.mkv");
     await storage.move("file-a", "folder");
@@ -192,14 +193,15 @@ describe("storage directory adapter", () => {
     } as unknown as StorageExecutor);
 
     await expect(storage.list("src")).resolves.toEqual([
-      { fileId: "file-dup", parentId: "src", name: "Ep01.mkv", isDirectory: false },
-      { fileId: "file-cross", parentId: "src", name: "Cross.mkv", isDirectory: false },
+      { fileId: "file-dup", parentId: "src", name: "Ep01.mkv", isDirectory: false, sizeBytes: 10 },
+      { fileId: "file-cross", parentId: "src", name: "Cross.mkv", isDirectory: false, sizeBytes: 20 },
     ]);
     await expect(storage.read("file-dup", ["src", "dst"])).resolves.toEqual({
       fileId: "file-dup",
       parentId: "src",
       name: "Ep01.mkv",
       isDirectory: false,
+      sizeBytes: 10,
     });
     await expect(storage.read("file-cross", ["src", "dst"])).rejects.toThrow(
       "按已知父目录回读到重复provider ID，无法确定文件位置",
