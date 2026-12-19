@@ -94,6 +94,8 @@ export class MultiDriveStorageV2 implements StorageV2 {
   private readonly resolveCandidate: (candidateId: string) => MultiDriveCandidateInfo | undefined;
   private readonly fileToDrive = new Map<string, string>();
   private readonly dirToDrive = new Map<string, { storageId: string; realDirId: string }>();
+  private readonly discoveredSeasonDirs = new Set<number>();
+  private discoveredMovieDirs = false;
   private lastTouchedStorageId: string | null = null;
 
   constructor(options: MultiDriveStorageV2Options) {
@@ -134,6 +136,75 @@ export class MultiDriveStorageV2 implements StorageV2 {
   /** Ordered drive contexts in this coordinator. */
   drives(): readonly AcquisitionDriveContext[] {
     return this.orderedDrives;
+  }
+
+  /** Lightweight drive summary including over-quota status for multi-drive fallback decisions. */
+  driveSummaries(): ReadonlyArray<{
+    storageId: string;
+    label: string;
+    provider: string;
+    overQuota: boolean;
+  }> {
+    return this.orderedDrives.map((drive) => {
+      const summary = drive.space ? formatDriveSpaceSummary(drive.space) : null;
+      const overQuota = Boolean(
+        summary && (summary.overQuota || (summary.remainingBytes !== null && summary.remainingBytes <= 0)),
+      );
+      return {
+        storageId: drive.storageId,
+        label: drive.label,
+        provider: drive.provider,
+        overQuota,
+      };
+    });
+  }
+
+  /** Best-effort target drive metadata for a candidate without throwing on out-of-space. */
+  driveInfoForCandidate(
+    candidateId: string,
+    explicitStorageId?: string,
+    excludeStorageIds?: ReadonlySet<string>,
+  ): { storageId: string; label: string; provider: string } | undefined {
+    const info = this.resolveCandidate(candidateId);
+    const url = info?.url ?? "";
+    const channel = brandOfUrl(url);
+    const requiredProvider = channel ? storageProviderForResourceType(channel) : null;
+
+    if (explicitStorageId) {
+      const explicit = this.states.get(explicitStorageId);
+      if (!explicit) return undefined;
+      return {
+        storageId: explicit.drive.storageId,
+        label: explicit.drive.label,
+        provider: explicit.drive.provider,
+      };
+    }
+
+    const compatible = this.orderedDrives
+      .map((d) => this.states.get(d.storageId)!)
+      .filter((s) => {
+        if (requiredProvider) return s.drive.provider === requiredProvider;
+        if (channel === "magnet") return MAGNET_CAPABLE_PROVIDERS.has(s.drive.provider);
+        return true;
+      });
+    if (compatible.length === 0) return undefined;
+
+    const unblocked = excludeStorageIds
+      ? compatible.filter((s) => !excludeStorageIds.has(s.drive.storageId))
+      : compatible;
+    const pool = unblocked.length > 0 ? unblocked : compatible;
+    const withSpace = pool.filter((s) => this.hasEnoughSpace(s.drive, info?.sizeBytes));
+    const chosen =
+      (withSpace.length > 0
+        ? (this.primaryStorageId
+            ? withSpace.find((s) => s.drive.storageId === this.primaryStorageId)
+            : undefined) ?? withSpace[0]
+        : pool[0])!;
+    return {
+      storageId: chosen.drive.storageId,
+      label: chosen.drive.label,
+      provider: chosen.drive.provider,
+    };
   }
 
   /** Which drive a file ID belongs to (populated on transfer and listTree). */
@@ -212,7 +283,11 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   /** Select the target drive for a candidate (and enforce the hard space gate). */
-  resolveDriveForCandidate(candidateId: string, explicitStorageId?: string): DriveRuntimeState {
+  resolveDriveForCandidate(
+    candidateId: string,
+    explicitStorageId?: string,
+    excludeStorageIds?: ReadonlySet<string>,
+  ): DriveRuntimeState {
     const info = this.resolveCandidate(candidateId);
     const url = info?.url ?? "";
     const channel = brandOfUrl(url);
@@ -253,7 +328,18 @@ export class MultiDriveStorageV2 implements StorageV2 {
       );
     }
 
-    const withSpace = compatible.filter((s) => this.hasEnoughSpace(s.drive, info?.sizeBytes));
+    const unblocked =
+      excludeStorageIds && excludeStorageIds.size > 0
+        ? compatible.filter((s) => !excludeStorageIds.has(s.drive.storageId))
+        : compatible;
+    if (unblocked.length === 0) {
+      const names = compatible.map((s) => s.drive.label).join("、");
+      throw new Error(
+        `SANDBOX_DRIVE_OUT_OF_SPACE: 候选 ${candidateId} 兼容网盘（${names}）均已受阻或空间不足，请改用其他可用网盘候选。`,
+      );
+    }
+
+    const withSpace = unblocked.filter((s) => this.hasEnoughSpace(s.drive, info?.sizeBytes));
     if (withSpace.length > 0) {
       const primary = this.primaryStorageId
         ? withSpace.find((s) => s.drive.storageId === this.primaryStorageId)
@@ -261,8 +347,8 @@ export class MultiDriveStorageV2 implements StorageV2 {
       return primary ?? withSpace[0]!;
     }
 
-    this.assertDriveHasSpace(compatible[0]!.drive, candidateId, info?.sizeBytes);
-    return compatible[0]!;
+    this.assertDriveHasSpace(unblocked[0]!.drive, candidateId, info?.sizeBytes);
+    return unblocked[0]!;
   }
 
   private hasEnoughSpace(drive: AcquisitionDriveContext, requiredBytes?: number): boolean {
@@ -498,8 +584,17 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   candidateLinkKind(candidateId: string): "share" | "magnet" | "unknown" {
-    const first = this.orderedDrives[0]!;
-    return this.states.get(first.storageId)!.adapter.candidateLinkKind(candidateId);
+    const url = this.resolveCandidate(candidateId)?.url ?? "";
+    if (url) {
+      const channel = brandOfUrl(url);
+      if (channel === "magnet") return "magnet";
+      if (channel !== null) return "share";
+    }
+    for (const drive of this.orderedDrives) {
+      const kind = this.states.get(drive.storageId)!.adapter.candidateLinkKind(candidateId);
+      if (kind !== "unknown") return kind;
+    }
+    return "unknown";
   }
 
   async createDirectory(input: { name: string; parentId: string }): Promise<string> {
@@ -518,8 +613,13 @@ export class MultiDriveStorageV2 implements StorageV2 {
     candidateId: string;
     intoDirectoryId: string;
     storageId?: string;
+    excludeStorageIds?: ReadonlySet<string>;
   }): Promise<TransferAttemptResult> {
-    const state = this.resolveDriveForCandidate(input.candidateId, input.storageId);
+    const state = this.resolveDriveForCandidate(
+      input.candidateId,
+      input.storageId,
+      input.excludeStorageIds,
+    );
     const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, state);
     this.lastTouchedStorageId = state.drive.storageId;
     const result = await state.adapter.transferCandidate({
@@ -564,21 +664,22 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
   async listTree(input: { directoryId: string; maxDepth?: number }): Promise<SimTreeFile[]> {
     if (input.directoryId === MULTI_DRIVE_MOVIE_HANDLE) {
-      let activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
-      if (activeStates.length === 0) {
-        const discovered = await Promise.all(
-          this.orderedDrives.map(async (drive) => {
-            const state = this.states.get(drive.storageId)!;
+      if (!this.discoveredMovieDirs) {
+        const missingStates = this.orderedDrives
+          .map((drive) => this.states.get(drive.storageId)!)
+          .filter((s) => s.movieDirectoryId === undefined);
+        await Promise.all(
+          missingStates.map(async (state) => {
             try {
-              const found = await this.findExistingMovieDirReadOnly(state);
-              return found ? state : null;
+              await this.findExistingMovieDirReadOnly(state);
             } catch {
-              return null;
+              // 单盘只读探测失败不阻断其他可用盘
             }
           }),
         );
-        activeStates = discovered.filter((s): s is DriveRuntimeState => s !== null);
+        this.discoveredMovieDirs = true;
       }
+      const activeStates = [...this.states.values()].filter((s) => s.movieDirectoryId !== undefined);
       if (activeStates.length === 0) {
         return [];
       }
@@ -627,25 +728,26 @@ export class MultiDriveStorageV2 implements StorageV2 {
 
     const seasonNum = parseMultiDriveSeasonHandle(input.directoryId);
     if (seasonNum !== null) {
-      let statesWithSeason = [...this.states.values()].filter((s) => s.seasonDirectoryIds.has(seasonNum));
-      if (statesWithSeason.length === 0) {
-        // Check all connected drives in parallel so episodes already stored on a
-        // secondary drive (e.g. Quark when the run was queued on Tianyi, issue #359)
-        // are visible to `inspectTargetDir` and can be marked obtained without
-        // re-downloading.
-        const discovered = await Promise.all(
-          this.orderedDrives.map(async (drive) => {
-            const state = this.states.get(drive.storageId)!;
+      if (!this.discoveredSeasonDirs.has(seasonNum)) {
+        // Check all connected drives not yet mapped so episodes already stored on a
+        // secondary drive (e.g. Quark when the run was queued on Tianyi, issue #359,
+        // or after partial landing on a higher-priority drive) are always visible to
+        // `inspectTargetDir` and can be marked obtained without re-downloading.
+        const missingStates = this.orderedDrives
+          .map((drive) => this.states.get(drive.storageId)!)
+          .filter((s) => !s.seasonDirectoryIds.has(seasonNum));
+        await Promise.all(
+          missingStates.map(async (state) => {
             try {
-              const found = await this.findExistingSeasonDirReadOnly(state, seasonNum);
-              return found ? state : null;
+              await this.findExistingSeasonDirReadOnly(state, seasonNum);
             } catch {
-              return null;
+              // 单盘只读探测失败不阻断其他可用盘
             }
           }),
         );
-        statesWithSeason = discovered.filter((s): s is DriveRuntimeState => s !== null);
+        this.discoveredSeasonDirs.add(seasonNum);
       }
+      const statesWithSeason = [...this.states.values()].filter((s) => s.seasonDirectoryIds.has(seasonNum));
       if (statesWithSeason.length === 0) {
         return [];
       }

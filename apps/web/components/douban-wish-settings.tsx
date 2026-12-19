@@ -112,11 +112,10 @@ function resolveInitialTrack(config: DoubanWishConfigRuntimeView): AccessTrack {
 export function DoubanWishSettings({
   initialConfig,
   initialItems,
-  storages,
 }: {
   initialConfig: DoubanWishConfigRuntimeView;
   initialItems: DoubanWishSyncItemRecord[];
-  storages: readonly { id: string; label: string }[];
+  storages?: readonly { id: string; label: string }[] | undefined;
 }) {
   const router = useRouter();
   const [config, setConfig] = useState<DoubanWishConfigRuntimeView>(initialConfig);
@@ -125,9 +124,6 @@ export function DoubanWishSettings({
   const [track, setTrack] = useState<AccessTrack>(() => resolveInitialTrack(initialConfig));
   const [uid, setUid] = useState<string>(initialConfig.uid);
   const [cookieInput, setCookieInput] = useState<string>("");
-  const [targetStorageId, setTargetStorageId] = useState<string>(
-    initialConfig.targetStorageId ?? "",
-  );
   const [firstSyncLimit, setFirstSyncLimit] = useState<string>(
     String(initialConfig.firstSyncLimit),
   );
@@ -161,7 +157,6 @@ export function DoubanWishSettings({
       setEnabled(initialConfig.enabled);
       setTrack(resolveInitialTrack(initialConfig));
       setUid(initialConfig.uid);
-      setTargetStorageId(initialConfig.targetStorageId ?? "");
       setFirstSyncLimit(String(initialConfig.firstSyncLimit));
       setSyncIntervalHours(String(initialConfig.syncIntervalHours));
     }
@@ -188,7 +183,6 @@ export function DoubanWishSettings({
     setConfig(next);
     setEnabled(next.enabled);
     setUid(next.uid);
-    setTargetStorageId(next.targetStorageId ?? "");
     setFirstSyncLimit(String(next.firstSyncLimit));
     setSyncIntervalHours(String(next.syncIntervalHours));
   };
@@ -257,7 +251,6 @@ export function DoubanWishSettings({
       enabled,
       authMode,
       uid: uid.trim(),
-      targetStorageId: targetStorageId || null,
       firstSyncLimit: parsedLimit,
       syncIntervalHours: parsedInterval,
       ...(authMode === "cookie" && cookieInput.trim() ? { cookie: cookieInput.trim() } : {}),
@@ -770,7 +763,7 @@ export function DoubanWishSettings({
         </div>
       ) : null}
 
-      <div className="media-server-pair">
+      <div className="push-field">
         <label className="push-field">
           <span className="push-label">豆瓣 UID（公开主页标识）</span>
           <input
@@ -791,27 +784,9 @@ export function DoubanWishSettings({
             disabled={isAnyBusy}
           />
         </label>
-
-        <label className="push-field">
-          <span className="push-label">自动入队目标网盘</span>
-          <select
-            className="setting-control"
-            aria-label="自动入队目标网盘"
-            value={targetStorageId}
-            onChange={(event) => {
-              formDirtyRef.current = true;
-              setTargetStorageId(event.target.value);
-            }}
-            disabled={isAnyBusy}
-          >
-            <option value="">自动使用主活跃网盘</option>
-            {storages.map((storage) => (
-              <option key={storage.id} value={storage.id}>
-                {storage.label}
-              </option>
-            ))}
-          </select>
-        </label>
+        <p className="panel-note" style={{ margin: "2px 0 0" }}>
+          匹配后将直接加入统一获取队列，由后端按获取偏好与多网盘协同规则自动择优落盘。
+        </p>
       </div>
 
       <div className="media-server-pair">

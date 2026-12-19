@@ -427,4 +427,126 @@ describe("MultiDriveStorageV2 — lazy per-drive staging, brand/storageId routin
     ]);
     expect(files.every((f) => f.id.startsWith("cs_quark::"))).toBe(true);
   });
+
+  it("still discovers pre-existing season files on a secondary drive even after the primary drive already wrote that season", async () => {
+    const simGuangya = new Storage115Simulator({
+      packs: {
+        cGuangya: {
+          files: [{ path: "Show.S01E05.mkv", sizeBytes: 1200 }],
+        },
+      },
+    });
+    const simQuark = new Storage115Simulator({
+      packs: {
+        preseed: {
+          files: [
+            { path: "Show.S01E01.mkv", sizeBytes: 1200 },
+            { path: "Show.S01E02.mkv", sizeBytes: 1200 },
+          ],
+        },
+      },
+    });
+    const quarkShowDir = await simQuark.createDirectory({
+      name: "补齐测试 (2026) {tmdb-888888}",
+      parentId: "root",
+    });
+    const quarkSeasonDir = await simQuark.createDirectory({
+      name: "Season 01",
+      parentId: quarkShowDir,
+    });
+    await simQuark.transferCandidate({ candidateId: "preseed", intoDirectoryId: quarkSeasonDir });
+
+    const driveGuangya = makeDrive({ storageId: "cs_guangya", provider: "guangya", label: "光鸭云盘", sim: simGuangya });
+    const driveQuark = makeDrive({ storageId: "cs_quark", provider: "quark", label: "夸克网盘", sim: simQuark });
+    driveQuark.storage.listChildDirectories = async (parentId) => {
+      if (parentId === "root") return [{ id: quarkShowDir, name: "补齐测试 (2026) {tmdb-888888}" }];
+      if (parentId === quarkShowDir) return [{ id: quarkSeasonDir, name: "Season 01" }];
+      return [];
+    };
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [driveGuangya, driveQuark],
+      primaryStorageId: "cs_guangya",
+      target: {
+        kind: "tv",
+        categoryKey: "tv",
+        title: "补齐测试",
+        year: 2026,
+        tmdbId: 888888,
+        seasons: [1],
+        workflowRunId: "run_cross_discover",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_guangya" ? simGuangya : simQuark),
+      resolveCandidate: (id) =>
+        id === "cGuangya" ? { url: "https://guangyapan.com/s/gy001" } : undefined,
+    });
+
+    const t = await coordinator.transferCandidate({
+      candidateId: "cGuangya",
+      intoDirectoryId: MULTI_DRIVE_STAGING_HANDLE,
+    });
+    await coordinator.moveFiles({
+      fileIds: t.materializedFileIds,
+      targetDirectoryId: multiDriveSeasonHandle(1),
+    });
+
+    const files = await coordinator.listTree({ directoryId: multiDriveSeasonHandle(1) });
+    expect(files.map((f) => f.path).sort()).toEqual([
+      "Show.S01E01.mkv",
+      "Show.S01E02.mkv",
+      "Show.S01E05.mkv",
+    ]);
+  });
+
+  it("classifies candidateLinkKind across URL brands and exposes driveSummaries/driveInfoForCandidate", () => {
+    const simGuangya = new Storage115Simulator({ packs: {} });
+    const simQuark = new Storage115Simulator({ packs: {} });
+    const driveGuangya = makeDrive({
+      storageId: "cs_guangya",
+      provider: "guangya",
+      label: "光鸭云盘",
+      sim: simGuangya,
+      space: { totalBytes: 10 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 },
+    });
+    const driveQuark = makeDrive({
+      storageId: "cs_quark",
+      provider: "quark",
+      label: "夸克网盘",
+      sim: simQuark,
+      space: { totalBytes: 10 * 1024 ** 3, usedBytes: 20 * 1024 ** 3 },
+    });
+
+    const coordinator = new MultiDriveStorageV2({
+      drives: [driveGuangya, driveQuark],
+      target: {
+        kind: "movie",
+        categoryKey: "movies",
+        title: "测试片",
+        year: 2026,
+        tmdbId: 123456,
+        seasons: [1],
+        workflowRunId: "run_meta",
+      },
+      buildDriveAdapter: (d) => (d.storageId === "cs_guangya" ? simGuangya : simQuark),
+      resolveCandidate: (id) => {
+        if (id === "gy_share") return { url: "https://guangyapan.com/s/abc123" };
+        if (id === "qk_share") return { url: "https://pan.quark.cn/s/xyz789" };
+        if (id === "mag_1") return { url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" };
+        return undefined;
+      },
+    });
+
+    expect(coordinator.candidateLinkKind("gy_share")).toBe("share");
+    expect(coordinator.candidateLinkKind("qk_share")).toBe("share");
+    expect(coordinator.candidateLinkKind("mag_1")).toBe("magnet");
+    expect(coordinator.driveSummaries()).toEqual([
+      { storageId: "cs_guangya", label: "光鸭云盘", provider: "guangya", overQuota: false },
+      { storageId: "cs_quark", label: "夸克网盘", provider: "quark", overQuota: true },
+    ]);
+    expect(coordinator.driveInfoForCandidate("qk_share")).toEqual({
+      storageId: "cs_quark",
+      label: "夸克网盘",
+      provider: "quark",
+    });
+  });
 });

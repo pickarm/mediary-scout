@@ -7,7 +7,7 @@ import { getStorageBrand } from "../storage-brands.js";
 import { stripMemoryFence, type AgentMemory } from "../agent-memory.js";
 import { LINK_HISTORY_PROMPT } from "./link-history.js";
 import { hasUserRequests, userRequestBlock, type UserRequestPromptInput } from "./user-request-block.js";
-import { buildSelectionPreferenceBlock } from "../selection-preference.js";
+import { buildSelectionPreferenceBlock, cleanSelectionPreferenceForPrompt } from "../selection-preference.js";
 
 export { userRequestBlock, type UserRequestPromptInput } from "./user-request-block.js";
 
@@ -54,6 +54,11 @@ Hard-won rules:
 - Multi-resource coverage is fine; UNVERIFIED mechanical multi-resource execution is the disaster (the 莉可丽丝 mess). After each transfer, re-read what actually landed and what is still missing before deciding whether you even need another resource — a pack you thought covered 1-8 may have covered 1-13, in which case STOP.
 - A foreign / different work bundled into a pack (e.g. El Camino inside a Breaking Bad pack) is NEVER moved into a season and NEVER mapped to an episode — leave it in staging and discardStaging wipes it with the rest. Do NOT isolate it for separate review or hand-classify it.
 - Residue is classified explicitly and surfaced; never silently leave or silently delete staging contents.`;
+
+function movieTransferFallbackLine(options: TaskAgentPromptOptions): string {
+  if (!options.drives || options.drives.length <= 1) return "";
+  return "\nMULTI-DRIVE RANKING & FALLBACK: after reviewing all drives' recalled candidates, build ONE globally ranked 1→N list across compatible drives (user `<selection_preference>` drive bias overrides default drive order). Pass all vetted same-film share links across drives into `transferUntilLanded({ candidateIds })` in order — it automatically verifies landed video files, skips failed/dead/empty/out-of-space/rate-limited drives, switches to the next available drive, and logs fallback reasons. For magnets, try `transferCandidate` in ranked order and switch drives on failure or `driveBlocked`.\n";
+}
 
 /** Movies only need the alternate-title half of web research. */
 function movieWebBlock(options: TaskAgentPromptOptions): string {
@@ -173,7 +178,8 @@ function protectExistingLine(options: Pick<TaskAgentPromptOptions, "protectExist
  *  existing in-prompt guidance (no extra line). Exported for unit coverage. */
 export function transferModelLine(options: TaskAgentPromptOptions): string {
   if (options.drives && options.drives.length > 1) {
-    return `\n${buildMultiDriveAllocationBlock(options.drives, options.primaryStorageId)}\n`;
+    const hasPref = cleanSelectionPreferenceForPrompt(options.selectionPreference) !== "";
+    return `\n${buildMultiDriveAllocationBlock(options.drives, options.primaryStorageId, hasPref)}\n`;
   }
   if (options.storageProvider === "quark") {
     return `\nTRANSFER MODEL — 夸克网盘 (this drive): every candidate is a 夸克分享链 (转存分享链, the 秒传 equivalent). 夸克 has NO magnet / offline-download API, so there are NO magnet candidates and a magnet would fail loud (QUARK_NO_MAGNET); ignore any 115/magnet wording — it does not apply here. A dead/expired share fails LOUD (分享不存在 / 已取消 / 已过期 / 提取码错误) — switch to the next covering 夸克分享. Read the "dead-links-black-box" skill section: on this drive it is the 夸克 version.`;
@@ -364,7 +370,7 @@ ${languageLine(options)}
 ${transferModelLine(options)}
 ${searchHintsBlock(options)}
 ${qualityGuidanceBlock(options)}
-${buildSelectionPreferenceBlock(options.selectionPreference)}
+${movieTransferFallbackLine(options)}${buildSelectionPreferenceBlock(options.selectionPreference)}
 ${fanSeasonBlock(options)}
 ${tvLoopGuidance(options)}`;
 }
@@ -387,7 +393,7 @@ ${languageLine({ ...options, subtitleFallback: true })}
 ${transferModelLine(options)}
 ${searchHintsBlock(options)}
 ${qualityGuidanceBlock(options)}
-${buildSelectionPreferenceBlock(options.selectionPreference)}
+${movieTransferFallbackLine(options)}${buildSelectionPreferenceBlock(options.selectionPreference)}
 ${movieWebBlock(options)}
 Your loop (you drive it; the system only orchestrates the tool calls). A MOVIE is simple — there is NO season distribution and NO separate staging to discard (the film lands in the movie directory and flattenMovie cleans the wrapper in place). At EVERY decision point lay out Evidence → Facts → Decision (read your skill's "protocol" section); once a transfer has LANDED, do NOT keep searching/transferring — verify and finish.
 ${loopEnds.first}1. searchResources — bare title first; re-keyword (add the original/English name or "全集") only if weak. Stop the moment you can identify the one correct film.

@@ -112,6 +112,45 @@ describe("selection-preference", () => {
     // Hard system guardrails: soft priority (coverage first) + never put format words in search keywords
     expect(block).toMatch(/覆盖.*优先|coverage.*first/i);
     expect(block).toMatch(/搜索词|keyword/i);
+    expect(block).toMatch(/网盘偏好高于默认连接顺序|OVERRIDES default drive order/i);
+    expect(block).toMatch(/部分命中.*跨盘补齐|partial TV hit/i);
+  });
+
+  it("prioritizes user drive preference over default drive order in multi-drive prompts", () => {
+    const drives = [
+      {
+        storageId: "cs_quark",
+        provider: "quark",
+        label: "夸克网盘",
+        space: { totalBytes: 20 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 },
+      },
+      {
+        storageId: "cs_guangya",
+        provider: "guangya",
+        label: "光鸭云盘",
+        space: { totalBytes: 20 * 1024 ** 4, usedBytes: 1 * 1024 ** 4 },
+      },
+    ];
+    const pref = "优先选择光鸭的资源";
+    const tvPrompt = buildTvAnimeSystemPrompt({
+      drives,
+      primaryStorageId: "cs_quark",
+      selectionPreference: pref,
+    });
+    const moviePrompt = buildMovieSystemPrompt({
+      drives,
+      primaryStorageId: "cs_quark",
+      selectionPreference: pref,
+    });
+    for (const prompt of [tvPrompt, moviePrompt]) {
+      expect(prompt).toContain("已启用用户选源偏好");
+      expect(prompt).toContain("优先级高于上面的默认网盘连接顺序");
+      expect(prompt).toContain("1→N");
+      expect(prompt).toContain("自动顺延尝试第 2、3… 顺位候选");
+      expect(prompt).toContain(pref);
+    }
+    expect(tvPrompt).toContain("只补齐剩余缺失集数");
+    expect(moviePrompt).toContain("MULTI-DRIVE RANKING & FALLBACK");
   });
 
   it("injects selectionPreference into both movie and TV/anime system prompts (but not staging recovery)", () => {

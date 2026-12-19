@@ -181,7 +181,9 @@ export async function saveDoubanWishConfigAction(
       return { success: false, message: "同步间隔小时数必须为正整数（建议 1～168）。" };
     }
 
-    const config = await saveDoubanWishConfigForAccount(accountId, input);
+    const { targetStorageId: _legacyTargetStorageId, ...sanitizedPatch } = input;
+    void _legacyTargetStorageId;
+    const config = await saveDoubanWishConfigForAccount(accountId, sanitizedPatch);
     safeRevalidateSettings();
     return {
       success: true,

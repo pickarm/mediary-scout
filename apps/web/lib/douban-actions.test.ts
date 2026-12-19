@@ -176,6 +176,17 @@ describe("douban-actions", () => {
       syncIntervalHours: 12,
     });
     expect(mocks.revalidatePath).toHaveBeenCalledWith("/settings");
+
+    // 即使旧调用方仍传入 targetStorageId，也不要求且剥离该字段，交由多盘协同队列调度
+    mocks.saveDoubanWishConfigForAccount.mockClear();
+    const legacySave = await saveDoubanWishConfigAction({
+      enabled: true,
+      targetStorageId: "cs_legacy_old",
+    });
+    expect(legacySave.success).toBe(true);
+    expect(mocks.saveDoubanWishConfigForAccount).toHaveBeenCalledWith("acct_alice", {
+      enabled: true,
+    });
   });
 
   it("tests connection and redacts secrets in connection messages and errors", async () => {

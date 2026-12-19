@@ -301,7 +301,11 @@ export async function saveDoubanWishConfigForAccount(
     input.clearCookie !== true &&
     input.cookie !== undefined &&
     input.cookie.trim().length > 0;
-  const merged = mergeDoubanConfigInput(existing, input);
+  const merged = mergeDoubanConfigInput(existing, {
+    ...input,
+    // 统一交由多网盘协同队列按获取偏好调度，不再持久化单一目标网盘绑定（保留字段兼容老库）
+    targetStorageId: null,
+  });
 
   const nextConfig: DoubanWishConfig = {
     ...merged,
@@ -513,13 +517,13 @@ export async function syncDoubanWishForAccount(
     };
   }
 
-  const workspace = await resolveQueueStorage(validAccountId, config.targetStorageId);
+  const workspace = await resolveQueueStorage(validAccountId, null);
   if (workspace.unknown || workspace.frozen || !workspace.id) {
     const finishedAt = new Date().toISOString();
     const message = workspace.unknown
-      ? "豆瓣同步目标网盘不可用（未找到或暂时无法访问），请检查网盘设置。"
+      ? "无法确认账号下可用网盘状态，请稍后重试或检查网盘设置。"
       : workspace.frozen
-        ? frozenDriveMessage(workspace.provider, "获取")
+        ? `账号下已绑定网盘均已掉线，${frozenDriveMessage(workspace.provider, "获取")}`
         : "当前账号尚未绑定可用网盘，请先绑定网盘后再同步豆瓣想看。";
     await writeDoubanWishConfig(validAccountId, {
       ...config,
@@ -706,7 +710,7 @@ export async function listDoubanSyncItemsForAccount(
  * 手动绑定未匹配条目至指定 TMDB 作品与季号：
  * 1. 更新 `douban_tmdb_map` 为高置信度手动映射；
  * 2. 执行账号级全网盘 6 表查重；
- * 3. 若库内缺失则按配置的目标网盘立即投递电影获取/预定或剧集单季追踪，并回写同步记录。
+ * 3. 若库内缺失则仅校验账号下至少存在一块可用网盘，统一交由多盘协同队列按获取偏好自动择优落盘，并回写同步记录。
  */
 export async function bindDoubanUnmatchedItemForAccount(
   accountId: string,
@@ -818,13 +822,12 @@ export async function bindDoubanUnmatchedItemForAccount(
     };
   }
 
-  const config = await readDoubanWishConfig(validAccountId);
-  const workspace = await resolveQueueStorage(validAccountId, config.targetStorageId);
+  const workspace = await resolveQueueStorage(validAccountId, null);
   if (workspace.unknown) {
-    throw new Error("目标网盘工作区不可用（未找到或暂时无法访问），请检查网盘配置。");
+    throw new Error("无法确认账号下可用网盘状态，请稍后重试或检查网盘配置。");
   }
   if (workspace.frozen) {
-    throw new Error(frozenDriveMessage(workspace.provider, "获取"));
+    throw new Error(`账号下已绑定网盘均已掉线，${frozenDriveMessage(workspace.provider, "获取")}`);
   }
   if (!workspace.id) {
     throw new Error("当前账号尚未绑定可用网盘，无法自动入队，请先绑定网盘。");
