@@ -2064,6 +2064,18 @@ export const AUTO_REQUEUE_MAX = 3;
  *  1min, 5min, 15min. Rides out a multi-minute home-network blip without
  *  hammering the queue. */
 export const AUTO_REQUEUE_BACKOFF_MS = [60_000, 300_000, 900_000];
+/** Max automatic retries for CPU / system resource overload before terminal `failed`. */
+export const OVERLOAD_REQUEUE_MAX = 5;
+/** Backoff before each overload auto-retry (index = the count BEFORE this attempt):
+ *  2min, 5min, 10min, 20min, 30min. Gives an overloaded host or upstream room to recover. */
+export const OVERLOAD_REQUEUE_BACKOFF_MS = [
+  120_000,
+  300_000,
+  600_000,
+  1_200_000,
+  1_800_000,
+];
+export type AutoRequeueReason = "transient" | "overload";
 /** Max crash-recovery requeues (running→queued on worker start) before the run
  *  is terminal-failed. A poison run that crashes the worker every claim would
  *  otherwise loop forever across restarts. */
@@ -2139,17 +2151,23 @@ export function isQueueClaimableKind(kind: WorkflowKind): boolean {
 /** Default retention for finished workflow history (activity / agent_steps). */
 export const FINISHED_RUN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** Transient failure → back to `queued` with backoff. The worker's claim query
- *  (see claimableQueuedRuns) skips it until `nextAttemptAt`. Caller guarantees
- *  the prior count is below AUTO_REQUEUE_MAX. */
+/** Transient or resource-overload failure → back to `queued` with backoff.
+ *  The worker's claim query (see claimableQueuedRuns) skips it until `nextAttemptAt`.
+ *  Caller guarantees the prior count is below the corresponding cap
+ *  (AUTO_REQUEUE_MAX for "transient", OVERLOAD_REQUEUE_MAX for "overload"). */
 export function requeueWorkflowRunForRetry(
   workflowRun: WorkflowRun,
   errorMessage: string,
   now: string,
+  reason: AutoRequeueReason = "transient",
 ): WorkflowRun {
+  const isOverload = reason === "overload";
+  const maxRetries = isOverload ? OVERLOAD_REQUEUE_MAX : AUTO_REQUEUE_MAX;
+  const schedule = isOverload ? OVERLOAD_REQUEUE_BACKOFF_MS : AUTO_REQUEUE_BACKOFF_MS;
   const priorCount = workflowRun.autoRequeueCount ?? 0;
   const nextCount = priorCount + 1;
-  const backoffMs = AUTO_REQUEUE_BACKOFF_MS[priorCount] ?? AUTO_REQUEUE_BACKOFF_MS.at(-1)!;
+  const backoffMs = schedule[priorCount] ?? schedule.at(-1)!;
+  const minutes = Math.round(backoffMs / 60_000);
   return {
     ...workflowRun,
     status: "queued",
@@ -2160,8 +2178,10 @@ export function requeueWorkflowRunForRetry(
       ...workflowRun.auditEvents,
       {
         type: "workflow_auto_requeued",
-        message: `Transient failure, auto-retry ${nextCount}/${AUTO_REQUEUE_MAX}: ${errorMessage}`,
-        data: { attempt: nextCount, backoffMs },
+        message: isOverload
+          ? `系统或上游接口负载过高，已排队等待退避重试（第 ${nextCount}/${maxRetries} 次，约 ${minutes} 分钟后重试）：${errorMessage}`
+          : `Transient failure, auto-retry ${nextCount}/${maxRetries}: ${errorMessage}`,
+        data: { attempt: nextCount, maxAttempts: maxRetries, backoffMs, reason },
       },
     ],
   };

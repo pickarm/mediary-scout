@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   extractHttpStatus,
+  isResourceOverloadError,
   isTransientAcquisitionError,
 } from "../src/acquisition-v2/transient-error.js";
 
@@ -205,5 +206,60 @@ describe("isTransientAcquisitionError", () => {
     expect(extractHttpStatus("HTTP 500")).toBeNull();
     expect(extractHttpStatus(null)).toBeNull();
     expect(extractHttpStatus(undefined)).toBeNull();
+  });
+});
+
+describe("isResourceOverloadError & transient overload pass-through", () => {
+  it("recognizes CPU / memory / system overload phrases including the production error", () => {
+    for (const msg of [
+      "Failed after 3 attempts. Last error: system cpu overloaded (current: 99.6%, threshold: 90%)",
+      "cpu overloaded",
+      "memory overloaded",
+      "resource exhausted while scheduling",
+      "server overloaded",
+      "service overloaded",
+      "temporarily overloaded",
+      "upstream overloaded",
+      "high load on worker node",
+      "capacity exceeded",
+      "server too busy",
+      "worker busy",
+      "system busy",
+    ]) {
+      expect(isResourceOverloadError(new Error(msg)), msg).toBe(true);
+      // 无论是否传 httpStatusClassified，都必须放通为可自动重排的瞬时错误。
+      expect(isTransientAcquisitionError(new Error(msg)), `without flag: ${msg}`).toBe(true);
+      expect(isTransientAcquisitionError(new Error(msg), 0, httpOn), `with flag: ${msg}`).toBe(true);
+    }
+  });
+
+  it("recurses through cause chain for overload detection", () => {
+    const inner = new Error("system cpu overloaded (current: 99.6%, threshold: 90%)");
+    const outer = new Error("AI_RetryError: Failed after 3 attempts");
+    (outer as Error & { cause?: unknown }).cause = inner;
+    expect(isResourceOverloadError(outer)).toBe(true);
+    expect(isTransientAcquisitionError(outer)).toBe(true);
+  });
+
+  it("strictly excludes permanent HTTP status codes (400/401/403/404/501) on any chain node", () => {
+    for (const statusCode of [400, 401, 403, 404, 501]) {
+      const direct = Object.assign(new Error("system cpu overloaded"), { statusCode });
+      expect(isResourceOverloadError(direct), `direct ${statusCode}`).toBe(false);
+      expect(isTransientAcquisitionError(direct), `transient direct ${statusCode}`).toBe(false);
+
+      const inner = Object.assign(new Error("request rejected"), { statusCode });
+      const wrapped = new Error("server overloaded");
+      (wrapped as Error & { cause?: unknown }).cause = inner;
+      expect(isResourceOverloadError(wrapped), `wrapped inner ${statusCode}`).toBe(false);
+      expect(isTransientAcquisitionError(wrapped), `transient wrapped inner ${statusCode}`).toBe(false);
+    }
+  });
+
+  it("allows transient HTTP status codes (429/502/503/504) alongside overload phrases", () => {
+    for (const statusCode of [429, 502, 503, 504]) {
+      const err = Object.assign(new Error("Service temporarily overloaded"), { statusCode });
+      expect(isResourceOverloadError(err), `status ${statusCode}`).toBe(true);
+      expect(isTransientAcquisitionError(err), `transient status ${statusCode}`).toBe(true);
+    }
   });
 });

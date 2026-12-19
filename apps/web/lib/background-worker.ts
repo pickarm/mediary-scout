@@ -1,6 +1,132 @@
+import os from "node:os";
 import type { QueueClaimOptions } from "@media-track/workflow";
 import { resolveUpdateDistribution } from "./fork-release";
 import { isUpdateHoldActive, whileInFlight } from "./update-hold";
+
+export const DEFAULT_CPU_BACKPRESSURE_PERCENT = 90;
+export const MIN_CPU_BACKPRESSURE_PERCENT = 50;
+export const MAX_CPU_BACKPRESSURE_PERCENT = 99;
+const DEFAULT_CPU_SAMPLE_MIN_WINDOW_MS = 200;
+const DEFAULT_CPU_SAMPLE_WINDOW_MS = 100;
+const CPU_BACKPRESSURE_LOG_INTERVAL_MS = 60_000;
+
+export interface CpuTotals {
+  idle: number;
+  total: number;
+}
+
+function clampCpuBackpressureThreshold(value: number): number {
+  return Math.min(MAX_CPU_BACKPRESSURE_PERCENT, Math.max(MIN_CPU_BACKPRESSURE_PERCENT, value));
+}
+
+/**
+ * 解析本机出队前 CPU 背压阈值，默认 90%，支持环境变量
+ * MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT 覆盖并钳制在 50–99 区间。
+ */
+export function resolveCpuBackpressureThreshold(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  const raw = env.MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT?.trim();
+  if (!raw) return DEFAULT_CPU_BACKPRESSURE_PERCENT;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_CPU_BACKPRESSURE_PERCENT;
+  return clampCpuBackpressureThreshold(parsed);
+}
+
+function readOsCpuTotals(): CpuTotals | null {
+  const cpus = os.cpus();
+  if (!Array.isArray(cpus) || cpus.length === 0) return null;
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const times = cpu.times;
+    idle += times.idle;
+    total += times.user + times.nice + times.sys + times.idle + times.irq;
+  }
+  return { idle, total };
+}
+
+function computeCpuBusyPercent(start: CpuTotals, end: CpuTotals): number | null {
+  const totalDelta = end.total - start.total;
+  const idleDelta = end.idle - start.idle;
+  if (!Number.isFinite(totalDelta) || totalDelta <= 0) return null;
+  const clampedIdle = Math.max(0, Math.min(totalDelta, idleDelta));
+  const busyPercent = (1 - clampedIdle / totalDelta) * 100;
+  return Math.max(0, Math.min(100, busyPercent));
+}
+
+/**
+ * 基于连续快照差值的轻量本机 CPU 占用率采样器（无定时器等待，不阻塞假定时器测试）。
+ * 首次调用建立基线返回 null；间隔不足 minWindowMs 时复用最近一次有效读数。
+ */
+export function createCpuUsageSampler(options?: {
+  readTotals?: (() => CpuTotals | null) | undefined;
+  now?: (() => number) | undefined;
+  minWindowMs?: number | undefined;
+}): { sample: () => number | null; prime: () => void; reset: () => void } {
+  const readTotals = options?.readTotals ?? readOsCpuTotals;
+  const now = options?.now ?? Date.now;
+  const minWindowMs = options?.minWindowMs ?? DEFAULT_CPU_SAMPLE_MIN_WINDOW_MS;
+  let prevTotals: CpuTotals | null = null;
+  let prevAt = -Infinity;
+  let lastPercent: number | null = null;
+  return {
+    prime: () => {
+      prevTotals = readTotals();
+      prevAt = now();
+      lastPercent = null;
+    },
+    reset: () => {
+      prevTotals = null;
+      prevAt = -Infinity;
+      lastPercent = null;
+    },
+    sample: () => {
+      const currentAt = now();
+      if (prevTotals && currentAt - prevAt < minWindowMs) {
+        return lastPercent;
+      }
+      const current = readTotals();
+      if (!current) return null;
+      if (!prevTotals) {
+        prevTotals = current;
+        prevAt = currentAt;
+        return null;
+      }
+      const busyPercent = computeCpuBusyPercent(prevTotals, current);
+      if (busyPercent === null) {
+        return lastPercent;
+      }
+      prevTotals = current;
+      prevAt = currentAt;
+      lastPercent = busyPercent;
+      return busyPercent;
+    },
+  };
+}
+
+/**
+ * 短间隔差值采样本机 CPU 占用率（适合一次性诊断调用）。
+ */
+export async function sampleCpuUsagePercent(options?: {
+  windowMs?: number | undefined;
+  readTotals?: (() => CpuTotals | null) | undefined;
+  sleep?: ((ms: number) => Promise<void>) | undefined;
+}): Promise<number | null> {
+  const readTotals = options?.readTotals ?? readOsCpuTotals;
+  const sleep =
+    options?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const windowMs = options?.windowMs ?? DEFAULT_CPU_SAMPLE_WINDOW_MS;
+  const start = readTotals();
+  if (!start) return null;
+  await sleep(windowMs);
+  const end = readTotals();
+  if (!end) return null;
+  return computeCpuBusyPercent(start, end);
+}
+
+const defaultCpuUsageSampler = createCpuUsageSampler();
+let lastCpuBackpressureLogAt = -Infinity;
 
 /**
  * In-process queue drainer.
@@ -39,6 +165,14 @@ export interface DrainDeps {
   pollMs?: number | undefined;
   /** Injectable wait (tests). */
   sleep?: ((ms: number) => Promise<void>) | undefined;
+  /** Sample current host CPU usage percentage (0-100) before claiming a run.
+   *  Returning null means unavailable/unknown (fails open so queue never starves). */
+  sampleCpuUsagePercent?: (() => Promise<number | null> | number | null) | undefined;
+  /** CPU backpressure threshold percentage (clamped 50-99). Defaults to env
+   *  MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT or 90. */
+  cpuBackpressureThreshold?: number | undefined;
+  /** Injectable clock in ms for rate-limiting backpressure logs (tests). */
+  now?: (() => number) | undefined;
 }
 
 async function checkAutoUpdate(deps: DrainDeps): Promise<void> {
@@ -68,13 +202,15 @@ export async function drainQueueOnce(deps: DrainDeps): Promise<number> {
     await checkAutoUpdate(deps);
     return 0;
   }
-  const drained = await drainQueue(deps);
-  try {
-    await deps.runScheduled();
-  } catch (error) {
-    console.error(
-      `[background-worker] daily sweep failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  const { drained, backpressured } = await drainQueue(deps);
+  if (!backpressured) {
+    try {
+      await deps.runScheduled();
+    } catch (error) {
+      console.error(
+        `[background-worker] daily sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
   await checkAutoUpdate(deps);
   return drained;
@@ -105,7 +241,35 @@ async function readConcurrency(deps: DrainDeps): Promise<number> {
  * on an out-of-date skip list. A throw stops new claims for this
  * drain; the runs already going finish. Returns how many runs were started.
  */
-async function drainQueue(deps: DrainDeps): Promise<number> {
+async function checkCpuBackpressure(deps: DrainDeps): Promise<boolean> {
+  const sampleFn = deps.sampleCpuUsagePercent ?? defaultCpuUsageSampler.sample;
+  let cpuPercent: number | null;
+  try {
+    cpuPercent = await sampleFn();
+  } catch {
+    return false;
+  }
+  if (cpuPercent === null || !Number.isFinite(cpuPercent)) {
+    return false;
+  }
+  const threshold =
+    deps.cpuBackpressureThreshold !== undefined && Number.isFinite(deps.cpuBackpressureThreshold)
+      ? clampCpuBackpressureThreshold(deps.cpuBackpressureThreshold)
+      : resolveCpuBackpressureThreshold();
+  if (cpuPercent <= threshold) {
+    return false;
+  }
+  const nowMs = (deps.now ?? Date.now)();
+  if (nowMs - lastCpuBackpressureLogAt >= CPU_BACKPRESSURE_LOG_INTERVAL_MS) {
+    lastCpuBackpressureLogAt = nowMs;
+    console.warn(
+      `[background-worker] 本机 CPU 占用过高（当前 ${cpuPercent.toFixed(1)}%，阈值 ${threshold}%），本轮暂缓出队新任务与巡检，等待负载回落`,
+    );
+  }
+  return true;
+}
+
+async function drainQueue(deps: DrainDeps): Promise<{ drained: number; backpressured: boolean }> {
   const maxDrains = deps.maxDrains ?? 50;
   const pollMs = deps.pollMs ?? 3000;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
@@ -114,6 +278,7 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
   let unboundRunning = false;
   let failed = false;
   let started = 0;
+  let backpressured = false;
 
   // One claim at a time, so the next claim already sees this one's drive as busy.
   // Settles as soon as a run is claimed (it keeps going in `running`), or once
@@ -162,7 +327,12 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
 
   for (;;) {
     const limit = await readConcurrency(deps);
+    backpressured = false;
     while (!failed && !unboundRunning && running.size < limit && started < maxDrains) {
+      if (await checkCpuBackpressure(deps)) {
+        backpressured = true;
+        break;
+      }
       const outcome = await claimOne();
       if (outcome === "idle") break;
       if (outcome === "claimed") started += 1;
@@ -170,7 +340,7 @@ async function drainQueue(deps: DrainDeps): Promise<number> {
     if (running.size === 0) break;
     await Promise.race([...running, sleep(pollMs)]);
   }
-  return started;
+  return { drained: started, backpressured };
 }
 
 let started = false;
@@ -193,6 +363,10 @@ export interface WorkerRuntime {
   autoUpdate?: () => Promise<void>;
   /** How many queued runs may go at once (see DrainDeps). Optional so test runtimes can omit it. */
   concurrency?: () => Promise<number>;
+  /** Optional host CPU usage sampler (0-100) for pre-claim backpressure. */
+  sampleCpuUsagePercent?: () => Promise<number | null> | number | null;
+  /** Optional CPU backpressure threshold override (clamped 50-99). */
+  cpuBackpressureThreshold?: number;
 }
 
 /**
@@ -222,9 +396,11 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
   };
 }
 
-/** Test-only: clear the singleton guard so a fresh loop can be started. */
+/** Test-only: clear the singleton guard and CPU backpressure state so a fresh loop can be started. */
 export function __resetBackgroundWorkerForTests(): void {
   started = false;
+  lastCpuBackpressureLogAt = -Infinity;
+  defaultCpuUsageSampler.reset();
 }
 
 /**
@@ -267,6 +443,8 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
           isDriveConfigured: runtime.isDriveConfigured,
           autoUpdate: runtime.autoUpdate,
           concurrency: runtime.concurrency,
+          sampleCpuUsagePercent: runtime.sampleCpuUsagePercent,
+          cpuBackpressureThreshold: runtime.cpuBackpressureThreshold,
           pollMs,
         });
         if (drained > 0) {
@@ -279,6 +457,7 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
   };
   // Recover orphaned runs BEFORE polling, then start the loop. A just-clicked
   // acquisition isn't delayed a full interval (immediate first tick).
+  defaultCpuUsageSampler.prime();
   void (async () => {
     try {
       const runtime = await loadRuntime();

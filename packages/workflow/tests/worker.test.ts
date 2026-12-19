@@ -1,14 +1,23 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import {
+  AUTO_REQUEUE_BACKOFF_MS,
+  AUTO_REQUEUE_MAX,
+  FREE_LLM_PRESET,
   FakeResourceProvider,
   FakeStorageExecutor,
   InMemoryWorkflowRepository,
+  OVERLOAD_REQUEUE_BACKOFF_MS,
+  OVERLOAD_REQUEUE_MAX,
+  handleWorkflowRunFailure,
   queueTrackingInitialization,
+  requeueWorkflowRunForRetry,
   runQueuedType2Workflow,
   type JevJudge,
   type JevJudgeInput,
   type MediaTitle,
+  type PersistWorkflowRunSnapshotInput,
+  type PersistedWorkflowRunSnapshot,
   type TrackedSeason,
 } from "../src/index.js";
 
@@ -372,3 +381,126 @@ function judgeableProvider() {
     },
   });
 }
+
+describe("CPU / resource overload 5-level backoff requeue", () => {
+  const productionOverloadMessage =
+    "Failed after 3 attempts. Last error: system cpu overloaded (current: 99.6%, threshold: 90%)";
+
+  function overloadSnapshot(autoRequeueCount?: number): PersistedWorkflowRunSnapshot {
+    const { title, season } = trackedFixture();
+    return {
+      accountId: "acct_default",
+      connectedStorageId: "cs_1",
+      title,
+      season,
+      workflowRun: {
+        id: "run_overload_1",
+        kind: "type2_init",
+        status: "running",
+        trackedSeasonId: season.id,
+        startedAt: "2026-06-11T00:00:00.000Z",
+        finishedAt: null,
+        auditEvents: [],
+        ...(autoRequeueCount === undefined ? {} : { autoRequeueCount }),
+      },
+      episodes: [],
+      resourceSnapshots: [],
+      decisions: [],
+      transferAttempts: [],
+      notifications: [],
+      obtainedEpisodes: [],
+      providerAheadEpisodes: [],
+    } as PersistedWorkflowRunSnapshot;
+  }
+
+  it("keeps legacy AUTO_REQUEUE constants intact and exposes the 5-level overload schedule", () => {
+    expect(AUTO_REQUEUE_MAX).toBe(3);
+    expect(AUTO_REQUEUE_BACKOFF_MS).toEqual([60_000, 300_000, 900_000]);
+    expect(OVERLOAD_REQUEUE_MAX).toBe(5);
+    expect(OVERLOAD_REQUEUE_BACKOFF_MS).toEqual([120_000, 300_000, 600_000, 1_200_000, 1_800_000]);
+  });
+
+  it("requeueWorkflowRunForRetry applies the overload schedule and Chinese audit message", () => {
+    const now = "2026-06-11T00:00:00.000Z";
+    const base = overloadSnapshot().workflowRun;
+    const expectedMinutes = [2, 5, 10, 20, 30];
+    for (let attempt = 0; attempt < OVERLOAD_REQUEUE_MAX; attempt += 1) {
+      const next = requeueWorkflowRunForRetry(
+        { ...base, autoRequeueCount: attempt },
+        productionOverloadMessage,
+        now,
+        "overload",
+      );
+      expect(next.status).toBe("queued");
+      expect(next.autoRequeueCount).toBe(attempt + 1);
+      expect(next.nextAttemptAt).toBe(
+        new Date(Date.parse(now) + OVERLOAD_REQUEUE_BACKOFF_MS[attempt]!).toISOString(),
+      );
+      expect(next.auditEvents.at(-1)?.message).toContain(
+        `系统或上游接口负载过高，已排队等待退避重试（第 ${attempt + 1}/5 次，约 ${expectedMinutes[attempt]} 分钟后重试）`,
+      );
+    }
+  });
+
+  it("requeues BYO, free-preset, and absent-llmConfig runs on system cpu overloaded up to 5 attempts", async () => {
+    const llmConfigs = [
+      undefined,
+      { ...FREE_LLM_PRESET },
+      { baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-chat" },
+    ];
+    for (const llmConfig of llmConfigs) {
+      const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        const out = await handleWorkflowRunFailure({
+          claimed: overloadSnapshot(3), // 超过普通 3 次上限，但仍在 5 次过载上限内
+          error: new Error(productionOverloadMessage),
+          repository: { saveWorkflowRunSnapshot: save },
+          now: fixedNow,
+          ...(llmConfig === undefined ? {} : { llmConfig }),
+        });
+        expect(out.status, JSON.stringify(llmConfig ?? "absent")).toBe("auto_requeued");
+        const saved = save.mock.calls[0]![0];
+        expect(saved.workflowRun.status).toBe("queued");
+        expect(saved.workflowRun.autoRequeueCount).toBe(4);
+        expect(saved.workflowRun.nextAttemptAt).toBe(
+          new Date(Date.parse(fixedNow()) + OVERLOAD_REQUEUE_BACKOFF_MS[3]!).toISOString(),
+        );
+        expect(saved.notifications[0]?.report?.lines[0]).toBe(
+          "系统或上游接口负载过高，已排队等待退避重试（第 4/5 次，约 20 分钟后重试）",
+        );
+        expect(logSpy).toHaveBeenCalledWith(
+          expect.stringContaining("第 4/5 次，约 20 分钟后重试"),
+        );
+      } finally {
+        logSpy.mockRestore();
+      }
+    }
+  });
+
+  it("terminally fails after exhausting all 5 overload retry attempts", async () => {
+    const save = vi.fn(async (_input: PersistWorkflowRunSnapshotInput) => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const out = await handleWorkflowRunFailure({
+        claimed: overloadSnapshot(OVERLOAD_REQUEUE_MAX),
+        error: new Error(productionOverloadMessage),
+        repository: { saveWorkflowRunSnapshot: save },
+        now: fixedNow,
+        llmConfig: { baseURL: "https://api.deepseek.com/v1", modelId: "deepseek-chat" },
+      });
+      expect(out.status).toBe("failed");
+      const saved = save.mock.calls[0]![0];
+      expect(saved.workflowRun.status).toBe("failed");
+      expect(saved.notifications[0]?.report?.status).toBe("failed");
+      expect(saved.notifications[0]?.report?.lines[0]).toBe(
+        "系统或上游接口持续过载，已自动退避重试 5 次仍失败",
+      );
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringContaining("已自动退避重试 5 次仍失败"),
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+});

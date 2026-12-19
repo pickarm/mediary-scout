@@ -33,6 +33,29 @@ const TRANSIENT_PATTERNS = [
   "network error",
 ];
 
+// ---- 系统资源 / CPU 过载（全用户含 BYO 模型通用 5 级退避排队）----
+// 线上真实报错示例："Failed after 3 attempts. Last error: system cpu overloaded
+// (current: 99.6%, threshold: 90%)"。这类错误不属于「无资源」或「模型已下架」，
+// 无论是否传 httpStatusClassified、无论是否免费预设，都应放通自动退避重排。
+const RESOURCE_OVERLOAD_PATTERNS = [
+  "system cpu overloaded",
+  "cpu overloaded",
+  "memory overloaded",
+  "resource exhausted",
+  "server overloaded",
+  "service overloaded",
+  "temporarily overloaded",
+  "overloaded",
+  "high load",
+  "capacity exceeded",
+  "too busy",
+  "worker busy",
+  "system busy",
+];
+
+// 明确永久性 HTTP 状态码：即使消息含过载表述也绝不自动重排。
+const PERMANENT_HTTP_STATUSES = new Set([400, 401, 403, 404, 501]);
+
 // ---- HTTP 限流 / 服务端波动（免费池 Kilo 高峰 429/5xx，2026-10）----
 //
 // 免费池专属恢复策略（spec）：只随 opts.httpStatusClassified 显式开启，缺省
@@ -152,6 +175,38 @@ export interface TransientClassificationOptions {
   httpStatusClassified?: boolean;
 }
 
+function hasPermanentHttpStatus(error: unknown, depth = 0): boolean {
+  if (error === null || error === undefined || depth > 5) {
+    return false;
+  }
+  const status = extractHttpStatus(error);
+  if (status !== null && PERMANENT_HTTP_STATUSES.has(status)) {
+    return true;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  return cause === undefined ? false : hasPermanentHttpStatus(cause, depth + 1);
+}
+
+/**
+ * 识别系统资源 / CPU 过载类错误（递归检查 cause 链）。
+ * 只要错误链上任意节点携带永久性 HTTP 状态码（400/401/403/404/501），
+ * 一律排除返回 false，避免把配置错误、鉴权失效或资源不存在误判为可重试过载。
+ */
+export function isResourceOverloadError(error: unknown, depth = 0): boolean {
+  if (error === null || error === undefined || depth > 5) {
+    return false;
+  }
+  if (hasPermanentHttpStatus(error, depth)) {
+    return false;
+  }
+  const msg = messageOf(error);
+  if (RESOURCE_OVERLOAD_PATTERNS.some((pattern) => msg.includes(pattern))) {
+    return true;
+  }
+  const cause = (error as { cause?: unknown }).cause;
+  return cause === undefined ? false : isResourceOverloadError(cause, depth + 1);
+}
+
 export function isTransientAcquisitionError(
   error: unknown,
   depth = 0,
@@ -159,6 +214,10 @@ export function isTransientAcquisitionError(
 ): boolean {
   if (error === null || error === undefined || depth > 5) {
     return false;
+  }
+  // 系统/上游资源过载对全用户生效（不受 httpStatusClassified 门控限制）。
+  if (isResourceOverloadError(error, depth)) {
+    return true;
   }
   const httpStatusClassified = opts?.httpStatusClassified === true;
   // 门控开启后的状态类判定走 nodeCarriesHttpStatusShape（与 agent-error.ts 的

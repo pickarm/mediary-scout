@@ -15,11 +15,16 @@ import type { PersistedWorkflowRunSnapshot, QueueClaimOptions, WorkflowRepositor
 import {
   AUTO_REQUEUE_BACKOFF_MS,
   AUTO_REQUEUE_MAX,
+  OVERLOAD_REQUEUE_BACKOFF_MS,
+  OVERLOAD_REQUEUE_MAX,
   claimNextQueuedRun,
   failWorkflowRun,
   requeueWorkflowRunForRetry,
 } from "./repository.js";
-import { isTransientAcquisitionError } from "./acquisition-v2/transient-error.js";
+import {
+  isResourceOverloadError,
+  isTransientAcquisitionError,
+} from "./acquisition-v2/transient-error.js";
 import type { JevJudge } from "./jev-judge.js";
 import { stagingFailureAuditEvents } from "./acquisition-v2/directory-lifecycle.js";
 import { hasTransferAttemptedOnThrow } from "./acquisition-v2/orchestrator.js";
@@ -360,8 +365,12 @@ export async function handleWorkflowRunFailure(input: {
   // r6 M）。非 LLM 排除保留：网盘/PanSou/Prowlarr 的 429/5xx 不因此进门，
   // BYO 维持既有保守连接类分类 —— Kilo 免费池的恢复策略不扩大到别人的
   // 失败上（Copilot r5 M）。
-  const transient = isTransientForRun(error, input.llmConfig);
-  const willRetry = transient && priorCount < AUTO_REQUEUE_MAX;
+  const overload = isResourceOverloadError(error);
+  const transient = overload || isTransientForRun(error, input.llmConfig);
+  const maxRetries = overload ? OVERLOAD_REQUEUE_MAX : AUTO_REQUEUE_MAX;
+  const backoffSchedule = overload ? OVERLOAD_REQUEUE_BACKOFF_MS : AUTO_REQUEUE_BACKOFF_MS;
+  const retryMinutes = Math.round((backoffSchedule[priorCount] ?? backoffSchedule.at(-1)!) / 60_000);
+  const willRetry = transient && priorCount < maxRetries;
 
   // A staging dir that survived the harness cleanup on this failed body rides on
   // the error (attachStagingLeaks). This handler is the ONLY persist path for a
@@ -375,22 +384,33 @@ export async function handleWorkflowRunFailure(input: {
   let report: NotificationReport;
   let workflowRun;
   if (willRetry) {
-    workflowRun = requeueWorkflowRunForRetry(claimedRun, errorMessage, nowIso);
-    const minutes = Math.round((AUTO_REQUEUE_BACKOFF_MS[priorCount] ?? 0) / 60_000);
+    workflowRun = requeueWorkflowRunForRetry(
+      claimedRun,
+      errorMessage,
+      nowIso,
+      overload ? "overload" : "transient",
+    );
     // 把真实报因摘要带进「重试中」通知——以前一律「网络波动」把根因藏了,
     // 用户和我们都得翻日志才知道发生了什么(issue #196)。摘要已脱敏+截断,
     // 不会把 cookie/token 泄进推送渠道;原始错误仍在日志/auditEvents 里。
     report = failureReport(claimed, "retrying", [
-      `网络波动 · 第 ${priorCount + 1} 次自动重试,约 ${minutes} 分钟后`,
+      overload
+        ? `系统或上游接口负载过高，已排队等待退避重试（第 ${priorCount + 1}/${maxRetries} 次，约 ${retryMinutes} 分钟后重试）`
+        : `网络波动 · 第 ${priorCount + 1} 次自动重试,约 ${retryMinutes} 分钟后`,
       `原因:${summarizeErrorForNotification(errorMessage)}`,
     ]);
   } else {
     workflowRun = failWorkflowRun(claimedRun, errorMessage, nowIso);
     // 免费档 + 可明确识别的 LLM 调用失败 → 首行换成点名 Kilo 的指引；其余
-    // （含重试耗尽的网络中断）保持 agnostic 现状。
+    // （含重试耗尽的网络中断与过载）保持 agnostic 现状。
     const headline = failureHeadline({ error, llmConfig: input.llmConfig });
     report = failureReport(claimed, "failed", [
-      headline ?? (transient ? `网络中断,已自动重试 ${priorCount} 次仍失败` : "获取失败"),
+      headline ??
+        (overload
+          ? `系统或上游接口持续过载，已自动退避重试 ${priorCount} 次仍失败`
+          : transient
+            ? `网络中断,已自动重试 ${priorCount} 次仍失败`
+            : "获取失败"),
       // Pushed verbatim by formatReportPushText, so the same redaction as the retry
       // line; the raw message stays in the run row (failWorkflowRun) for forensics.
       summarizeErrorForNotification(errorMessage),
@@ -411,9 +431,14 @@ export async function handleWorkflowRunFailure(input: {
   // deletes — the 《出入平安》 timeout cause (2026-09-24) had to be dug out of dead
   // Postgres heap tuples. Same redaction as the push line.
   // Emitted BEFORE persistence: if the save below rejects, this line is the only record.
+  const overloadLogSuffix = overload
+    ? willRetry
+      ? ` 系统或上游接口负载过高，已排队等待退避重试（第 ${priorCount + 1}/${maxRetries} 次，约 ${retryMinutes} 分钟后重试）`
+      : ` 系统或上游接口持续过载，已自动退避重试 ${priorCount} 次仍失败`
+    : "";
   console.log(
     `[workflow] run ${claimed.workflowRun.id} ${claimed.workflowRun.kind} ${willRetry ? "auto_requeued" : "failed"}` +
-      ` (storage ${claimed.connectedStorageId ?? "-"}): ${summarizeErrorForNotification(errorMessage)}`,
+      ` (storage ${claimed.connectedStorageId ?? "-"})${overloadLogSuffix}: ${summarizeErrorForNotification(errorMessage)}`,
   );
   // saveWorkflowRunSnapshot DELETES the season's episode bucket then re-inserts
   // only what we pass. The two branches need OPPOSITE handling:

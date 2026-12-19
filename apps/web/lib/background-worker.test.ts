@@ -12,8 +12,12 @@ vi.mock("./workflow-runtime", () => ({
 }));
 
 import {
+  DEFAULT_CPU_BACKPRESSURE_PERCENT,
+  createCpuUsageSampler,
   defaultRuntime,
   drainQueueOnce,
+  resolveCpuBackpressureThreshold,
+  sampleCpuUsagePercent,
   startBackgroundWorker,
   __resetBackgroundWorkerForTests,
 } from "./background-worker";
@@ -685,6 +689,123 @@ describe("drainQueueOnce — several queued runs at once (the 同时处理 setti
       expect(error).toHaveBeenCalledWith(expect.stringContaining("drain failed: db down"));
     } finally {
       error.mockRestore();
+    }
+  });
+});
+
+describe("CPU backpressure buffer before claiming queued runs", () => {
+  beforeEach(() => {
+    __resetBackgroundWorkerForTests();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    __resetBackgroundWorkerForTests();
+  });
+
+  it("defaults threshold to 90% and clamps MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT to 50-99", () => {
+    expect(DEFAULT_CPU_BACKPRESSURE_PERCENT).toBe(90);
+    expect(resolveCpuBackpressureThreshold({})).toBe(90);
+    expect(resolveCpuBackpressureThreshold({ MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT: "not-a-number" })).toBe(90);
+    expect(resolveCpuBackpressureThreshold({ MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT: "10" })).toBe(50);
+    expect(resolveCpuBackpressureThreshold({ MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT: "120" })).toBe(99);
+    expect(resolveCpuBackpressureThreshold({ MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT: "75" })).toBe(75);
+  });
+
+  it("computes CPU busy percentage from snapshot deltas and fails open on missing baseline", async () => {
+    const snapshots = [
+      { idle: 100, total: 200 },
+      { idle: 110, total: 300 }, // delta idle=10, total=100 → 90% busy
+    ];
+    let idx = 0;
+    const readTotals = () => snapshots[idx++] ?? null;
+    const pct = await sampleCpuUsagePercent({
+      readTotals,
+      windowMs: 1,
+      sleep: async () => undefined,
+    });
+    expect(pct).toBeCloseTo(90, 5);
+
+    let time = 0;
+    const samplerSnapshots = [
+      { idle: 100, total: 200 },
+      { idle: 105, total: 300 }, // 95% busy
+      { idle: 155, total: 400 }, // 50% busy
+    ];
+    let sIdx = 0;
+    const sampler = createCpuUsageSampler({
+      readTotals: () => samplerSnapshots[sIdx++] ?? null,
+      now: () => time,
+      minWindowMs: 200,
+    });
+    expect(sampler.sample()).toBeNull(); // 首次仅建基线
+    time = 250;
+    expect(sampler.sample()).toBeCloseTo(95, 5);
+    time = 300; // 不足窗口，复用读数
+    expect(sampler.sample()).toBeCloseTo(95, 5);
+    time = 600;
+    expect(sampler.sample()).toBeCloseTo(50, 5);
+  });
+
+  it("skips claiming new runs and rate-limits warning logs to once per 60s when CPU exceeds threshold", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      vi.stubEnv("MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT", "85");
+      let clockMs = 1_000;
+      const runNext = vi.fn(async () => ({ status: "ran" }));
+      const runScheduled = vi.fn(async () => undefined);
+      const highCpu = async () => 92.4;
+
+      const d1 = await drainQueueOnce({
+        runNext,
+        runScheduled,
+        sampleCpuUsagePercent: highCpu,
+        now: () => clockMs,
+      });
+      expect(d1).toBe(0);
+      expect(runNext).not.toHaveBeenCalled();
+      expect(runScheduled).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toContain("92.4%");
+      expect(warn.mock.calls[0]?.[0]).toContain("85%");
+
+      // 30 秒后仍过高：继续暂缓，但不重复刷屏警告日志。
+      clockMs += 30_000;
+      const d2 = await drainQueueOnce({
+        runNext,
+        runScheduled,
+        sampleCpuUsagePercent: highCpu,
+        now: () => clockMs,
+      });
+      expect(d2).toBe(0);
+      expect(runNext).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      // 满 60 秒后再次记录警告。
+      clockMs += 30_000;
+      await drainQueueOnce({
+        runNext,
+        runScheduled,
+        sampleCpuUsagePercent: highCpu,
+        now: () => clockMs,
+      });
+      expect(warn).toHaveBeenCalledTimes(2);
+
+      // CPU 回落至阈值以内后自动恢复出队。
+      const recoveredRunNext = vi
+        .fn<() => Promise<{ status: string }>>()
+        .mockResolvedValueOnce({ status: "ran" })
+        .mockResolvedValueOnce({ status: "idle" });
+      const d4 = await drainQueueOnce({
+        runNext: recoveredRunNext,
+        runScheduled,
+        sampleCpuUsagePercent: async () => 60,
+        now: () => clockMs + 5_000,
+      });
+      expect(d4).toBe(1);
+      expect(recoveredRunNext).toHaveBeenCalledTimes(2);
+      expect(runScheduled).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
     }
   });
 });
