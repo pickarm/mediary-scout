@@ -6,6 +6,10 @@ import { GET } from "./route";
 const LIVE_CONTENT =
   "https://account.guangyapan.com/__/auth/device/?client_id=aMe-8VSlkrbQXpUR&scope=user%20profile%20sso%20offline";
 
+// The updated shape returned on 2026-12-19 under www.guangyapan.com.
+const NEW_LIVE_CONTENT =
+  "https://www.guangyapan.com/auth/device?client_id=aMe-8VSlkrbQXpUR&scope=user+profile+sso+offline&user_code=AWsmgtbkMAKZXhz9mQ";
+
 function req(content?: string) {
   const url = new URL("http://localhost/api/guangya/qrcode/image");
   if (content !== undefined) url.searchParams.set("content", content);
@@ -13,8 +17,12 @@ function req(content?: string) {
 }
 
 describe("GET /api/guangya/qrcode/image", () => {
-  it("renders a PNG for the real verification_url", async () => {
-    const res = await GET(req(LIVE_CONTENT));
+  it.each([
+    ["legacy account host", LIVE_CONTENT],
+    ["new www host", NEW_LIVE_CONTENT],
+    ["root domain", "https://guangyapan.com/auth/device"],
+  ])("renders a PNG for %s", async (_label, content) => {
+    const res = await GET(req(content));
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Type")).toBe("image/png");
     expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -28,6 +36,8 @@ describe("GET /api/guangya/qrcode/image", () => {
   it.each([
     ["another host", "https://evil.example.com/__/auth/device/?client_id=x"],
     ["lookalike host", "https://account.guangyapan.com.evil.com/x"],
+    ["suffix lookalike host", "https://evilguangyapan.com/auth/device"],
+    ["userinfo spoof", "https://guangyapan.com@evil.example.com/auth/device"],
     ["plain http", "http://account.guangyapan.com/__/auth/device/"],
     ["not a url", "hello"],
     ["empty", ""],
