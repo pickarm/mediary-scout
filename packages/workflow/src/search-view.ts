@@ -36,6 +36,8 @@ export interface MediaSearchCandidate {
   posterPath: string | null;
   backdropPath: string | null;
   seasons: MediaSearchSeason[];
+  voteAverage?: number | null;
+  voteCount?: number | null;
 }
 
 export interface MediaSearchProvider {
@@ -89,6 +91,8 @@ export interface SearchCandidateCard {
   latestAiredEpisode: number | null;
   /** All known seasons of the title (tv), for per-season request entries. */
   seasonNumbers: number[];
+  voteAverage?: number | null;
+  voteCount?: number | null;
   action: SearchCandidateAction;
 }
 
@@ -227,6 +231,53 @@ async function buildMovieActionLookup(
   };
 }
 
+export function effectiveTmdbRating(candidate: {
+  voteAverage?: number | null;
+  voteCount?: number | null;
+}): number | null {
+  if (
+    typeof candidate.voteAverage !== "number" ||
+    !Number.isFinite(candidate.voteAverage) ||
+    candidate.voteAverage <= 0
+  ) {
+    return null;
+  }
+  if (
+    typeof candidate.voteCount === "number" &&
+    Number.isFinite(candidate.voteCount) &&
+    candidate.voteCount <= 0
+  ) {
+    return null;
+  }
+  return candidate.voteAverage;
+}
+
+function normalizedVoteCount(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
+}
+
+export function sortSearchCandidatesByRating<
+  T extends { voteAverage?: number | null; voteCount?: number | null },
+>(candidates: readonly T[]): T[] {
+  return candidates
+    .map((item, index) => ({
+      item,
+      index,
+      rating: effectiveTmdbRating(item),
+      votes: normalizedVoteCount(item.voteCount) ?? 0,
+    }))
+    .sort((left, right) => {
+      if (left.rating !== null && right.rating === null) return -1;
+      if (left.rating === null && right.rating !== null) return 1;
+      if (left.rating !== null && right.rating !== null) {
+        if (left.rating !== right.rating) return right.rating - left.rating;
+        if (left.votes !== right.votes) return right.votes - left.votes;
+      }
+      return left.index - right.index;
+    })
+    .map((entry) => entry.item);
+}
+
 export async function getSearchPageView(input: {
   query: string;
   provider: MediaSearchProvider;
@@ -294,7 +345,8 @@ export async function getSearchPageView(input: {
     }
   }
 
-  const movieLookup = await buildMovieActionLookup(candidates, input.repository, now(), input.scope);
+  const sortedCandidates = sortSearchCandidatesByRating(candidates);
+  const movieLookup = await buildMovieActionLookup(sortedCandidates, input.repository, now(), input.scope);
 
   return {
     query,
@@ -302,7 +354,7 @@ export async function getSearchPageView(input: {
     cacheStatus: cached ? "hit" : "miss",
     ...(interpretedQuery === undefined ? {} : { interpretedQuery }),
     candidates: await Promise.all(
-      candidates.map((candidate) => toCandidateCard(candidate, input.repository, movieLookup)),
+      sortedCandidates.map((candidate) => toCandidateCard(candidate, input.repository, movieLookup)),
     ),
   };
 }
@@ -423,6 +475,8 @@ async function toCandidateCard(
       candidate.mediaType === "tv"
         ? candidate.seasons.map((season) => season.seasonNumber).sort((a, b) => a - b)
         : [],
+    voteAverage: effectiveTmdbRating(candidate),
+    voteCount: normalizedVoteCount(candidate.voteCount),
     action:
       candidate.mediaType === "movie" && movieLookup
         ? // A movie tracks as a degenerate one-"episode" anchor season; once it

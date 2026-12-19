@@ -5,6 +5,7 @@ import {
   InMemoryMediaSearchCache,
   InMemoryWorkflowRepository,
   reserveMovie,
+  sortSearchCandidatesByRating,
   type MediaSearchCandidate,
   type MediaSearchProvider,
   type MediaTitle,
@@ -659,6 +660,46 @@ describe("getSearchPageView", () => {
     expect(view.candidates).toHaveLength(1);
     expect(listActiveSpy).not.toHaveBeenCalled();
     expect(listTrackedSpy).not.toHaveBeenCalled();
+  });
+
+  it("sorts search candidates by TMDB rating descending, with tie-breaking by voteCount and unrated items last", async () => {
+    const raw: MediaSearchCandidate[] = [
+      { tmdbId: 1, mediaType: "movie", title: "无评分甲", originalTitle: "U1", year: 2025, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: null },
+      { tmdbId: 2, mediaType: "movie", title: "零分电影", originalTitle: "Z", year: 2025, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: 0, voteCount: 10 },
+      { tmdbId: 3, mediaType: "tv", title: "零票剧集", originalTitle: "ZV", year: 2025, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: 9.8, voteCount: 0 },
+      { tmdbId: 4, mediaType: "movie", title: "低分电影", originalTitle: "L", year: 2024, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: 6.5, voteCount: 200 },
+      { tmdbId: 5, mediaType: "tv", title: "同分少票", originalTitle: "T1", year: 2023, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: 8.5, voteCount: 100 },
+      { tmdbId: 6, mediaType: "movie", title: "同分多票", originalTitle: "T2", year: 2023, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: 8.5, voteCount: 500 },
+      { tmdbId: 7, mediaType: "tv", title: "同分同票先", originalTitle: "T3", year: 2022, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: 9.0, voteCount: 300 },
+      { tmdbId: 8, mediaType: "movie", title: "同分同票后", originalTitle: "T4", year: 2022, overview: "", posterPath: null, backdropPath: null, seasons: [], voteAverage: 9.0, voteCount: 300 },
+      { tmdbId: 9, mediaType: "tv", title: "未设评分乙", originalTitle: "U2", year: 2021, overview: "", posterPath: null, backdropPath: null, seasons: [] },
+    ];
+    const originalIds = raw.map((c) => c.tmdbId);
+    const sorted = sortSearchCandidatesByRating(raw);
+
+    expect(raw.map((c) => c.tmdbId)).toEqual(originalIds);
+    expect(sorted.map((c) => c.tmdbId)).toEqual([7, 8, 6, 5, 4, 1, 2, 3, 9]);
+
+    const cache = new InMemoryMediaSearchCache();
+    await cache.set("排序测试", raw);
+    const view = await getSearchPageView({
+      query: "排序测试",
+      provider: countingSearchProvider([]),
+      cache,
+      repository: new InMemoryWorkflowRepository(),
+    });
+    expect(view.cacheStatus).toBe("hit");
+    expect(view.candidates.map((c) => ({ id: c.tmdbId, voteAverage: c.voteAverage }))).toEqual([
+      { id: 7, voteAverage: 9.0 },
+      { id: 8, voteAverage: 9.0 },
+      { id: 6, voteAverage: 8.5 },
+      { id: 5, voteAverage: 8.5 },
+      { id: 4, voteAverage: 6.5 },
+      { id: 1, voteAverage: null },
+      { id: 2, voteAverage: null },
+      { id: 3, voteAverage: null },
+      { id: 9, voteAverage: null },
+    ]);
   });
 });
 

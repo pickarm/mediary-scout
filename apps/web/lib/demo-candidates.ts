@@ -55,6 +55,8 @@ export const demoCandidates: MediaSearchCandidate[] = [
         latestAiredEpisode: 14,
       },
     ],
+    voteAverage: null,
+    voteCount: 0,
   },
   {
     tmdbId: 1396,
@@ -92,6 +94,8 @@ export const demoCandidates: MediaSearchCandidate[] = [
         latestAiredEpisode: 16,
       },
     ],
+    voteAverage: 8.9,
+    voteCount: 14500,
   },
   {
     tmdbId: 1311031,
@@ -103,5 +107,7 @@ export const demoCandidates: MediaSearchCandidate[] = [
     posterPath: "/bhIytk0hlaHmGrQFY9P7bWhZZfC.jpg",
     backdropPath: "/1RgPyOhN4DRs225BGTlHJqCudII.jpg",
     seasons: [],
+    voteAverage: 7.4,
+    voteCount: 120,
   },
 ];

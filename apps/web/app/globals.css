@@ -618,6 +618,7 @@ p {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  align-items: center;
   margin-top: auto;
 }
 
@@ -5978,7 +5979,8 @@ button.filter-pill {
 
 /* ---------- 详情页评分、类型标签、演职员横条与单集信息 ---------- */
 
-.hub-rating-badge {
+.hub-rating-badge,
+.candidate-meta .hub-rating-badge {
   color: #ffd479;
   background: rgba(255, 180, 50, 0.14);
   border: 1px solid rgba(255, 180, 50, 0.45);

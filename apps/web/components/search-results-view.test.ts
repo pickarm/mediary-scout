@@ -39,6 +39,7 @@ import { createElement, isValidElement, type ReactElement, type ReactNode } from
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   filterSearchResultItems,
+  formatTmdbRating,
   SearchResultsView,
   type SearchResultCardItem,
 } from "./search-results-view";
@@ -82,6 +83,18 @@ function find(node: ReactNode, match: (element: ReactElement) => boolean): React
   if (match(element)) return element;
   return find(element.props.children, match);
 }
+
+describe("formatTmdbRating", () => {
+  it("将有效正数评分保留 1 位小数，无效或零票返回 null", () => {
+    expect(formatTmdbRating(8.94, 14500)).toBe("8.9");
+    expect(formatTmdbRating(7, undefined)).toBe("7.0");
+    expect(formatTmdbRating(0, 10)).toBeNull();
+    expect(formatTmdbRating(null, 10)).toBeNull();
+    expect(formatTmdbRating(undefined, 10)).toBeNull();
+    expect(formatTmdbRating(Number.NaN, 10)).toBeNull();
+    expect(formatTmdbRating(9.5, 0)).toBeNull();
+  });
+});
 
 describe("filterSearchResultItems", () => {
   const list: SearchResultCardItem[] = [
@@ -154,5 +167,39 @@ describe("SearchResultsView", () => {
     );
     expect(markup).toContain("当前筛选下没有剧集结果");
     expect(markup).toContain("查看全部 (1)");
+  });
+
+  it("展示按 TMDB 评分排序提示、星标评分徽章与暂无评分，并在筛选后维持顺序", () => {
+    const items: SearchResultCardItem[] = [
+      item({ tmdbId: 1396, mediaType: "tv", title: "绝命毒师", voteAverage: 8.9, voteCount: 14500, seasonNumbers: [1] }),
+      item({ tmdbId: 1311031, mediaType: "movie", title: "我的僵尸女儿", voteAverage: 7.4, voteCount: 120 }),
+      item({ tmdbId: 289271, mediaType: "tv", title: "翘楚", voteAverage: null, voteCount: 0, seasonNumbers: [1] }),
+    ];
+
+    const markup = renderToStaticMarkup(
+      createElement(SearchResultsView, {
+        query: "20",
+        cacheStatus: "miss",
+        items,
+      }),
+    );
+
+    expect(markup).toContain("按 TMDB 评分排序");
+    expect(markup).toContain("TMDB 8.9");
+    expect(markup).toContain("TMDB 7.4");
+    expect(markup).toContain("暂无评分");
+    expect(markup.indexOf("绝命毒师")).toBeLessThan(markup.indexOf("我的僵尸女儿"));
+    expect(markup.indexOf("我的僵尸女儿")).toBeLessThan(markup.indexOf("翘楚"));
+
+    h.filter = "tv";
+    const tvMarkup = renderToStaticMarkup(
+      createElement(SearchResultsView, {
+        query: "20",
+        cacheStatus: "miss",
+        items,
+      }),
+    );
+    expect(tvMarkup.indexOf("绝命毒师")).toBeLessThan(tvMarkup.indexOf("翘楚"));
+    expect(tvMarkup).not.toContain("我的僵尸女儿");
   });
 });

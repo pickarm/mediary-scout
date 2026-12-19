@@ -729,6 +729,125 @@ describe("TmdbSearchProvider", () => {
     ]);
   });
 
+  it("parses vote_average and vote_count for search results and falls back to TV details vote_average", async () => {
+    const provider = new TmdbSearchProvider({
+      readToken: "token",
+      baseURL: "https://tmdb.test/3",
+      fetchJson: async (url) => {
+        if (url.includes("/search/multi?")) {
+          return {
+            results: [
+              {
+                id: 501,
+                media_type: "movie",
+                title: "高分电影",
+                original_title: "Top Movie",
+                release_date: "2024-05-01",
+                overview: "",
+                poster_path: null,
+                backdrop_path: null,
+                vote_average: 8.6,
+                vote_count: 1200.9,
+              },
+              {
+                id: 502,
+                media_type: "tv",
+                name: "回退详情评分剧集",
+                original_name: "Fallback Show",
+                first_air_date: "2023-03-01",
+                overview: "",
+                poster_path: null,
+                backdrop_path: null,
+                vote_average: 0,
+                vote_count: 35,
+              },
+              {
+                id: 503,
+                media_type: "tv",
+                name: "自带评分剧集",
+                original_name: "Rated Show",
+                first_air_date: "2022-02-01",
+                overview: "",
+                poster_path: null,
+                backdrop_path: null,
+                vote_average: 9.1,
+                vote_count: 880,
+              },
+            ],
+          };
+        }
+        if (url.includes("/tv/502?")) {
+          return {
+            id: 502,
+            name: "回退详情评分剧集",
+            original_name: "Fallback Show",
+            first_air_date: "2023-03-01",
+            number_of_episodes: 10,
+            vote_average: 7.8,
+            seasons: [{ season_number: 1, episode_count: 10 }],
+          };
+        }
+        if (url.includes("/tv/503?")) {
+          return {
+            id: 503,
+            name: "自带评分剧集",
+            original_name: "Rated Show",
+            first_air_date: "2022-02-01",
+            number_of_episodes: 8,
+            vote_average: 6.0,
+            seasons: [{ season_number: 1, episode_count: 8 }],
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+
+    const candidates = await provider.searchMedia({ query: "评分" });
+    expect(candidates.map((c) => ({ id: c.tmdbId, voteAverage: c.voteAverage, voteCount: c.voteCount }))).toEqual([
+      { id: 501, voteAverage: 8.6, voteCount: 1200 },
+      { id: 502, voteAverage: 7.8, voteCount: 35 },
+      { id: 503, voteAverage: 9.1, voteCount: 880 },
+    ]);
+  });
+
+  it("parses vote_average and vote_count for findByImdbId results", async () => {
+    const provider = new TmdbMetadataProvider({
+      readToken: "token",
+      fetchJson: async () => ({
+        movie_results: [
+          {
+            id: 278,
+            title: "肖申克的救赎",
+            original_title: "The Shawshank Redemption",
+            release_date: "1994-09-23",
+            overview: "",
+            poster_path: null,
+            backdrop_path: null,
+            vote_average: 8.7,
+            vote_count: 26000,
+          },
+        ],
+        tv_results: [
+          {
+            id: 1396,
+            name: "绝命毒师",
+            original_name: "Breaking Bad",
+            first_air_date: "2008-01-20",
+            overview: "",
+            poster_path: null,
+            backdrop_path: null,
+            vote_average: 8.9,
+            vote_count: 14500,
+          },
+        ],
+      }),
+    });
+
+    const found = await provider.findByImdbId("tt0111161");
+    expect(found.movieResults[0]).toMatchObject({ tmdbId: 278, voteAverage: 8.7, voteCount: 26000 });
+    expect(found.tvResults[0]).toMatchObject({ tmdbId: 1396, voteAverage: 8.9, voteCount: 14500 });
+  });
+
   it("excludes announced-but-empty seasons (episode_count 0) from a search candidate", async () => {
     // Bug: the card showed 孤独摇滚 as 共 2 季 (offering an announced Season 2 with
     // no episodes), while the detail page showed 1. A season with no episodes is

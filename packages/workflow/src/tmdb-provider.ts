@@ -973,6 +973,8 @@ type TmdbSearchResult =
       overview: string;
       poster_path: string | null;
       backdrop_path: string | null;
+      vote_average?: number | null;
+      vote_count?: number | null;
     }
   | {
       id: number;
@@ -983,6 +985,8 @@ type TmdbSearchResult =
       overview: string;
       poster_path: string | null;
       backdrop_path: string | null;
+      vote_average?: number | null;
+      vote_count?: number | null;
     };
 
 function parseSearchResults(value: unknown): TmdbSearchResult[] {
@@ -1014,6 +1018,8 @@ function optionalFindMovieCandidate(value: Record<string, unknown>): TmdbSearchC
   if (id === undefined || id <= 0 || !title) {
     return [];
   }
+  const voteAverage = parseVoteAverage(value["vote_average"]);
+  const voteCount = parseVoteCount(value["vote_count"]);
   return [
     movieSearchCandidate({
       id,
@@ -1024,6 +1030,8 @@ function optionalFindMovieCandidate(value: Record<string, unknown>): TmdbSearchC
       overview: stringValue(value["overview"]),
       poster_path: optionalStringOrNull(value["poster_path"]),
       backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+      ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
+      ...(voteCount !== null ? { vote_count: voteCount } : {}),
     }),
   ];
 }
@@ -1034,6 +1042,8 @@ function optionalFindTvCandidate(value: Record<string, unknown>): TmdbSearchCand
   if (id === undefined || id <= 0 || !name) {
     return [];
   }
+  const voteAverage = parseVoteAverage(value["vote_average"]);
+  const voteCount = parseVoteCount(value["vote_count"]);
   return [
     tvSearchCandidate(
       {
@@ -1045,6 +1055,8 @@ function optionalFindTvCandidate(value: Record<string, unknown>): TmdbSearchCand
         overview: stringValue(value["overview"]),
         poster_path: optionalStringOrNull(value["poster_path"]),
         backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+        ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
+        ...(voteCount !== null ? { vote_count: voteCount } : {}),
       },
       null,
     ),
@@ -1058,6 +1070,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
     if (!title) {
       return [];
     }
+    const voteAverage = parseVoteAverage(value["vote_average"]);
+    const voteCount = parseVoteCount(value["vote_count"]);
     return [
       {
         id: numberValue(value["id"]),
@@ -1068,6 +1082,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
         overview: stringValue(value["overview"]),
         poster_path: optionalStringOrNull(value["poster_path"]),
         backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+        ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
+        ...(voteCount !== null ? { vote_count: voteCount } : {}),
       },
     ];
   }
@@ -1076,6 +1092,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
     if (!name) {
       return [];
     }
+    const voteAverage = parseVoteAverage(value["vote_average"]);
+    const voteCount = parseVoteCount(value["vote_count"]);
     return [
       {
         id: numberValue(value["id"]),
@@ -1086,6 +1104,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
         overview: stringValue(value["overview"]),
         poster_path: optionalStringOrNull(value["poster_path"]),
         backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+        ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
+        ...(voteCount !== null ? { vote_count: voteCount } : {}),
       },
     ];
   }
@@ -1094,6 +1114,14 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
 
 function tvSearchCandidate(result: Extract<TmdbSearchResult, { media_type: "tv" }>, details: TmdbTvDetails | null): MediaSearchCandidate {
   const title = normalizeTitle(result.name);
+  const resultVote = typeof result.vote_average === "number" && Number.isFinite(result.vote_average) ? result.vote_average : null;
+  const detailVote = typeof details?.voteAverage === "number" && Number.isFinite(details.voteAverage) ? details.voteAverage : null;
+  const voteAverage =
+    resultVote !== null && resultVote > 0
+      ? resultVote
+      : detailVote !== null && detailVote > 0
+        ? detailVote
+        : resultVote ?? detailVote;
   return {
     tmdbId: result.id,
     mediaType: "tv",
@@ -1104,6 +1132,8 @@ function tvSearchCandidate(result: Extract<TmdbSearchResult, { media_type: "tv" 
     posterPath: result.poster_path,
     backdropPath: result.backdrop_path,
     seasons: details ? searchSeasonsFromTvDetails(details) : [],
+    ...(voteAverage !== null ? { voteAverage } : {}),
+    ...(result.vote_count !== null && result.vote_count !== undefined ? { voteCount: result.vote_count } : {}),
   };
 }
 
@@ -1120,6 +1150,8 @@ function movieSearchCandidate(result: Extract<TmdbSearchResult, { media_type: "m
     posterPath: result.poster_path,
     backdropPath: result.backdrop_path,
     seasons: [],
+    ...(result.vote_average !== null && result.vote_average !== undefined ? { voteAverage: result.vote_average } : {}),
+    ...(result.vote_count !== null && result.vote_count !== undefined ? { voteCount: result.vote_count } : {}),
   };
 }
 
@@ -1246,6 +1278,10 @@ async function mapWithConcurrency<T, R>(
 
 function parseVoteAverage(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseVoteCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null;
 }
 
 function parseGenreNames(genres: unknown): string[] {

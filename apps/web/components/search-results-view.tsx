@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { TriangleAlert } from "lucide-react";
+import { Star, TriangleAlert } from "lucide-react";
 import { showHref } from "@media-track/workflow/scope";
 import type { SearchCandidateCard } from "@media-track/workflow/search-view";
 import { tmdbImageUrl } from "../lib/tmdb-image";
@@ -17,6 +17,28 @@ export interface SearchResultCardItem {
   acquiring: boolean;
   trackedLabel: string | null;
   trackedSeasonNumbers: number[];
+}
+
+/** 格式化 TMDB 评分（保留 1 位小数）；无效、0 分或 0 票时返回 null。 */
+export function formatTmdbRating(
+  voteAverage?: number | null,
+  voteCount?: number | null,
+): string | null {
+  if (
+    typeof voteAverage !== "number" ||
+    !Number.isFinite(voteAverage) ||
+    voteAverage <= 0
+  ) {
+    return null;
+  }
+  if (
+    typeof voteCount === "number" &&
+    Number.isFinite(voteCount) &&
+    voteCount <= 0
+  ) {
+    return null;
+  }
+  return voteAverage.toFixed(1);
 }
 
 /** 按类型筛选搜索结果（纯函数，便于客户端即时切换与单测）。 */
@@ -59,6 +81,7 @@ export function SearchResultsView({
           <h2>结果</h2>
           <p>
             共找到 {items.length} 条结果
+            {items.length > 1 ? " · 按 TMDB 评分排序" : ""}
             {cacheStatus === "hit" ? " · 来自缓存" : ""}
           </p>
           {interpretedQuery ? (
@@ -150,6 +173,7 @@ function CandidateCard({
   );
   const detailHref = showHref(candidate.tmdbId, "search", storageId, candidate.mediaType);
   const posterUrl = tmdbImageUrl(candidate.posterPath, "w342");
+  const ratingLabel = formatTmdbRating(candidate.voteAverage, candidate.voteCount);
   const showDetailButton =
     !acquiring &&
     isTv &&
@@ -233,6 +257,17 @@ function CandidateCard({
           <p className="candidate-overview">{candidate.overview}</p>
         ) : null}
         <div className="candidate-meta">
+          {ratingLabel ? (
+            <span
+              className="hub-badge hub-rating-badge"
+              title="TMDB 评分"
+              aria-label={`TMDB 评分 ${ratingLabel}`}
+            >
+              <Star size={11} aria-hidden /> TMDB {ratingLabel}
+            </span>
+          ) : (
+            <span className="candidate-rating-empty">暂无评分</span>
+          )}
           {isTv && candidate.seasonNumbers.length > 0 ? (
             <span>共 {candidate.seasonNumbers.length} 季</span>
           ) : null}
