@@ -5,7 +5,12 @@ import type {
   TrackedSeason,
 } from "./domain.js";
 import { classifyMediaType } from "./media-classification.js";
-import type { MediaSearchCandidate, MediaSearchProvider } from "./search-view.js";
+import {
+  effectiveTmdbRating,
+  type MediaSearchCandidate,
+  type MediaSearchProvider,
+  type SearchMatchedPerson,
+} from "./search-view.js";
 
 export type TmdbSearchCandidate = MediaSearchCandidate;
 
@@ -65,11 +70,20 @@ function normalizeAccess(access: TmdbAccess): TmdbAccess {
 }
 
 const TMDB_DEAD_ACCESS_TTL_MS = 5 * 60 * 1000;
+const TMDB_V3_API_KEY_RE = /^[a-f0-9]{32}$/i;
 const DEFAULT_SEARCH_MAX_RESULTS = 40;
 const DEFAULT_TV_DETAILS_LIMIT = 8;
 const MAX_SEARCH_PAGES = 3;
+const MAX_MATCHED_PEOPLE = 2;
+const MAX_DISCOVER_PERSON_PAGES = 2;
 const TV_DETAILS_CONCURRENCY = 6;
 const MAX_CAST_MEMBERS = 10;
+const NOISY_PERSON_GENRE_IDS = new Set([10767, 10763]);
+const NOISY_CHARACTER_RE = /\b(?:self|himself|herself|archive\s+footage)\b|^(?:本人|自己)(?:\s|[（(]|$)/i;
+
+function sanitizeTmdbErrorText(text: string): string {
+  return text.replace(/api_key=[^&\s]+/gi, "api_key=***");
+}
 
 /** Shared 5-minute TTL circuit breaker for default-fetch TMDB accesses. */
 const sharedDeadAccesses = new Map<string, number>();
@@ -125,11 +139,16 @@ async function fetchViaAccessChain(
     (error instanceof Error && error.name === "TimeoutError") || /timeout/i.test(String(error));
   const tryOnce = async (list: TmdbAccess[]): Promise<{ ok: true; value: unknown } | { ok: false }> => {
     for (const access of list) {
-      const url = `${access.baseURL}/${path}?${new URLSearchParams(query).toString()}`;
+      const params = new URLSearchParams(query);
       const headers: Record<string, string> = { "Content-Type": "application/json;charset=utf-8" };
       if (access.readToken !== undefined) {
-        headers.Authorization = `Bearer ${access.readToken}`;
+        if (TMDB_V3_API_KEY_RE.test(access.readToken)) {
+          params.set("api_key", access.readToken);
+        } else {
+          headers.Authorization = `Bearer ${access.readToken}`;
+        }
       }
+      const url = `${access.baseURL}/${path}?${params.toString()}`;
       // Per-hop timeout: the DIRECT api.themoviedb.org hop keeps the fail-fast
       // budget (a GFW-blackholed connection must not stall the chain — #68/#69);
       // any OTHER hop is a proxy we chose on purpose (CF Worker / self-hosted),
@@ -185,7 +204,7 @@ async function fetchViaAccessChain(
   if (allErrorsWereNotFound) {
     throw new TmdbNotFoundError(`All ${candidates.length} TMDB access(es) returned HTTP 404`);
   }
-  throw new Error(`All ${candidates.length} TMDB access(es) failed: ${String(lastError)}`);
+  throw new Error(`All ${candidates.length} TMDB access(es) failed: ${sanitizeTmdbErrorText(String(lastError))}`);
 }
 
 /** Build the access list from either the new `accesses` or the legacy single
@@ -472,6 +491,214 @@ export class TmdbSearchProvider implements MediaSearchProvider {
         ? movieSearchCandidate(result)
         : tvSearchCandidate(result, tvDetailsById.get(result.id) ?? null),
     );
+  }
+
+  async searchMediaWithPeople(input: { query: string }): Promise<MediaSearchCandidate[]> {
+    const query = normalizeTitle(input.query);
+    if (!query || this.maxResults <= 0) {
+      return [];
+    }
+
+    const firstPage = await this.get("search/multi", {
+      query,
+      include_adult: "false",
+      language: this.language,
+      page: "1",
+    });
+    const directFirstResults = parseSearchResults(firstPage);
+    const matchedPeople = selectMatchedPeople(parseSearchPeople(firstPage), query);
+
+    if (matchedPeople.length === 0) {
+      return this.finishPlainMultiSearch(query, firstPage, directFirstResults);
+    }
+
+    const personCreditGroups = await mapWithConcurrency(
+      matchedPeople,
+      TV_DETAILS_CONCURRENCY,
+      async (person) => this.fetchPersonCredits(person),
+    );
+    const combinedByKey = new Map<string, TmdbEnrichedSearchResult>();
+
+    for (const item of directFirstResults) {
+      if (isNoisyDirectResult(item)) continue;
+      const key = `${item.media_type}:${item.id}`;
+      if (!combinedByKey.has(key)) {
+        combinedByKey.set(key, { result: item, creditPriority: 0 });
+      }
+    }
+
+    for (const group of personCreditGroups) {
+      for (const entry of group) {
+        const key = `${entry.result.media_type}:${entry.result.id}`;
+        const existing = combinedByKey.get(key);
+        if (!existing || entry.creditPriority > existing.creditPriority) {
+          combinedByKey.set(key, entry);
+        }
+      }
+    }
+
+    const merged = [...combinedByKey.values()];
+    const selected =
+      merged.length > this.maxResults
+        ? [...merged]
+            .sort((left, right) => comparePersonSearchRepresentative(left.result, right.result))
+            .slice(0, this.maxResults)
+        : merged;
+
+    const tvLimit = Math.max(0, this.tvDetailsLimit);
+    const tvItems = selected
+      .filter((entry): entry is TmdbEnrichedSearchResult & { result: Extract<TmdbSearchResult, { media_type: "tv" }> } =>
+        entry.result.media_type === "tv",
+      )
+      .sort((left, right) => compareByRatingForPrefetch(left.result, right.result))
+      .slice(0, tvLimit);
+    const tvDetailsById = new Map<number, TmdbTvDetails | null>();
+
+    await mapWithConcurrency(tvItems, TV_DETAILS_CONCURRENCY, async (entry) => {
+      try {
+        tvDetailsById.set(entry.result.id, await this.getTvDetails(entry.result.id));
+      } catch {
+        tvDetailsById.set(entry.result.id, null);
+      }
+    });
+
+    return selected.map((entry) => {
+      const base =
+        entry.result.media_type === "movie"
+          ? movieSearchCandidate(entry.result)
+          : tvSearchCandidate(entry.result, tvDetailsById.get(entry.result.id) ?? null);
+      return {
+        ...base,
+        ...(entry.matchedPerson ? { matchedPerson: entry.matchedPerson } : {}),
+        ...(entry.characterName ? { characterName: entry.characterName } : {}),
+        ...(entry.creditRole ? { creditRole: entry.creditRole } : {}),
+      };
+    });
+  }
+
+  private async finishPlainMultiSearch(
+    query: string,
+    firstPage: unknown,
+    firstResults: readonly TmdbSearchResult[],
+  ): Promise<MediaSearchCandidate[]> {
+    const rawResults: TmdbSearchResult[] = [...firstResults];
+    const totalPages = parseTotalPages(firstPage);
+    let deduped = dedupeSearchResults(rawResults);
+
+    if (deduped.length < this.maxResults && totalPages > 1) {
+      const lastPage = Math.min(totalPages, MAX_SEARCH_PAGES);
+      const extraPages = Array.from({ length: lastPage - 1 }, (_, index) => index + 2);
+      const outcomes = await Promise.allSettled(
+        extraPages.map((page) =>
+          this.get("search/multi", {
+            query,
+            include_adult: "false",
+            language: this.language,
+            page: String(page),
+          }),
+        ),
+      );
+      for (const outcome of outcomes) {
+        if (outcome.status === "fulfilled") {
+          rawResults.push(...parseSearchResults(outcome.value));
+        }
+      }
+      deduped = dedupeSearchResults(rawResults);
+    }
+
+    const results = deduped.slice(0, this.maxResults);
+    const tvLimit = Math.max(0, this.tvDetailsLimit);
+    const tvItems = results
+      .filter((result): result is Extract<TmdbSearchResult, { media_type: "tv" }> => result.media_type === "tv")
+      .slice(0, tvLimit);
+    const tvDetailsById = new Map<number, TmdbTvDetails | null>();
+
+    await mapWithConcurrency(tvItems, TV_DETAILS_CONCURRENCY, async (tv) => {
+      try {
+        tvDetailsById.set(tv.id, await this.getTvDetails(tv.id));
+      } catch {
+        tvDetailsById.set(tv.id, null);
+      }
+    });
+
+    return results.map((result) =>
+      result.media_type === "movie"
+        ? movieSearchCandidate(result)
+        : tvSearchCandidate(result, tvDetailsById.get(result.id) ?? null),
+    );
+  }
+
+  private async fetchPersonCredits(person: TmdbSearchPersonResult): Promise<TmdbEnrichedSearchResult[]> {
+    const matchedPerson: SearchMatchedPerson = {
+      id: person.id,
+      name: person.name,
+      originalName: person.original_name || person.name,
+      knownForDepartment: person.known_for_department,
+      profilePath: person.profile_path,
+    };
+
+    try {
+      const raw = await this.get(`person/${person.id}/combined_credits`, {
+        language: this.language,
+      });
+      return parsePersonCombinedCredits(raw, matchedPerson, person.known_for_department);
+    } catch {
+      return this.fetchPersonCreditsFallback(person, matchedPerson);
+    }
+  }
+
+  private async fetchPersonCreditsFallback(
+    person: TmdbSearchPersonResult,
+    matchedPerson: SearchMatchedPerson,
+  ): Promise<TmdbEnrichedSearchResult[]> {
+    const byKey = new Map<string, TmdbEnrichedSearchResult>();
+    const addEntry = (item: TmdbSearchResult) => {
+      if (isNoisyDirectResult(item)) return;
+      const key = `${item.media_type}:${item.id}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, {
+          result: item,
+          matchedPerson,
+          creditRole: person.known_for_department === "Directing" ? "director" : "cast",
+          creditPriority: 1,
+        });
+      }
+    };
+
+    try {
+      const firstDiscover = await this.get("discover/movie", {
+        with_cast: String(person.id),
+        include_adult: "false",
+        language: this.language,
+        sort_by: "popularity.desc",
+        page: "1",
+      });
+      for (const item of parseDiscoverMovieResults(firstDiscover)) {
+        addEntry(item);
+      }
+      const totalPages = parseTotalPages(firstDiscover);
+      if (totalPages > 1 && MAX_DISCOVER_PERSON_PAGES >= 2) {
+        const secondDiscover = await this.get("discover/movie", {
+          with_cast: String(person.id),
+          include_adult: "false",
+          language: this.language,
+          sort_by: "popularity.desc",
+          page: "2",
+        }).catch(() => null);
+        if (secondDiscover) {
+          for (const item of parseDiscoverMovieResults(secondDiscover)) {
+            addEntry(item);
+          }
+        }
+      }
+    } catch {
+      // 降级电影拉取失败时仍保留 search/multi 的 known_for 代表作（含电影与剧集）
+    }
+
+    for (const item of person.known_for) {
+      addEntry(item);
+    }
+    return [...byKey.values()];
   }
 
   private async getTvDetails(tmdbId: number): Promise<TmdbTvDetails> {
@@ -975,6 +1202,8 @@ type TmdbSearchResult =
       backdrop_path: string | null;
       vote_average?: number | null;
       vote_count?: number | null;
+      popularity?: number;
+      genre_ids?: number[];
     }
   | {
       id: number;
@@ -987,7 +1216,274 @@ type TmdbSearchResult =
       backdrop_path: string | null;
       vote_average?: number | null;
       vote_count?: number | null;
+      popularity?: number;
+      genre_ids?: number[];
     };
+
+interface TmdbSearchPersonResult {
+  id: number;
+  name: string;
+  original_name: string;
+  known_for_department: string;
+  profile_path: string | null;
+  popularity: number;
+  known_for: TmdbSearchResult[];
+  rankIndex: number;
+}
+
+interface TmdbEnrichedSearchResult {
+  result: TmdbSearchResult;
+  matchedPerson?: SearchMatchedPerson;
+  characterName?: string;
+  creditRole?: "cast" | "director";
+  creditPriority: number;
+}
+
+function parseGenreIdArray(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is number => typeof item === "number" && Number.isFinite(item));
+}
+
+function parsePopularity(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function isNoisyDirectResult(result: TmdbSearchResult): boolean {
+  return Boolean(result.genre_ids?.some((id) => NOISY_PERSON_GENRE_IDS.has(id)));
+}
+
+function isNoisyPersonCredit(entry: Record<string, unknown>, isCast: boolean): boolean {
+  if (entry["adult"] === true) return true;
+  const genreIds = parseGenreIdArray(entry["genre_ids"]);
+  if (genreIds.some((id) => NOISY_PERSON_GENRE_IDS.has(id))) return true;
+  if (isCast) {
+    const character = stringValue(entry["character"]).trim();
+    if (character && NOISY_CHARACTER_RE.test(character)) return true;
+    if (genreIds.includes(99) && !character) return true;
+  }
+  return false;
+}
+
+function normalizePersonMatchKey(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s·・•.'’_-]+/g, "");
+}
+
+function parseSearchPeople(value: unknown): TmdbSearchPersonResult[] {
+  if (!isRecord(value) || !Array.isArray(value["results"])) {
+    return [];
+  }
+  const people: TmdbSearchPersonResult[] = [];
+  value["results"].forEach((raw, rankIndex) => {
+    if (!isRecord(raw) || raw["media_type"] !== "person") return;
+    const id = optionalNumberValue(raw["id"]);
+    const name = normalizeTitle(stringValue(raw["name"]));
+    if (id === undefined || id <= 0 || !name) return;
+    const knownFor = Array.isArray(raw["known_for"])
+      ? raw["known_for"].filter(isRecord).flatMap(optionalSearchResult)
+      : [];
+    people.push({
+      id,
+      name,
+      original_name: normalizeTitle(stringValue(raw["original_name"])) || name,
+      known_for_department: stringValue(raw["known_for_department"]).trim() || "Acting",
+      profile_path: optionalStringOrNull(raw["profile_path"]),
+      popularity: parsePopularity(raw["popularity"]) ?? 0,
+      known_for: knownFor,
+      rankIndex,
+    });
+  });
+  return people;
+}
+
+function selectMatchedPeople(
+  people: readonly TmdbSearchPersonResult[],
+  query: string,
+): TmdbSearchPersonResult[] {
+  const queryKey = normalizePersonMatchKey(query);
+  if (!queryKey) return [];
+
+  const isExact = (person: TmdbSearchPersonResult): boolean =>
+    normalizePersonMatchKey(person.name) === queryKey ||
+    normalizePersonMatchKey(person.original_name) === queryKey;
+
+  const eligible = people
+    .filter((person) => {
+      const exact = isExact(person);
+      if (!(person.rankIndex < 5 || exact)) return false;
+      if (!(person.rankIndex === 0 || exact)) return false;
+      return person.known_for.length > 0 || person.popularity >= 1;
+    })
+    .sort((left, right) => {
+      const leftExact = isExact(left) ? 1 : 0;
+      const rightExact = isExact(right) ? 1 : 0;
+      if (leftExact !== rightExact) return rightExact - leftExact;
+      if (left.popularity !== right.popularity) return right.popularity - left.popularity;
+      return left.rankIndex - right.rankIndex;
+    });
+
+  if (eligible.length <= 1) {
+    return [...eligible];
+  }
+  const first = eligible[0]!;
+  const second = eligible[1]!;
+  if (isExact(first) && (!isExact(second) || first.popularity >= second.popularity * 3)) {
+    return [first];
+  }
+  return eligible.slice(0, MAX_MATCHED_PEOPLE);
+}
+
+function optionalCreditMediaResult(value: Record<string, unknown>, forcedMediaType?: "movie" | "tv"): TmdbSearchResult | null {
+  const mediaType = forcedMediaType ?? value["media_type"];
+  if (mediaType !== "movie" && mediaType !== "tv") return null;
+  const id = optionalNumberValue(value["id"]);
+  if (id === undefined || id <= 0) return null;
+  const voteAverage = parseVoteAverage(value["vote_average"]);
+  const voteCount = parseVoteCount(value["vote_count"]);
+  const popularity = parsePopularity(value["popularity"]);
+  const genreIds = parseGenreIdArray(value["genre_ids"]);
+  if (mediaType === "movie") {
+    const title = normalizeTitle(stringValue(value["title"]));
+    if (!title) return null;
+    return {
+      id,
+      media_type: "movie",
+      title,
+      original_title: stringValue(value["original_title"]),
+      release_date: stringValue(value["release_date"]),
+      overview: stringValue(value["overview"]),
+      poster_path: optionalStringOrNull(value["poster_path"]),
+      backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+      ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
+      ...(voteCount !== null ? { vote_count: voteCount } : {}),
+      ...(popularity !== undefined ? { popularity } : {}),
+      ...(genreIds.length > 0 ? { genre_ids: genreIds } : {}),
+    };
+  }
+  const name = normalizeTitle(stringValue(value["name"]));
+  if (!name) return null;
+  return {
+    id,
+    media_type: "tv",
+    name,
+    original_name: stringValue(value["original_name"]),
+    first_air_date: stringValue(value["first_air_date"]),
+    overview: stringValue(value["overview"]),
+    poster_path: optionalStringOrNull(value["poster_path"]),
+    backdrop_path: optionalStringOrNull(value["backdrop_path"]),
+    ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
+    ...(voteCount !== null ? { vote_count: voteCount } : {}),
+    ...(popularity !== undefined ? { popularity } : {}),
+    ...(genreIds.length > 0 ? { genre_ids: genreIds } : {}),
+  };
+}
+
+function parseDiscoverMovieResults(value: unknown): TmdbSearchResult[] {
+  if (!isRecord(value) || !Array.isArray(value["results"])) {
+    return [];
+  }
+  return value["results"]
+    .filter(isRecord)
+    .filter((entry) => !isNoisyPersonCredit(entry, false))
+    .flatMap((entry) => {
+      const parsed = optionalCreditMediaResult(entry, "movie");
+      return parsed ? [parsed] : [];
+    });
+}
+
+function parsePersonCombinedCredits(
+  value: unknown,
+  matchedPerson: SearchMatchedPerson,
+  department: string,
+): TmdbEnrichedSearchResult[] {
+  if (!isRecord(value)) return [];
+  const byKey = new Map<string, TmdbEnrichedSearchResult>();
+  const castEntries = Array.isArray(value["cast"]) ? value["cast"].filter(isRecord) : [];
+  let validCastCount = 0;
+
+  for (const raw of castEntries) {
+    if (isNoisyPersonCredit(raw, true)) continue;
+    const result = optionalCreditMediaResult(raw);
+    if (!result) continue;
+    validCastCount += 1;
+    const characterName = stringValue(raw["character"]).trim();
+    const creditPriority = characterName ? 4 : 2;
+    const key = `${result.media_type}:${result.id}`;
+    const existing = byKey.get(key);
+    if (!existing || creditPriority > existing.creditPriority) {
+      byKey.set(key, {
+        result,
+        matchedPerson,
+        creditRole: "cast",
+        ...(characterName ? { characterName } : {}),
+        creditPriority,
+      });
+    }
+  }
+
+  if (department === "Directing" || validCastCount < 5) {
+    const crewEntries = Array.isArray(value["crew"]) ? value["crew"].filter(isRecord) : [];
+    for (const raw of crewEntries) {
+      if (raw["job"] !== "Director") continue;
+      if (isNoisyPersonCredit(raw, false)) continue;
+      const result = optionalCreditMediaResult(raw);
+      if (!result) continue;
+      const key = `${result.media_type}:${result.id}`;
+      const existing = byKey.get(key);
+      if (!existing || 3 > existing.creditPriority) {
+        byKey.set(key, {
+          result,
+          matchedPerson,
+          creditRole: "director",
+          creditPriority: 3,
+        });
+      }
+    }
+  }
+
+  return [...byKey.values()];
+}
+
+function comparePersonSearchRepresentative(left: TmdbSearchResult, right: TmdbSearchResult): number {
+  const leftRating = effectiveTmdbRating({
+    voteAverage: left.vote_average ?? null,
+    voteCount: left.vote_count ?? null,
+  });
+  const rightRating = effectiveTmdbRating({
+    voteAverage: right.vote_average ?? null,
+    voteCount: right.vote_count ?? null,
+  });
+  const leftVotes = left.vote_count ?? 0;
+  const rightVotes = right.vote_count ?? 0;
+  const leftSolid = leftRating !== null && leftVotes >= 5 ? 1 : 0;
+  const rightSolid = rightRating !== null && rightVotes >= 5 ? 1 : 0;
+  if (leftSolid !== rightSolid) return rightSolid - leftSolid;
+  if (leftRating !== null && rightRating === null) return -1;
+  if (leftRating === null && rightRating !== null) return 1;
+  if (leftRating !== null && rightRating !== null && leftRating !== rightRating) {
+    return rightRating - leftRating;
+  }
+  const leftPop = left.popularity ?? 0;
+  const rightPop = right.popularity ?? 0;
+  if (leftPop !== rightPop) return rightPop - leftPop;
+  return rightVotes - leftVotes;
+}
+
+function compareByRatingForPrefetch(left: TmdbSearchResult, right: TmdbSearchResult): number {
+  const leftRating = effectiveTmdbRating({
+    voteAverage: left.vote_average ?? null,
+    voteCount: left.vote_count ?? null,
+  });
+  const rightRating = effectiveTmdbRating({
+    voteAverage: right.vote_average ?? null,
+    voteCount: right.vote_count ?? null,
+  });
+  if (leftRating !== null && rightRating === null) return -1;
+  if (leftRating === null && rightRating !== null) return 1;
+  if (leftRating !== null && rightRating !== null && leftRating !== rightRating) {
+    return rightRating - leftRating;
+  }
+  return (right.vote_count ?? 0) - (left.vote_count ?? 0);
+}
 
 function parseSearchResults(value: unknown): TmdbSearchResult[] {
   if (!isRecord(value)) {
@@ -1072,6 +1568,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
     }
     const voteAverage = parseVoteAverage(value["vote_average"]);
     const voteCount = parseVoteCount(value["vote_count"]);
+    const popularity = parsePopularity(value["popularity"]);
+    const genreIds = parseGenreIdArray(value["genre_ids"]);
     return [
       {
         id: numberValue(value["id"]),
@@ -1084,6 +1582,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
         backdrop_path: optionalStringOrNull(value["backdrop_path"]),
         ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
         ...(voteCount !== null ? { vote_count: voteCount } : {}),
+        ...(popularity !== undefined ? { popularity } : {}),
+        ...(genreIds.length > 0 ? { genre_ids: genreIds } : {}),
       },
     ];
   }
@@ -1094,6 +1594,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
     }
     const voteAverage = parseVoteAverage(value["vote_average"]);
     const voteCount = parseVoteCount(value["vote_count"]);
+    const popularity = parsePopularity(value["popularity"]);
+    const genreIds = parseGenreIdArray(value["genre_ids"]);
     return [
       {
         id: numberValue(value["id"]),
@@ -1106,6 +1608,8 @@ function optionalSearchResult(value: Record<string, unknown>): TmdbSearchResult[
         backdrop_path: optionalStringOrNull(value["backdrop_path"]),
         ...(voteAverage !== null ? { vote_average: voteAverage } : {}),
         ...(voteCount !== null ? { vote_count: voteCount } : {}),
+        ...(popularity !== undefined ? { popularity } : {}),
+        ...(genreIds.length > 0 ? { genre_ids: genreIds } : {}),
       },
     ];
   }

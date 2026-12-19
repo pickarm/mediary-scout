@@ -259,6 +259,7 @@ async function SearchResults({
         query={searchView.query}
         interpretedQuery={searchView.interpretedQuery}
         cacheStatus={searchView.cacheStatus}
+        matchedPeople={searchView.matchedPeople}
         items={items}
         storageId={storageId}
       />

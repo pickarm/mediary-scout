@@ -15,6 +15,29 @@ export const demoMediaSearchProvider: MediaSearchProvider = {
       return haystack.includes(query) || query.includes(candidate.title.toLowerCase());
     });
   },
+  async searchMediaWithPeople(input: { query: string }): Promise<MediaSearchCandidate[]> {
+    const normalized = input.query.trim().toLowerCase().replace(/[\s·・•.'’_-]+/g, "");
+    if (normalized === "布莱恩科兰斯顿" || normalized === "bryancranston") {
+      const breakingBad = demoCandidates.find((c) => c.tmdbId === 1396);
+      if (breakingBad) {
+        return [
+          {
+            ...breakingBad,
+            matchedPerson: {
+              id: 17419,
+              name: "布莱恩·科兰斯顿",
+              originalName: "Bryan Cranston",
+              knownForDepartment: "Acting",
+              profilePath: null,
+            },
+            characterName: "Walter White",
+            creditRole: "cast",
+          },
+        ];
+      }
+    }
+    return this.searchMedia(input);
+  },
 };
 
 export function findDemoCandidateById(candidateId: string): MediaSearchCandidate | null {

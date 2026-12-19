@@ -162,7 +162,7 @@ export class PostgresMediaSearchCache implements MediaSearchCache {
   }
 }
 
-const SEARCH_CACHE_KEY_PREFIX = "search-v2:";
+const SEARCH_CACHE_KEY_PREFIX = "search-v3:";
 
 function normalizeKey(query: string): string {
   return `${SEARCH_CACHE_KEY_PREFIX}${query.trim().toLowerCase()}`;

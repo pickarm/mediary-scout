@@ -24,6 +24,14 @@ export interface MediaSearchSeason {
   latestAiredEpisode: number;
 }
 
+export interface SearchMatchedPerson {
+  id: number;
+  name: string;
+  originalName: string;
+  knownForDepartment: string;
+  profilePath: string | null;
+}
+
 export interface MediaSearchCandidate {
   tmdbId: number;
   mediaType: Extract<MediaType, "movie" | "tv">;
@@ -38,10 +46,14 @@ export interface MediaSearchCandidate {
   seasons: MediaSearchSeason[];
   voteAverage?: number | null;
   voteCount?: number | null;
+  matchedPerson?: SearchMatchedPerson | null;
+  characterName?: string | null;
+  creditRole?: "cast" | "director" | null;
 }
 
 export interface MediaSearchProvider {
   searchMedia(input: { query: string }): Promise<MediaSearchCandidate[]>;
+  searchMediaWithPeople?(input: { query: string }): Promise<MediaSearchCandidate[]>;
 }
 
 export interface MediaSearchCache {
@@ -93,6 +105,9 @@ export interface SearchCandidateCard {
   seasonNumbers: number[];
   voteAverage?: number | null;
   voteCount?: number | null;
+  matchedPerson?: SearchMatchedPerson | null;
+  characterName?: string | null;
+  creditRole?: "cast" | "director" | null;
   action: SearchCandidateAction;
 }
 
@@ -101,6 +116,7 @@ export interface SearchPageView {
   state: SearchPageState;
   cacheStatus: SearchCacheStatus;
   candidates: SearchCandidateCard[];
+  matchedPeople?: SearchMatchedPerson[];
   /** Set when the typed query was a description (or carried an unofficial
    *  season/arc name) and a real title was found instead — the UI says which. */
   interpretedQuery?: string;
@@ -317,7 +333,9 @@ export async function getSearchPageView(input: {
     // throw. Degrade to a dedicated view state instead of crashing the page, and
     // do NOT cache the failure so the next search retries.
     try {
-      candidates = await input.provider.searchMedia({ query });
+      candidates = input.provider.searchMediaWithPeople
+        ? await input.provider.searchMediaWithPeople({ query })
+        : await input.provider.searchMedia({ query });
     } catch (error) {
       return {
         query,
@@ -346,17 +364,31 @@ export async function getSearchPageView(input: {
   }
 
   const sortedCandidates = sortSearchCandidatesByRating(candidates);
+  const matchedPeople = collectMatchedPeople(sortedCandidates);
   const movieLookup = await buildMovieActionLookup(sortedCandidates, input.repository, now(), input.scope);
 
   return {
     query,
     state: "ready",
     cacheStatus: cached ? "hit" : "miss",
+    ...(matchedPeople.length > 0 ? { matchedPeople } : {}),
     ...(interpretedQuery === undefined ? {} : { interpretedQuery }),
     candidates: await Promise.all(
       sortedCandidates.map((candidate) => toCandidateCard(candidate, input.repository, movieLookup)),
     ),
   };
+}
+
+function collectMatchedPeople(candidates: readonly MediaSearchCandidate[]): SearchMatchedPerson[] {
+  const seen = new Set<number>();
+  const people: SearchMatchedPerson[] = [];
+  for (const candidate of candidates) {
+    const person = candidate.matchedPerson;
+    if (!person || seen.has(person.id)) continue;
+    seen.add(person.id);
+    people.push(person);
+  }
+  return people;
 }
 
 /** Keyword search through the provider + cache; null when the provider throws. */
@@ -477,6 +509,9 @@ async function toCandidateCard(
         : [],
     voteAverage: effectiveTmdbRating(candidate),
     voteCount: normalizedVoteCount(candidate.voteCount),
+    ...(candidate.matchedPerson ? { matchedPerson: candidate.matchedPerson } : {}),
+    ...(candidate.characterName ? { characterName: candidate.characterName } : {}),
+    ...(candidate.creditRole ? { creditRole: candidate.creditRole } : {}),
     action:
       candidate.mediaType === "movie" && movieLookup
         ? // A movie tracks as a degenerate one-"episode" anchor season; once it

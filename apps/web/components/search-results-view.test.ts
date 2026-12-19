@@ -202,4 +202,59 @@ describe("SearchResultsView", () => {
     expect(tvMarkup.indexOf("绝命毒师")).toBeLessThan(tvMarkup.indexOf("翘楚"));
     expect(tvMarkup).not.toContain("我的僵尸女儿");
   });
+
+  it("展示匹配演员胶囊（走站内代理头像）、角色名标签与导演标签", () => {
+    const zxc = {
+      id: 57607,
+      name: "周星驰",
+      originalName: "周星馳",
+      knownForDepartment: "Acting",
+      profilePath: "/zxc.jpg",
+    };
+    const miyazaki = {
+      id: 608,
+      name: "宫崎骏",
+      originalName: "宮崎駿",
+      knownForDepartment: "Directing",
+      profilePath: null,
+    };
+    const items: SearchResultCardItem[] = [
+      item({
+        tmdbId: 21835,
+        mediaType: "movie",
+        title: "大话西游之大圣娶亲",
+        voteAverage: 7.8,
+        voteCount: 280,
+        matchedPerson: zxc,
+        characterName: "至尊宝",
+        creditRole: "cast",
+      }),
+      item({
+        tmdbId: 129,
+        mediaType: "movie",
+        title: "千与千寻",
+        voteAverage: 8.5,
+        voteCount: 16000,
+        matchedPerson: miyazaki,
+        creditRole: "director",
+      }),
+    ];
+
+    const markup = renderToStaticMarkup(
+      createElement(SearchResultsView, {
+        query: "周星驰",
+        cacheStatus: "miss",
+        matchedPeople: [zxc, miyazaki],
+        items,
+      }),
+    );
+
+    expect(markup).toContain("匹配演职员");
+    expect(markup).toContain("/api/tmdb/image/w185/zxc.jpg");
+    expect(markup).not.toContain("image.tmdb.org");
+    expect(markup).toContain("演员作品");
+    expect(markup).toContain("导演作品");
+    expect(markup).toContain("饰 至尊宝");
+    expect(markup).toContain("导演 · 宫崎骏");
+  });
 });

@@ -8,7 +8,7 @@ const IMG_PATH_RE = /^t\/p\/(w154|w185|w342|w500|w1280)\/[A-Za-z0-9_-]+\.(jpg|jp
 
 // Only the metadata read paths the app actually uses — keeps the worker from
 // being abusable as a general HTTP proxy. Prefix match after the leading slash.
-const ALLOWED_PREFIXES = ["movie/", "tv/", "search/", "discover/", "find/", "genre/", "configuration", "trending/"];
+const ALLOWED_PREFIXES = ["movie/", "tv/", "person/", "search/", "discover/", "find/", "genre/", "configuration", "trending/"];
 
 const CORS_ALLOWED_ORIGINS = new Set([
   "https://mediaryscout.app",
@@ -188,7 +188,7 @@ const TV_DETAIL_PATH_RE = /^tv\/\d+$/;
 
 function ttlForRequest(path: string, key: string): number {
   if (path.startsWith("movie/")) return MOVIE_TTL_SECONDS;
-  if (path.startsWith("genre/") || path === "configuration" || path.startsWith("configuration/")) {
+  if (path.startsWith("person/") || path.startsWith("genre/") || path === "configuration" || path.startsWith("configuration/")) {
     return TV_CREDITS_TTL_SECONDS;
   }
   if (TV_SEASON_PATH_RE.test(path)) return TV_SEASON_TTL_SECONDS;

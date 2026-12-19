@@ -64,7 +64,7 @@ describe("PostgresMediaSearchCache schema-init recovery", () => {
     expect(connectAttempts).toBe(1);
   });
 
-  it("prefixes search cache keys with search-v2: so pre-rating cache entries expire automatically", async () => {
+  it("prefixes search cache keys with search-v3: so pre-person cache entries expire automatically", async () => {
     const query = vi.fn().mockResolvedValue({ rows: [] });
     const client = {
       query: vi.fn().mockResolvedValue({ rows: [] }),
@@ -79,13 +79,13 @@ describe("PostgresMediaSearchCache schema-init recovery", () => {
     await cache.get(" Breaking Bad ");
     expect(query).toHaveBeenCalledWith(
       "SELECT payload, expires_at FROM tmdb_search_cache WHERE cache_key = $1",
-      ["search-v2:breaking bad"],
+      ["search-v3:breaking bad"],
     );
 
     await cache.set(" Breaking Bad ", []);
     expect(query).toHaveBeenCalledWith(
       expect.stringContaining("INSERT INTO tmdb_search_cache"),
-      ["search-v2:breaking bad", "[]", expect.any(Date)],
+      ["search-v3:breaking bad", "[]", expect.any(Date)],
     );
   });
 });

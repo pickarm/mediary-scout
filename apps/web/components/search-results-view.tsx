@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import { Star, TriangleAlert } from "lucide-react";
 import { showHref } from "@media-track/workflow/scope";
-import type { SearchCandidateCard } from "@media-track/workflow/search-view";
+import type { SearchCandidateCard, SearchMatchedPerson } from "@media-track/workflow/search-view";
 import { tmdbImageUrl } from "../lib/tmdb-image";
 import { AcquireProgressBadge } from "./acquire-progress-badge";
 import { RequestTrackButton } from "./request-track-button";
@@ -60,12 +60,14 @@ export function SearchResultsView({
   query,
   interpretedQuery,
   cacheStatus,
+  matchedPeople,
   items,
   storageId,
 }: {
   query: string;
   interpretedQuery?: string | undefined;
   cacheStatus: "none" | "hit" | "miss";
+  matchedPeople?: SearchMatchedPerson[] | undefined;
   items: SearchResultCardItem[];
   storageId?: string | undefined;
 }) {
@@ -119,6 +121,28 @@ export function SearchResultsView({
           </div>
         ) : null}
       </div>
+      {matchedPeople && matchedPeople.length > 0 ? (
+        <div className="search-matched-people" aria-label="匹配演职员">
+          {matchedPeople.map((person) => {
+            const avatarUrl = tmdbImageUrl(person.profilePath, "w185");
+            const roleLabel = person.knownForDepartment === "Directing" ? "导演作品" : "演员作品";
+            return (
+              <div className="search-person-chip" key={person.id}>
+                <span className="search-person-avatar" aria-hidden>
+                  {avatarUrl ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={avatarUrl} alt="" loading="lazy" />
+                  ) : (
+                    person.name.slice(0, 1)
+                  )}
+                </span>
+                <span className="search-person-name">{person.name}</span>
+                <span className="search-person-tag">{roleLabel}</span>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
       {items.length === 0 ? (
         <div className="quiet-state compact">
           <TriangleAlert size={22} aria-hidden />
@@ -174,6 +198,9 @@ function CandidateCard({
   const detailHref = showHref(candidate.tmdbId, "search", storageId, candidate.mediaType);
   const posterUrl = tmdbImageUrl(candidate.posterPath, "w342");
   const ratingLabel = formatTmdbRating(candidate.voteAverage, candidate.voteCount);
+  const rawCharacter = candidate.characterName?.trim() ?? "";
+  const characterLabel =
+    rawCharacter.length > 24 ? `${rawCharacter.slice(0, 24)}…` : rawCharacter;
   const showDetailButton =
     !acquiring &&
     isTv &&
@@ -268,6 +295,15 @@ function CandidateCard({
           ) : (
             <span className="candidate-rating-empty">暂无评分</span>
           )}
+          {characterLabel ? (
+            <span className="candidate-character-tag" title={`饰演 ${rawCharacter}`}>
+              饰 {characterLabel}
+            </span>
+          ) : candidate.creditRole === "director" && candidate.matchedPerson ? (
+            <span className="candidate-character-tag">
+              导演 · {candidate.matchedPerson.name}
+            </span>
+          ) : null}
           {isTv && candidate.seasonNumbers.length > 0 ? (
             <span>共 {candidate.seasonNumbers.length} 季</span>
           ) : null}

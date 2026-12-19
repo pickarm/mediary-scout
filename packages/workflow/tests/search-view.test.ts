@@ -701,6 +701,72 @@ describe("getSearchPageView", () => {
       { id: 9, voteAverage: null },
     ]);
   });
+
+  it("prefers searchMediaWithPeople, surfaces deduplicated matchedPeople and characterName, and preserves them on cache hits", async () => {
+    const zxc = {
+      id: 57607,
+      name: "周星驰",
+      originalName: "周星馳",
+      knownForDepartment: "Acting",
+      profilePath: "/zxc.jpg",
+    };
+    const searchMediaSpy = vi.fn(async () => []);
+    const searchMediaWithPeopleSpy = vi.fn(async (): Promise<MediaSearchCandidate[]> => [
+      {
+        tmdbId: 11770,
+        mediaType: "movie",
+        title: "少林足球",
+        originalTitle: "少林足球",
+        year: 2001,
+        overview: "",
+        posterPath: null,
+        backdropPath: null,
+        seasons: [],
+        voteAverage: 7.2,
+        voteCount: 2700,
+        matchedPerson: zxc,
+        characterName: "星",
+        creditRole: "cast",
+      },
+      {
+        tmdbId: 21835,
+        mediaType: "movie",
+        title: "大话西游之大圣娶亲",
+        originalTitle: "大話西遊之仙履奇緣",
+        year: 1995,
+        overview: "",
+        posterPath: null,
+        backdropPath: null,
+        seasons: [],
+        voteAverage: 7.8,
+        voteCount: 280,
+        matchedPerson: zxc,
+        characterName: "至尊宝",
+        creditRole: "cast",
+      },
+    ]);
+    const cache = new InMemoryMediaSearchCache();
+    const repository = new InMemoryWorkflowRepository();
+    const provider: MediaSearchProvider = {
+      searchMedia: searchMediaSpy,
+      searchMediaWithPeople: searchMediaWithPeopleSpy,
+    };
+
+    const first = await getSearchPageView({ query: "周星驰", provider, cache, repository });
+    expect(searchMediaSpy).not.toHaveBeenCalled();
+    expect(searchMediaWithPeopleSpy).toHaveBeenCalledTimes(1);
+    expect(first.matchedPeople).toEqual([zxc]);
+    expect(first.candidates.map((c) => ({ id: c.tmdbId, characterName: c.characterName, creditRole: c.creditRole }))).toEqual([
+      { id: 21835, characterName: "至尊宝", creditRole: "cast" },
+      { id: 11770, characterName: "星", creditRole: "cast" },
+    ]);
+
+    const second = await getSearchPageView({ query: "周星驰", provider, cache, repository });
+    expect(second.cacheStatus).toBe("hit");
+    expect(second.matchedPeople).toEqual([zxc]);
+    expect(second.candidates.map((c) => c.tmdbId)).toEqual([21835, 11770]);
+    expect(searchMediaWithPeopleSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 function countingSearchProvider(results: MediaSearchCandidate[]): MediaSearchProvider & { calls: number } {

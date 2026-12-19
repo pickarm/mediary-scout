@@ -143,10 +143,19 @@ describe("handleTmdbProxy — KV cache", () => {
       token: "k",
       originFetch: async () => new Response("{}", { status: 200 }),
     });
+    const personCreditsKv = fakeKv();
+    const personRes = await handleTmdbProxy({
+      request: new Request("https://w.example/person/57607/combined_credits?language=zh-CN"),
+      kv: personCreditsKv,
+      token: "k",
+      originFetch: async () => new Response("{}", { status: 200 }),
+    });
+    expect(personRes.status).toBe(200);
     // Physical TTL = freshness window + the 14d stale tail kept for outage fallback.
     expect(movieKv.puts[0]?.ttl).toBe(MOVIE_TTL_SECONDS + STALE_TAIL_SECONDS);
     expect(tvSeasonKv.puts[0]?.ttl).toBe(TV_SEASON_TTL_SECONDS + STALE_TAIL_SECONDS);
     expect(tvCreditsKv.puts[0]?.ttl).toBe(TV_CREDITS_TTL_SECONDS + STALE_TAIL_SECONDS);
+    expect(personCreditsKv.puts[0]?.ttl).toBe(TV_CREDITS_TTL_SECONDS + STALE_TAIL_SECONDS);
   });
 
   it("normalizes query order so the cache key is stable", async () => {

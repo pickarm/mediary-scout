@@ -848,6 +848,305 @@ describe("TmdbSearchProvider", () => {
     expect(found.tvResults[0]).toMatchObject({ tmdbId: 1396, voteAverage: 8.9, voteCount: 14500 });
   });
 
+  it("uses ?api_key= query param for 32-char hex v3 keys and redacts api_key from error messages", async () => {
+    const v3Key = "0123456789abcdef0123456789abcdef";
+    const seen: Array<{ url: string; auth: string | undefined }> = [];
+    const okProvider = new TmdbSearchProvider({
+      readToken: v3Key,
+      baseURL: "https://tmdb.test/3",
+      fetchJson: async (url, init) => {
+        seen.push({ url, auth: init.headers.Authorization });
+        return { results: [] };
+      },
+    });
+    await okProvider.searchMedia({ query: "测试" });
+    expect(seen[0]?.url).toContain(`api_key=${v3Key}`);
+    expect(seen[0]?.auth).toBeUndefined();
+
+    const failProvider = new TmdbSearchProvider({
+      readToken: v3Key,
+      baseURL: "https://tmdb.test/3",
+      fetchJson: async (url) => {
+        throw new Error(`network down for ${url}`);
+      },
+    });
+    await expect(failProvider.searchMedia({ query: "测试" })).rejects.toThrow(/api_key=\*\*\*/);
+    await expect(failProvider.searchMedia({ query: "测试" })).rejects.not.toThrow(v3Key);
+  });
+
+  it("searchMediaWithPeople fetches combined_credits, filters noise, matches rank-2 exact names, ignores weak near-matches, includes directors, and falls back on 404", async () => {
+    // 1) 周星驰 vs 驰星周 + 噪音过滤 + 剧集分季按评分优先预取
+    const tvDetailIds: number[] = [];
+    const personProvider = new TmdbSearchProvider({
+      readToken: "token",
+      baseURL: "https://tmdb.test/3",
+      tvDetailsLimit: 1,
+      fetchJson: async (url) => {
+        if (url.includes("/search/multi?")) {
+          return {
+            results: [
+              {
+                id: 57607,
+                media_type: "person",
+                name: "周星驰",
+                original_name: "周星馳",
+                known_for_department: "Acting",
+                profile_path: "/zxc.jpg",
+                popularity: 5.0,
+                known_for: [{ id: 9470, media_type: "movie", title: "功夫", vote_average: 7.5, vote_count: 3400 }],
+              },
+              {
+                id: 550561,
+                media_type: "person",
+                name: "驰星周",
+                original_name: "馳星周",
+                known_for_department: "Writing",
+                profile_path: null,
+                popularity: 0.4,
+                known_for: [],
+              },
+              {
+                id: 999999,
+                media_type: "tv",
+                name: "无关脱口秀",
+                genre_ids: [10767],
+                vote_average: 9.9,
+                vote_count: 20,
+              },
+            ],
+          };
+        }
+        if (url.includes("/person/57607/combined_credits?")) {
+          return {
+            cast: [
+              {
+                id: 21835,
+                media_type: "movie",
+                title: "大话西游之大圣娶亲",
+                original_title: "大話西遊之仙履奇緣",
+                release_date: "1995-02-04",
+                character: "至尊宝",
+                vote_average: 7.8,
+                vote_count: 280,
+                genre_ids: [35, 14],
+              },
+              {
+                id: 50001,
+                media_type: "tv",
+                name: "低分剧",
+                first_air_date: "2020-01-01",
+                character: "配角",
+                vote_average: 5.5,
+                vote_count: 10,
+                genre_ids: [18],
+              },
+              {
+                id: 50002,
+                media_type: "tv",
+                name: "高分剧",
+                first_air_date: "2021-01-01",
+                character: "主角",
+                vote_average: 8.8,
+                vote_count: 90,
+                genre_ids: [35],
+              },
+              {
+                id: 90001,
+                media_type: "tv",
+                name: "金马奖",
+                character: "Self",
+                vote_average: 9.0,
+                vote_count: 1,
+                genre_ids: [10767],
+              },
+              {
+                id: 90002,
+                media_type: "movie",
+                title: "资料片",
+                character: "Self (archive footage)",
+                vote_average: 8.0,
+                vote_count: 5,
+                genre_ids: [99],
+              },
+              {
+                id: 90003,
+                media_type: "movie",
+                title: "无角色纪录片",
+                character: "",
+                vote_average: 7.0,
+                vote_count: 5,
+                genre_ids: [99],
+              },
+            ],
+            crew: [],
+          };
+        }
+        if (url.includes("/tv/")) {
+          const match = /\/tv\/(\d+)\?/.exec(url);
+          if (match) tvDetailIds.push(Number(match[1]));
+          return {
+            id: Number(match?.[1] ?? 0),
+            name: "剧集",
+            original_name: "剧集",
+            first_air_date: "2021-01-01",
+            number_of_episodes: 10,
+            seasons: [{ season_number: 1, episode_count: 10 }],
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    const personResults = await personProvider.searchMediaWithPeople({ query: "周星驰" });
+    const ids = personResults.map((c) => c.tmdbId);
+    expect(ids).toContain(21835);
+    expect(ids).toContain(50002);
+    expect(ids).not.toContain(90001);
+    expect(ids).not.toContain(90002);
+    expect(ids).not.toContain(90003);
+    expect(ids).not.toContain(999999);
+    expect(tvDetailIds).toEqual([50002]);
+    expect(personResults.find((c) => c.tmdbId === 21835)).toMatchObject({
+      characterName: "至尊宝",
+      creditRole: "cast",
+      matchedPerson: { id: 57607, name: "周星驰" },
+    });
+
+    // 2) 成龙排第 2 位但精确匹配
+    let jackieFetched = false;
+    const jackieProvider = new TmdbSearchProvider({
+      readToken: "token",
+      baseURL: "https://tmdb.test/3",
+      fetchJson: async (url) => {
+        if (url.includes("/search/multi?")) {
+          return {
+            results: [
+              { id: 240, media_type: "tv", name: "成龙历险记", vote_average: 7.7, vote_count: 400 },
+              {
+                id: 18897,
+                media_type: "person",
+                name: "成龙",
+                original_name: "Jackie Chan",
+                known_for_department: "Acting",
+                profile_path: "/jc.jpg",
+                popularity: 12.3,
+                known_for: [{ id: 2109, media_type: "movie", title: "尖峰时刻", vote_average: 7.0, vote_count: 5000 }],
+              },
+            ],
+          };
+        }
+        if (url.includes("/person/18897/combined_credits?")) {
+          jackieFetched = true;
+          return {
+            cast: [{ id: 10948, media_type: "movie", title: "警察故事", character: "陈家驹", vote_average: 7.5, vote_count: 1000 }],
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    const jackieResults = await jackieProvider.searchMediaWithPeople({ query: "成龙" });
+    expect(jackieFetched).toBe(true);
+    expect(jackieResults.some((c) => c.tmdbId === 10948 && c.matchedPerson?.id === 18897)).toBe(true);
+
+    // 3) 导演作品收录
+    const directorProvider = new TmdbSearchProvider({
+      readToken: "token",
+      baseURL: "https://tmdb.test/3",
+      fetchJson: async (url) => {
+        if (url.includes("/search/multi?")) {
+          return {
+            results: [
+              {
+                id: 608,
+                media_type: "person",
+                name: "宫崎骏",
+                original_name: "宮崎駿",
+                known_for_department: "Directing",
+                profile_path: "/miyazaki.jpg",
+                popularity: 4.3,
+                known_for: [{ id: 129, media_type: "movie", title: "千与千寻", vote_average: 8.5, vote_count: 16000 }],
+              },
+            ],
+          };
+        }
+        if (url.includes("/person/608/combined_credits?")) {
+          return {
+            cast: [],
+            crew: [{ id: 129, media_type: "movie", title: "千与千寻", job: "Director", vote_average: 8.5, vote_count: 16000 }],
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    const directorResults = await directorProvider.searchMediaWithPeople({ query: "宫崎骏" });
+    expect(directorResults[0]).toMatchObject({
+      tmdbId: 129,
+      creditRole: "director",
+      matchedPerson: { id: 608, name: "宫崎骏", knownForDepartment: "Directing" },
+    });
+
+    // 4) combined_credits 404 时无缝降级到 discover/movie + known_for，且绝不请求 discover/tv
+    const fallbackUrls: string[] = [];
+    const fallbackProvider = new TmdbSearchProvider({
+      readToken: "token",
+      baseURL: "https://proxy.test",
+      fetchJson: async (url) => {
+        fallbackUrls.push(url);
+        if (url.includes("/search/multi?")) {
+          return {
+            results: [
+              {
+                id: 231364,
+                media_type: "person",
+                name: "新垣结衣",
+                original_name: "新垣結衣",
+                known_for_department: "Acting",
+                profile_path: "/gakki.jpg",
+                popularity: 2.2,
+                known_for: [{ id: 68293, media_type: "tv", name: "逃避虽可耻但有用", vote_average: 7.9, vote_count: 75 }],
+              },
+            ],
+          };
+        }
+        if (url.includes("/person/231364/combined_credits?")) {
+          throw new TmdbNotFoundError("not found");
+        }
+        if (url.includes("/discover/movie?")) {
+          return {
+            total_pages: 1,
+            results: [{ id: 40713, title: "恋空", vote_average: 7.7, vote_count: 300 }],
+          };
+        }
+        if (url.includes("/tv/68293?")) {
+          return {
+            id: 68293,
+            name: "逃避虽可耻但有用",
+            original_name: "逃げるは恥だが役に立つ",
+            first_air_date: "2016-10-11",
+            number_of_episodes: 11,
+            seasons: [{ season_number: 1, episode_count: 11 }],
+          };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    });
+    const fallbackResults = await fallbackProvider.searchMediaWithPeople({ query: "新垣结衣" });
+    expect(fallbackUrls.some((u) => u.includes("/discover/tv"))).toBe(false);
+    expect(fallbackResults.map((c) => c.tmdbId).sort((a, b) => a - b)).toEqual([40713, 68293]);
+
+    // 5) 纯片名搜索零额外演员请求
+    const plainUrls: string[] = [];
+    const plainProvider = new TmdbSearchProvider({
+      readToken: "token",
+      baseURL: "https://tmdb.test/3",
+      fetchJson: async (url) => {
+        plainUrls.push(url);
+        return { results: [{ id: 1396, media_type: "tv", name: "绝命毒师", vote_average: 8.9, vote_count: 14500 }] };
+      },
+    });
+    await plainProvider.searchMediaWithPeople({ query: "绝命毒师" });
+    expect(plainUrls.some((u) => u.includes("/person/") || u.includes("/discover/"))).toBe(false);
+  });
+
   it("excludes announced-but-empty seasons (episode_count 0) from a search candidate", async () => {
     // Bug: the card showed 孤独摇滚 as 共 2 季 (offering an announced Season 2 with
     // no episodes), while the detail page showed 1. A season with no episodes is
