@@ -22,12 +22,14 @@ import {
   saveDoubanWishConfigAction,
   syncDoubanWishNowAction,
   testDoubanConnectionAction,
-  type DoubanAuthMode,
-  type DoubanWishConfigPatch,
-  type DoubanWishConfigRuntimeView,
-  type DoubanWishSyncItemRecord,
-  type DoubanWishSyncStatus,
 } from "../lib/douban-actions";
+import type {
+  DoubanAuthMode,
+  DoubanWishConfigPatch,
+  DoubanWishConfigRuntimeView,
+  DoubanWishSyncItemRecord,
+  DoubanWishSyncStatus,
+} from "../lib/douban-types";
 import { runAction } from "../lib/run-action";
 import { useRouter } from "../lib/use-router";
 

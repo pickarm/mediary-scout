@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  DoubanAuthMode,
+  DoubanWishConfigPatch,
   DoubanWishConfigRuntimeView,
   DoubanWishSyncItemRecord,
-} from "./douban-actions";
+} from "./douban-types";
 
 const mocks = vi.hoisted(() => ({
   accountId: "acct_alice" as string | null,
@@ -71,8 +73,6 @@ import {
   saveDoubanWishConfigAction,
   syncDoubanWishNowAction,
   testDoubanConnectionAction,
-  type DoubanAuthMode,
-  type DoubanWishConfigPatch,
 } from "./douban-actions";
 
 function makeConfig(overrides: Partial<DoubanWishConfigRuntimeView> = {}): DoubanWishConfigRuntimeView {

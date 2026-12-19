@@ -456,6 +456,40 @@ async function main() {
           metaAfter.status === 200 && metaAfter.json?.lastSeen >= metaBefore.json.createdAts[0],
           `一键已读水位应大于等于最新通知时间，实际 metaAfter=${metaAfter.text}`,
         );
+
+        const srmPath = path.resolve(process.cwd(), "apps/web/.next/server/server-reference-manifest.json");
+        const srm = JSON.parse(readFileSync(srmPath, "utf8"));
+        const saveLlmActionEntry = Object.entries(srm.node ?? {}).find(
+          ([, info]) => info?.exportedName === "saveLlmConfigAction",
+        );
+        assert(Boolean(saveLlmActionEntry?.[0]), "未在 server-reference-manifest.json 中找到 saveLlmConfigAction");
+        const saveLlmActionId = saveLlmActionEntry[0];
+        const saveLlmRes = await fetch(`${BASE_URL}/settings?tab=services`, {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            cookie: sessionCookie,
+            origin: BASE_URL,
+            accept: "text/x-component",
+            "content-type": "text/plain;charset=UTF-8",
+            "next-action": saveLlmActionId,
+          },
+          body: JSON.stringify([{ baseURL: "https://e2e-llm.invalid/v1", modelId: "e2e-test-model", apiKey: "" }]),
+        });
+        const saveLlmBody = await saveLlmRes.text();
+        assert(
+          saveLlmRes.status === 200 && saveLlmBody.includes('"success":true') && !saveLlmBody.includes("1:E{"),
+          `/settings saveLlmConfigAction 应返回 200 且 success=true，实际 status=${saveLlmRes.status} body=${saveLlmBody}`,
+        );
+        const llmSettingsRes = await pool.query(
+          "SELECT key, value FROM account_settings WHERE account_id = $1 AND key = ANY($2::text[])",
+          [ACCOUNT_ID, ["llm_base_url", "llm_model_id"]],
+        );
+        const llmSettings = Object.fromEntries(llmSettingsRes.rows.map((row) => [row.key, row.value]));
+        assert(
+          llmSettings.llm_base_url === "https://e2e-llm.invalid/v1" && llmSettings.llm_model_id === "e2e-test-model",
+          `saveLlmConfigAction 落库结果不符: ${JSON.stringify(llmSettings)}`,
+        );
       },
 
       async mutex() {

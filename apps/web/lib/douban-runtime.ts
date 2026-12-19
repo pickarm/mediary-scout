@@ -35,18 +35,22 @@ import {
   type DoubanAiDisambiguator,
   type DoubanAuthMode,
   type DoubanConnectionTestResult,
-  type DoubanQrLoginStatus,
   type DoubanSyncAccountStatus,
   type DoubanSyncRunReport,
   type DoubanSyncRunSummary,
   type DoubanSyncServicePorts,
   type DoubanWishConfig,
   type DoubanWishConfigPatch,
-  type DoubanWishConfigView,
   type DoubanWishSyncItemRecord,
   type DoubanWishSyncStatus,
 } from "@media-track/workflow/douban";
 import { getLibraryDatabasePool } from "./library-database";
+import type {
+  DoubanBindUnmatchedResult,
+  DoubanQrLoginBeginResult,
+  DoubanQrLoginPollViewResult,
+  DoubanWishConfigRuntimeView,
+} from "./douban-types";
 import { sendMessagingNotifications } from "./messaging/proactive-notify";
 import {
   UNAUTHENTICATED_ACCOUNT_ID,
@@ -66,31 +70,12 @@ export const DOUBAN_WISH_CONFIG_SETTING_KEY = "douban_wish_config";
 
 const QR_SESSION_TTL_MS = 10 * 60 * 1000;
 
-export interface DoubanWishConfigRuntimeView extends DoubanWishConfigView {
-  cookieMasked: string | null;
-  authExpired: boolean;
-}
-
-export interface DoubanQrLoginBeginResult {
-  token: string;
-  qrUrl: string;
-  qrcodeUrl: string;
-  qrImageUrl?: string;
-  expiresAt: string;
-}
-
-export interface DoubanQrLoginPollViewResult {
-  status: DoubanQrLoginStatus;
-  message: string;
-  config?: DoubanWishConfigRuntimeView;
-}
-
-export interface DoubanBindUnmatchedResult {
-  status: "queued" | "reserved" | "already_in_library";
-  item: DoubanWishSyncItemRecord;
-  workflowRunId: string | null;
-  message: string;
-}
+export type {
+  DoubanBindUnmatchedResult,
+  DoubanQrLoginBeginResult,
+  DoubanQrLoginPollViewResult,
+  DoubanWishConfigRuntimeView,
+};
 
 interface DoubanQrSessionEntry {
   accountId: string;

@@ -30,18 +30,9 @@ import {
 } from "./douban-runtime";
 import { requireAuthenticatedAccountId } from "./workflow-runtime";
 
-export type {
-  DoubanAuthMode,
-  DoubanBindUnmatchedResult,
-  DoubanConnectionTestResult,
-  DoubanQrLoginBeginResult,
-  DoubanQrLoginPollViewResult,
-  DoubanSyncRunReport,
-  DoubanWishConfigPatch,
-  DoubanWishConfigRuntimeView,
-  DoubanWishSyncItemRecord,
-  DoubanWishSyncStatus,
-};
+// 禁止在 "use server" 模块中再导出类型：Next.js 16 Turbopack 会将无来源的
+// export type { ... } 编入 ensureServerEntryExports 运行时数组，导致加载动作块时报 ReferenceError。
+// 外部类型统一从 ./douban-types 导入。
 
 const VALID_SYNC_STATUSES: ReadonlySet<DoubanWishSyncStatus> = new Set([
   "queued",
