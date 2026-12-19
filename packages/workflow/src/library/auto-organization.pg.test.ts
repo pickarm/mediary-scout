@@ -300,6 +300,65 @@ integration("PostgresLibraryAutoOrganizationScheduler", () => {
     }
   }, 30_000);
 
+  it("resumes a paused or failed auto-organization task when new files are confirmed later without retrying old failed items", async () => {
+    for (const status of ["paused", "failed"] as const) {
+      const world = await createWorld({
+        files: [
+          { fileId: "file-01-failed", name: "Auto Show (2021) S01E01.mkv" },
+          { fileId: "file-02-old-unbatched", name: "Auto Show (2021) S01E02.mkv" },
+          { fileId: "file-03-new-later", name: "Auto Show (2021) S01E03.mkv", confirm: false },
+        ],
+      });
+      await pool.query(
+        `UPDATE library_scan_identifications
+            SET updated_at='2026-12-06T01:00:00.000Z'
+          WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3`,
+        [world.scope.accountId, world.scope.connectedStorageId, world.taskId],
+      );
+      const clock = { now: Date.parse("2026-12-06T02:00:00.000Z") };
+      const initialFake = execution(world, { forceStatus: { status } });
+      const initialRunner = scheduler(world, initialFake.port, clock, 1);
+
+      await initialRunner.tick();
+      clock.now += 2_000;
+      await initialRunner.tick();
+      expect(initialFake.previews).toEqual([["file-01-failed"]]);
+      expect((await checkpoint(world))?.status).toBe(status);
+
+      clock.now += 2_000;
+      await initialRunner.tick();
+      clock.now += 2_000;
+      await initialRunner.tick();
+      expect(initialFake.previews).toEqual([["file-01-failed"]]);
+      expect((await checkpoint(world))?.status).toBe(status);
+
+      await world.identifications.confirmFile({
+        scope: world.scope,
+        taskId: world.taskId,
+        fileId: "file-03-new-later",
+        tmdbId: 91001,
+        mediaType: "tv",
+        seasonNumber: 1,
+        episodeNumbers: [3],
+      });
+      const completed = new Set<string>();
+      const resumedFake = execution(world, { completed });
+      const resumedRunner = scheduler(world, resumedFake.port, clock, 1);
+
+      for (let step = 0; step < 8; step += 1) {
+        clock.now += 2_000;
+        await resumedRunner.tick();
+        for (const key of resumedFake.requested) completed.add(key);
+        if ((await checkpoint(world))?.status === "completed") break;
+      }
+
+      const current = await checkpoint(world);
+      expect(current?.status).toBe("completed");
+      expect(resumedFake.previews.flat()).toContain("file-03-new-later");
+      expect(resumedFake.previews.flat()).not.toContain("file-01-failed");
+    }
+  }, 30_000);
+
   it("keeps one in-flight batch idempotent across repeated and concurrent ticks", async () => {
     const world = await createWorld();
     const fake = execution(world);

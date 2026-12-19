@@ -7,6 +7,7 @@ import { PostgresOrganizationStore } from "./organization-store.js";
 import { PostgresOrganizedIndexStore } from "./organized-index-store.js";
 import { computeNamingTemplatesFingerprint, type OrganizationScope } from "./organizer.js";
 import type { NamingTemplateKind } from "./naming.js";
+import { emitLibraryTaskLog } from "./task-execution-log.js";
 import type {
   AutoOrganizationBatch,
   AutoOrganizationCandidate,
@@ -67,6 +68,10 @@ interface TaskRow {
   lease_id: string | null;
   lease_expires_at: Date | string | null;
   last_checked_at: Date | string | null;
+}
+
+interface StoredTaskRow extends TaskRow {
+  updated_at: Date | string;
 }
 
 interface CandidateRow extends TaskRow {
@@ -165,7 +170,30 @@ export class PostgresAutoOrganizationStore implements AutoOrganizationStore {
         WHERE s.provider=ANY($3::text[]) AND s.status='active'
           AND t.status IN ('completed','partial')
           AND cfg.configuration->>'autoOrganize'='true'
-          AND (c.status IS NULL OR c.status NOT IN ('paused','failed'))
+          AND (
+            c.status IS NULL
+            OR c.status NOT IN ('paused','failed')
+            OR EXISTS (
+              SELECT 1
+                FROM library_scan_task_files f
+                JOIN library_file_bindings b
+                  ON b.account_id=f.account_id AND b.connected_storage_id=f.connected_storage_id
+                 AND b.file_id=f.file_id AND b.parent_directory_id=f.parent_directory_id
+                JOIN library_scan_identifications i
+                  ON i.account_id=f.account_id AND i.connected_storage_id=f.connected_storage_id
+                 AND i.task_id=f.task_id AND i.file_id=f.file_id
+                 AND i.status='confirmed' AND i.import_status='imported'
+               WHERE f.account_id=t.account_id AND f.connected_storage_id=t.connected_storage_id
+                 AND f.task_id=t.task_id AND f.is_directory=false
+                 AND i.updated_at::timestamptz > c.updated_at
+                 AND NOT EXISTS (
+                   SELECT 1 FROM library_auto_organization_items existing
+                    WHERE existing.account_id=f.account_id AND existing.connected_storage_id=f.connected_storage_id
+                      AND existing.task_id=f.task_id AND existing.file_id=f.file_id
+                      AND existing.status <> 'cancelled'
+                 )
+            )
+          )
           AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= $1::timestamptz)
         ORDER BY c.last_checked_at NULLS FIRST,t.account_id,t.connected_storage_id,t.task_id
         LIMIT $2`,
@@ -193,14 +221,15 @@ export class PostgresAutoOrganizationStore implements AutoOrganizationStore {
 
   async beginTask(input: { candidate: AutoOrganizationCandidate; leaseId: string; now: string; leaseExpiresAt: string; requireEligible: boolean }): Promise<AutoOrganizationCheckpoint | null> {
     await this.ensureSchema();
-    return this.transaction(async (client) => {
+    let resumedFromTerminal = false;
+    const checkpoint = await this.transaction(async (client) => {
       const { candidate } = input;
       await client.query(
         `INSERT INTO library_auto_organization_tasks(account_id,connected_storage_id,task_id,config_id,status,created_at,updated_at)
          VALUES($1,$2,$3,$4,'idle',$5,$5) ON CONFLICT DO NOTHING`,
         [candidate.scope.accountId, candidate.scope.connectedStorageId, candidate.taskId, candidate.configId, input.now],
       );
-      const selected = await client.query<TaskRow>(
+      const selected = await client.query<StoredTaskRow>(
         `SELECT * FROM library_auto_organization_tasks
           WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 FOR UPDATE`,
         [candidate.scope.accountId, candidate.scope.connectedStorageId, candidate.taskId],
@@ -210,9 +239,28 @@ export class PostgresAutoOrganizationStore implements AutoOrganizationStore {
       const terminal = row.status === "paused" || row.status === "failed";
       const leaseBusy = row.lease_id !== null && row.lease_expires_at !== null && iso(row.lease_expires_at) > input.now && row.lease_id !== input.leaseId;
       const notDue = row.next_attempt_at !== null && iso(row.next_attempt_at) > input.now;
-      if (terminal || leaseBusy || notDue || (input.requireEligible && !(await isEligible(client, candidate.scope, candidate.taskId, candidate.configId)))) {
+      const eligible = !leaseBusy && !notDue
+        ? (!input.requireEligible || (await isEligible(client, candidate.scope, candidate.taskId, candidate.configId)))
+        : false;
+      if (!leaseBusy && !notDue && eligible && terminal) {
+        const shouldResume = await hasNewlyConfirmedFiles(client, candidate.scope, candidate.taskId, iso(row.updated_at));
+        if (shouldResume) {
+          const resumed = await client.query<StoredTaskRow>(
+            `UPDATE library_auto_organization_tasks
+                SET status='idle',batch_id=NULL,operation_key=NULL,file_ids='[]'::jsonb,
+                    attempts=0,last_error=NULL,next_attempt_at=NULL,
+                    lease_id=$4,lease_expires_at=$5,last_checked_at=$6,updated_at=$6,config_id=$7
+              WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3
+              RETURNING *`,
+            [candidate.scope.accountId, candidate.scope.connectedStorageId, candidate.taskId, input.leaseId, input.leaseExpiresAt, input.now, candidate.configId],
+          );
+          resumedFromTerminal = true;
+          return resumed.rows[0] ? checkpointFromRow(resumed.rows[0]) : null;
+        }
+      }
+      if (terminal || leaseBusy || notDue || !eligible) {
         await client.query(
-          `UPDATE library_auto_organization_tasks SET last_checked_at=$4,updated_at=$4
+          `UPDATE library_auto_organization_tasks SET last_checked_at=$4
             WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3`,
           [candidate.scope.accountId, candidate.scope.connectedStorageId, candidate.taskId, input.now],
         );
@@ -227,6 +275,17 @@ export class PostgresAutoOrganizationStore implements AutoOrganizationStore {
       );
       return leased.rows[0] ? checkpointFromRow(leased.rows[0]) : null;
     });
+    if (resumedFromTerminal && checkpoint) {
+      emitLibraryTaskLog({
+        accountId: input.candidate.scope.accountId,
+        connectedStorageId: input.candidate.scope.connectedStorageId,
+        stage: "organize",
+        level: "info",
+        taskId: input.candidate.taskId,
+        message: "检测到新识别入库文件，自动整理已重新唤醒继续归档。",
+      });
+    }
+    return checkpoint;
   }
 
   async releaseTask(scope: OrganizationScope, taskId: string, leaseId: string, now: string): Promise<void> {
@@ -498,6 +557,37 @@ export class PostgresAutoOrganizationStore implements AutoOrganizationStore {
       throw error;
     } finally { client.release(); }
   }
+}
+
+async function hasNewlyConfirmedFiles(
+  client: PoolClient,
+  scope: OrganizationScope,
+  taskId: string,
+  checkpointUpdatedAt: string,
+): Promise<boolean> {
+  const result = await client.query(
+    `SELECT 1
+       FROM library_scan_task_files f
+       JOIN library_file_bindings b
+         ON b.account_id=f.account_id AND b.connected_storage_id=f.connected_storage_id
+        AND b.file_id=f.file_id AND b.parent_directory_id=f.parent_directory_id
+       JOIN library_scan_identifications i
+         ON i.account_id=f.account_id AND i.connected_storage_id=f.connected_storage_id
+        AND i.task_id=f.task_id AND i.file_id=f.file_id
+        AND i.status='confirmed' AND i.import_status='imported'
+      WHERE f.account_id=$1 AND f.connected_storage_id=$2 AND f.task_id=$3
+        AND f.is_directory=false
+        AND i.updated_at::timestamptz > $4::timestamptz
+        AND NOT EXISTS (
+          SELECT 1 FROM library_auto_organization_items existing
+           WHERE existing.account_id=f.account_id AND existing.connected_storage_id=f.connected_storage_id
+             AND existing.task_id=f.task_id AND existing.file_id=f.file_id
+             AND existing.status <> 'cancelled'
+        )
+      LIMIT 1`,
+    [scope.accountId, scope.connectedStorageId, taskId, checkpointUpdatedAt],
+  );
+  return result.rowCount === 1;
 }
 
 async function isEligible(client: PoolClient, scope: OrganizationScope, taskId: string, configId: string): Promise<boolean> {
