@@ -173,12 +173,18 @@ async function NotificationFeed({
       latestCreatedAt = item.createdAt;
     }
   }
+  const feedDigest = computeFeedDigest(notifications);
 
   if (notifications.length === 0) {
     return (
       <>
         <NotificationsSeenMarker serverLastSeen={serverLastSeen ?? ""} />
-        <NotificationsLiveRefresher latestCreatedAt="" count={0} storageId={activeStorageId} />
+        <NotificationsLiveRefresher
+          latestCreatedAt=""
+          count={0}
+          feedDigest={feedDigest}
+          storageId={activeStorageId}
+        />
         <div className="quiet-state">
           <Bell size={24} aria-hidden />
           <strong>还没有任何记录</strong>
@@ -195,6 +201,7 @@ async function NotificationFeed({
       <NotificationsLiveRefresher
         latestCreatedAt={latestCreatedAt}
         count={notifications.length}
+        feedDigest={feedDigest}
         storageId={activeStorageId}
       />
       <section className="feed">
@@ -522,6 +529,22 @@ function subjectKey(notification: NotificationEvent): string {
   const name = notification.report?.titleName ?? notification.title;
   const season = notification.report?.seasonLabel ?? "";
   return `${name}|${season}`;
+}
+
+function computeFeedDigest(items: ReadonlyArray<{ id: string; createdAt: string }>): string {
+  const sorted = [...items].sort((a, b) => {
+    if (b.createdAt !== a.createdAt) return b.createdAt.localeCompare(a.createdAt);
+    return b.id.localeCompare(a.id);
+  });
+  let hash = 0x811c9dc5;
+  for (const item of sorted) {
+    const line = `${item.id}|${item.createdAt}\n`;
+    for (let i = 0; i < line.length; i += 1) {
+      hash ^= line.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+  }
+  return `${sorted.length}:${hash.toString(16).padStart(8, "0")}`;
 }
 
 function compareDesc(a: string, b: string): number {

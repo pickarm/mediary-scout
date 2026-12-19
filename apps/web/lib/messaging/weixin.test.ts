@@ -8,8 +8,11 @@ import type {
 import {
   WeixinApiError,
   WeixinReloginRequiredError,
+  WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT,
   beginWeixinLogin,
   createWeixinTransport,
+  formatWeixinPushError,
+  isWeixinContextTokenExpiredError,
   pollWeixinLogin,
 } from "./weixin";
 
@@ -576,5 +579,37 @@ describe("weixin QR login", () => {
     await expect(pollWeixinLogin({ qrcode: "bad-state" }, deps)).resolves.toMatchObject({
       state: "error",
     });
+  });
+});
+
+describe("isWeixinContextTokenExpiredError & formatWeixinPushError", () => {
+  it("matches colon/fullwidth/JSON ret=-2 and prepare_failed while rejecting -2.5, -20, and non-sendmessage errors", () => {
+    expect(isWeixinContextTokenExpiredError(new Error("ret: -2"))).toBe(true);
+    expect(isWeixinContextTokenExpiredError(new Error("errcode: -2"))).toBe(true);
+    expect(isWeixinContextTokenExpiredError(new Error('{"ret":-2}'))).toBe(true);
+    expect(isWeixinContextTokenExpiredError(new Error("ret：-2"))).toBe(true);
+    expect(isWeixinContextTokenExpiredError(new Error("prepare_failed"))).toBe(true);
+    expect(isWeixinContextTokenExpiredError(new Error("prepare-failed"))).toBe(true);
+
+    expect(isWeixinContextTokenExpiredError(new Error("ret=-2.5"))).toBe(false);
+    expect(isWeixinContextTokenExpiredError(new Error("ret=-20"))).toBe(false);
+    expect(isWeixinContextTokenExpiredError(new Error("my_ret=-2"))).toBe(false);
+    expect(isWeixinContextTokenExpiredError(new WeixinApiError("getupdates", -10, undefined, "prepare failed"))).toBe(false);
+    expect(isWeixinContextTokenExpiredError(new Error("getupdates 失败：ret=-2"))).toBe(false);
+
+    const wrappedSend = new Error("推送失败", {
+      cause: new WeixinApiError("sendmessage", -2, undefined, "other"),
+    });
+    expect(isWeixinContextTokenExpiredError(wrappedSend)).toBe(true);
+    expect(formatWeixinPushError(wrappedSend).message).toContain(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT);
+
+    const wrappedPoll = new Error("推送失败", {
+      cause: new WeixinApiError("getupdates", -2, undefined, "prepare failed"),
+    });
+    expect(isWeixinContextTokenExpiredError(wrappedPoll)).toBe(false);
+
+    const cyclic: Error & { cause?: unknown } = new Error("other error");
+    cyclic.cause = cyclic;
+    expect(isWeixinContextTokenExpiredError(cyclic)).toBe(false);
   });
 });

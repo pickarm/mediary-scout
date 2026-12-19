@@ -1,7 +1,9 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NextRequest } from "next/server";
+import { redactSensitiveString } from "./system-log-redact";
 import {
   flushSystemLogWrites,
   getSystemErrorMeta,
@@ -239,6 +241,216 @@ describe("system-log-store", () => {
     expect(meta.latestSummary).toBe("尾部最新报错：tail-hit");
     expect(meta.totalRecentErrors).toBeLessThan(10);
   });
+
+  it("redacts context/reply/bot/access/refresh tokens and app/client secrets across =, :, ：, and JSON", () => {
+    const raw =
+      'context_token=ctx123 contextToken="ctx456" replyToken=rep123 reply_token: rep456 ' +
+      'bot_token：bot789 app_secret=asec1 client_secret: csec2 access_token=atok1 refresh_token=rtok2 ' +
+      '{"context_token":"jsonCtx","bot_token": "jsonBot","ok":1} ok=1';
+    const cleaned = redactSensitiveString(raw);
+    for (const secret of [
+      "ctx123",
+      "ctx456",
+      "rep123",
+      "rep456",
+      "bot789",
+      "asec1",
+      "csec2",
+      "atok1",
+      "rtok2",
+      "jsonCtx",
+      "jsonBot",
+    ]) {
+      expect(cleaned).not.toContain(secret);
+    }
+    expect(cleaned).toContain('{"context_token":"[已脱敏]","bot_token": "[已脱敏]","ok":1}');
+    expect(cleaned).toContain("ok=1");
+  });
+
+  it("handles missing/non-string action, invalid level, and truncates Emoji by code points without lone surrogates", async () => {
+    const filePath = path.join(tmpDir, "errors-2026-12-19.jsonl");
+    const longEmojiMsg = "🎬".repeat(170);
+    const lines = [
+      JSON.stringify({
+        id: "no-action-1",
+        timestamp: "2026-12-19T10:00:00.000Z",
+        dateKey: "2026-12-19",
+        level: "error",
+        category: "system",
+        source: "server",
+        message: "缺少 action 的历史报错",
+      }),
+      JSON.stringify({
+        id: "bad-level-1",
+        timestamp: "2026-12-19T10:05:00.000Z",
+        dateKey: "2026-12-19",
+        level: "fatal",
+        category: "system",
+        source: "server",
+        action: "非法级别",
+        message: "应被跳过",
+      }),
+      JSON.stringify({
+        id: "emoji-1",
+        timestamp: "2026-12-19T10:10:00.000Z",
+        dateKey: "2026-12-19",
+        level: "warn",
+        category: "messaging",
+        source: "worker",
+        action: 12345,
+        message: longEmojiMsg,
+      }),
+    ];
+    await fs.writeFile(filePath, `${lines.join("\n")}\n`, "utf8");
+
+    const meta = await getSystemErrorMeta("2026-12-19T09:00:00.000Z");
+    expect(meta.totalRecentErrors).toBe(2);
+    expect(meta.unreadCount).toBe(2);
+    expect(meta.latestSummary).toBeDefined();
+    expect(meta.latestSummary?.endsWith("…")).toBe(true);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(meta.latestSummary ?? "")).toBe(
+      false,
+    );
+  });
+
+  it("preserves exact line-boundary tail rows and oversized single JSON lines", async () => {
+    const boundaryPath = path.join(tmpDir, "errors-2026-12-18.jsonl");
+    const first = `${JSON.stringify({
+      id: "b1",
+      timestamp: "2026-12-18T01:00:00.000Z",
+      dateKey: "2026-12-18",
+      level: "error",
+      category: "system",
+      source: "server",
+      action: "首行",
+      message: "a".repeat(900),
+    })}\n`;
+    const second = `${JSON.stringify({
+      id: "b2",
+      timestamp: "2026-12-18T02:00:00.000Z",
+      dateKey: "2026-12-18",
+      level: "error",
+      category: "system",
+      source: "server",
+      action: "边界行",
+      message: "b".repeat(950),
+    })}\n`;
+    await fs.writeFile(boundaryPath, `${first}${second}`, "utf8");
+    const exactSecondBytes = Buffer.byteLength(second, "utf8");
+    const boundaryMeta = await getSystemErrorMeta("2026-12-18T00:00:00.000Z", {
+      maxTailBytes: exactSecondBytes,
+    });
+    expect(boundaryMeta.totalRecentErrors).toBe(1);
+    expect(boundaryMeta.latestSummary).toContain("边界行");
+
+    const giantPath = path.join(tmpDir, "errors-2026-12-19.jsonl");
+    const giantLine = `${JSON.stringify({
+      id: "giant-1",
+      timestamp: "2026-12-19T12:00:00.000Z",
+      dateKey: "2026-12-19",
+      level: "error",
+      category: "system",
+      source: "server",
+      action: "超长尾行",
+      message: "g".repeat(2200),
+    })}\n`;
+    await fs.writeFile(giantPath, `${first}${giantLine}`, "utf8");
+    const giantMeta = await getSystemErrorMeta("2026-12-19T00:00:00.000Z", {
+      maxTailBytes: 1024,
+    });
+    expect(giantMeta.latestSummary).toContain("超长尾行");
+    expect(giantMeta.totalRecentErrors).toBeGreaterThanOrEqual(1);
+  });
+
+  it("matches method, statusCode, and Chinese category labels in querySystemLogs", async () => {
+    recordSystemLog({
+      level: "error",
+      category: "messaging",
+      source: "worker",
+      action: "推送失败",
+      message: "上游超时",
+      method: "POST",
+      statusCode: 502,
+      path: "/ilink/bot/sendmessage",
+      timestamp: "2026-12-19T15:00:00.000Z",
+    });
+    await flushSystemLogWrites();
+
+    expect(await querySystemLogs({ scope: "errors", q: "502" })).toHaveLength(1);
+    expect(await querySystemLogs({ scope: "errors", q: "post" })).toHaveLength(1);
+    expect(await querySystemLogs({ scope: "errors", q: "消息机器人" })).toHaveLength(1);
+    expect(await querySystemLogs({ scope: "errors", q: "不存在的词" })).toHaveLength(0);
+  });
+
+  it("clamps future timestamps and enforces monotonic updates on POST /api/system/logs/meta", async () => {
+    const storeMap = new Map<string, string>();
+    vi.resetModules();
+    vi.doMock("next/server", async () => {
+      const actual = await vi.importActual<typeof import("next/server")>("next/server");
+      return { ...actual, connection: vi.fn().mockResolvedValue(undefined) };
+    });
+    vi.doMock("../lib/demo-mode", () => ({ isDemoMode: () => false }));
+    vi.doMock("../lib/settings-attention-server", () => ({ resolveCurrentIsOwner: async () => true }));
+    vi.doMock("../lib/workflow-runtime", async () => {
+      const actual = await vi.importActual<typeof import("./workflow-runtime")>("./workflow-runtime");
+      return {
+        getCurrentAccountId: async () => "acct_owner",
+        getWorkflowRepository: () => ({
+          getAccountSetting: async (a: string, k: string) => storeMap.get(`${a}:${k}`) ?? null,
+          setAccountSetting: async (a: string, k: string, v: string) => {
+            storeMap.set(`${a}:${k}`, v);
+          },
+        }),
+        hasLoginPassword: async () => true,
+        isMultiUserEnabled: () => true,
+        requireAuthenticatedAccountId: async () => "acct_owner",
+        UnauthenticatedAccountError: actual.UnauthenticatedAccountError,
+      };
+    });
+
+    try {
+      const { GET, POST } = await import("../app/api/system/logs/meta/route");
+      const futureIso = "2099-01-01T00:00:00.000Z";
+      recordSystemLog({
+        level: "error",
+        category: "system",
+        source: "server",
+        action: "未来时钟报错",
+        message: "future-ts",
+        timestamp: futureIso,
+      });
+      storeMap.set("acct_owner:system_errors_last_seen", futureIso);
+
+      const postRes = await POST();
+      expect(postRes.status).toBe(200);
+      const postBody = (await postRes.json()) as { lastSeenAt: string; unreadCount: number };
+      expect(Date.parse(postBody.lastSeenAt)).toBeLessThanOrEqual(Date.now() + 65_000);
+      expect(storeMap.get("acct_owner:system_errors_last_seen")).toBe(postBody.lastSeenAt);
+
+      // 先等待未来时钟报错落盘完成，再清空 store 后测试合法水位并发不回退
+      await flushSystemLogWrites();
+      resetSystemLogStoreForTest({ logDir: null });
+      const futureValid = new Date(Date.now() + 30_000).toISOString();
+      storeMap.set("acct_owner:system_errors_last_seen", futureValid);
+      const [r1, r2] = await Promise.all([POST(), POST()]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      expect(storeMap.get("acct_owner:system_errors_last_seen")).toBe(futureValid);
+
+      // GET 遇到未来中毒水位时也会夹紧查询上限，避免真实新报错永久漏报
+      storeMap.set("acct_owner:system_errors_last_seen", futureIso);
+      const getRes = await GET();
+      expect(getRes.status).toBe(200);
+      const getBody = (await getRes.json()) as { lastSeenAt: string | null };
+      expect(Date.parse(getBody.lastSeenAt ?? "")).toBeLessThanOrEqual(Date.now() + 65_000);
+    } finally {
+      vi.doUnmock("next/server");
+      vi.doUnmock("../lib/demo-mode");
+      vi.doUnmock("../lib/settings-attention-server");
+      vi.doUnmock("../lib/workflow-runtime");
+      vi.resetModules();
+    }
+  });
 });
 
 describe("shouldRefreshNotificationsFeed", () => {
@@ -288,5 +500,74 @@ describe("shouldRefreshNotificationsFeed", () => {
         { createdAts: fiftySameLatest },
       ),
     ).toBe(true);
+
+    // 使用 feedDigest / totalCount 精确捕捉 >=50 条时删非最新条、同毫秒新增且稳态无死循环
+    expect(
+      shouldRefreshNotificationsFeed(
+        { latestCreatedAt: "2026-12-19T10:49:00.000Z", count: 60, feedDigest: "60:aaaabbbb" },
+        { createdAts: fiftySameLatest, totalCount: 60, feedDigest: "60:aaaabbbb" },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldRefreshNotificationsFeed(
+        { latestCreatedAt: "2026-12-19T10:49:00.000Z", count: 60, feedDigest: "60:aaaabbbb" },
+        { createdAts: fiftySameLatest, totalCount: 59, feedDigest: "59:ccccdddd" },
+      ),
+    ).toBe(true);
+
+    expect(
+      shouldRefreshNotificationsFeed(
+        { latestCreatedAt: "2026-12-19T10:49:00.000Z", count: 100, feedDigest: "100:11111111" },
+        { createdAts: fiftySameLatest, totalCount: 100, feedDigest: "100:22222222" },
+      ),
+    ).toBe(true);
+  });
+
+  it("returns totalCount, headIds, and feedDigest on GET /api/notifications/meta", async () => {
+    vi.resetModules();
+    const listNotifications = vi.fn(async () => [
+      { id: "n2", createdAt: "2026-12-19T10:00:00.000Z" },
+      { id: "n1", createdAt: "2026-12-19T10:00:00.000Z" },
+    ]);
+    vi.doMock("next/server", async () => {
+      const actual = await vi.importActual<typeof import("next/server")>("next/server");
+      return { ...actual, connection: vi.fn().mockResolvedValue(undefined) };
+    });
+    vi.doMock("./workflow-runtime", () => ({
+      ensureDemoSeeded: vi.fn(async () => undefined),
+      notificationWindowSince: () => "2026-12-12T00:00:00.000Z",
+      resolveGlobalWorkspace: async () => ({
+        accountId: "acct_a",
+        connectedStorageId: null,
+      }),
+      getWorkflowRepository: () => ({
+        listNotifications,
+        getAccountSetting: async () => "2026-12-19T09:00:00.000Z",
+      }),
+    }));
+
+    try {
+      const { GET } = await import("../app/api/notifications/meta/route");
+      const res = await GET(new NextRequest("http://localhost/api/notifications/meta"));
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        createdAts: string[];
+        lastSeen: string;
+        totalCount: number;
+        headIds: string[];
+        feedDigest: string;
+      };
+      expect(listNotifications).toHaveBeenCalledWith(expect.objectContaining({ limit: 100 }));
+      expect(body.createdAts).toEqual(["2026-12-19T10:00:00.000Z", "2026-12-19T10:00:00.000Z"]);
+      expect(body.lastSeen).toBe("2026-12-19T09:00:00.000Z");
+      expect(body.totalCount).toBe(2);
+      expect(body.headIds).toEqual(["n2", "n1"]);
+      expect(body.feedDigest).toMatch(/^2:[0-9a-f]{8}$/);
+    } finally {
+      vi.doUnmock("next/server");
+      vi.doUnmock("./workflow-runtime");
+      vi.resetModules();
+    }
   });
 });

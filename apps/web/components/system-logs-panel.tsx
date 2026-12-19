@@ -13,12 +13,13 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import type {
-  SystemLogCategory,
-  SystemLogEntry,
-  SystemLogFileInfo,
-  SystemLogLevel,
-  SystemLogStats,
+import {
+  SYSTEM_LOG_CATEGORY_LABELS,
+  type SystemLogCategory,
+  type SystemLogEntry,
+  type SystemLogFileInfo,
+  type SystemLogLevel,
+  type SystemLogStats,
 } from "../lib/system-log-redact";
 import {
   SYSTEM_ERRORS_SEEN_EVENT,
@@ -36,18 +37,11 @@ interface LogsApiResponse {
 
 const AUTO_REFRESH_INTERVAL_MS = 5_000;
 const META_REFRESH_INTERVAL_MS = 15_000;
+const META_POLL_DEDUPE_MS = 10_000;
 const SEARCH_DEBOUNCE_MS = 250;
+const NEAR_BOTTOM_THRESHOLD_PX = 48;
 
-const CATEGORY_LABELS: Record<SystemLogCategory, string> = {
-  auth: "登录账号",
-  drive: "网盘连接",
-  library: "库管理",
-  acquire: "资源获取",
-  settings: "系统设置",
-  messaging: "消息机器人",
-  client: "前端页面",
-  system: "系统后台",
-};
+const CATEGORY_LABELS = SYSTEM_LOG_CATEGORY_LABELS;
 
 const LEVEL_META: Record<SystemLogLevel, { label: string; tone: string }> = {
   error: { label: "错误", tone: "tone-red" },
@@ -82,14 +76,14 @@ function formatBytes(bytes: number): string {
 function entryMatchesKeyword(entry: SystemLogEntry, normalizedKeyword: string): boolean {
   if (!normalizedKeyword) return true;
   const haystack = [
-    entry.action,
-    entry.message,
+    typeof entry.action === "string" ? entry.action : "",
+    typeof entry.message === "string" ? entry.message : "",
     entry.path ?? "",
     entry.method ?? "",
     entry.errorName ?? "",
     entry.errorDigest ?? "",
     entry.category,
-    CATEGORY_LABELS[entry.category],
+    CATEGORY_LABELS[entry.category] ?? "",
     entry.source,
     entry.statusCode !== undefined ? String(entry.statusCode) : "",
   ]
@@ -145,24 +139,64 @@ export function SystemWorkspace({
 }) {
   const [activeTab, setActiveTab] = useState<SystemPageTab>(initialTab);
   const [errorMeta, setErrorMeta] = useState<SystemErrorMetaResponse | null>(initialErrorMeta);
+  const metaEpochRef = useRef(0);
+  const metaAbortRef = useRef<AbortController | null>(null);
+  const metaPausedRef = useRef(false);
+  const lastMetaSyncAtRef = useRef(0);
+  const lastInitialMetaRef = useRef(initialErrorMeta);
 
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
 
   useEffect(() => {
+    if (lastInitialMetaRef.current === initialErrorMeta) return;
+    lastInitialMetaRef.current = initialErrorMeta;
+    metaEpochRef.current += 1;
+    metaAbortRef.current?.abort();
+    lastMetaSyncAtRef.current = Date.now();
     setErrorMeta(initialErrorMeta);
   }, [initialErrorMeta]);
 
+  const handlePanelErrorMetaChange = useCallback(
+    (next: SystemErrorMetaResponse, options?: { authoritative?: boolean }) => {
+      if (options?.authoritative) {
+        metaEpochRef.current += 1;
+        metaAbortRef.current?.abort();
+        metaPausedRef.current = false;
+      }
+      lastMetaSyncAtRef.current = Date.now();
+      setErrorMeta(next);
+    },
+    [],
+  );
+
   const refreshMeta = useCallback(async () => {
-    if (!canViewLogs) return;
+    if (!canViewLogs || metaPausedRef.current) return;
+    const epochAtStart = metaEpochRef.current;
+    metaAbortRef.current?.abort();
+    const controller = new AbortController();
+    metaAbortRef.current = controller;
     try {
-      const response = await fetch("/api/system/logs/meta", { cache: "no-store" });
+      const response = await fetch("/api/system/logs/meta", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (response.status === 401 || response.status === 403) {
+        metaPausedRef.current = true;
+        return;
+      }
       if (!response.ok) return;
       const next = (await response.json()) as SystemErrorMetaResponse;
+      if (controller.signal.aborted || metaEpochRef.current !== epochAtStart) return;
+      lastMetaSyncAtRef.current = Date.now();
       setErrorMeta(next);
     } catch {
-      // 忽略瞬时网络抖动，等待下一次刷新
+      // 忽略瞬时网络抖动或主动取消，等待下一次刷新
+    } finally {
+      if (metaAbortRef.current === controller) {
+        metaAbortRef.current = null;
+      }
     }
   }, [canViewLogs]);
 
@@ -170,6 +204,9 @@ export function SystemWorkspace({
     if (!canViewLogs) return;
     let alive = true;
     const handleSeen = (event: Event) => {
+      metaEpochRef.current += 1;
+      metaAbortRef.current?.abort();
+      lastMetaSyncAtRef.current = Date.now();
       const detail = (event as CustomEvent<Partial<SystemErrorMetaResponse>>).detail;
       setErrorMeta((prev) => ({
         unreadCount: 0,
@@ -181,13 +218,15 @@ export function SystemWorkspace({
     };
 
     const timer = window.setInterval(() => {
-      if (alive && document.visibilityState !== "hidden") {
-        void refreshMeta();
-      }
+      if (!alive || metaPausedRef.current || document.visibilityState === "hidden") return;
+      // 子面板近期刚同步过元信息时跳过重复轮询，避免多定时器叠加请求
+      if (Date.now() - lastMetaSyncAtRef.current < META_POLL_DEDUPE_MS) return;
+      void refreshMeta();
     }, META_REFRESH_INTERVAL_MS);
 
     const handleVisibility = () => {
-      if (alive && document.visibilityState === "visible") {
+      if (alive && !metaPausedRef.current && document.visibilityState === "visible") {
+        if (Date.now() - lastMetaSyncAtRef.current < META_POLL_DEDUPE_MS) return;
         void refreshMeta();
       }
     };
@@ -196,6 +235,7 @@ export function SystemWorkspace({
     document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       alive = false;
+      metaAbortRef.current?.abort();
       window.clearInterval(timer);
       window.removeEventListener(SYSTEM_ERRORS_SEEN_EVENT, handleSeen);
       document.removeEventListener("visibilitychange", handleVisibility);
@@ -311,7 +351,7 @@ export function SystemWorkspace({
             <SystemLogsPanel
               fixedScope="all"
               initialErrorMeta={errorMeta}
-              onErrorMetaChange={setErrorMeta}
+              onErrorMetaChange={handlePanelErrorMetaChange}
             />
           ) : (
             <section className={`panel ${styles.restrictedPanel}`}>
@@ -338,7 +378,7 @@ export function SystemWorkspace({
             <SystemLogsPanel
               fixedScope="errors"
               initialErrorMeta={errorMeta}
-              onErrorMetaChange={setErrorMeta}
+              onErrorMetaChange={handlePanelErrorMetaChange}
             />
           ) : (
             <section className={`panel ${styles.restrictedPanel}`}>
@@ -363,7 +403,9 @@ export function SystemLogsPanel({
 }: {
   fixedScope?: "all" | "errors" | undefined;
   initialErrorMeta?: SystemErrorMetaResponse | null | undefined;
-  onErrorMetaChange?: ((meta: SystemErrorMetaResponse) => void) | undefined;
+  onErrorMetaChange?:
+    | ((meta: SystemErrorMetaResponse, options?: { authoritative?: boolean }) => void)
+    | undefined;
 } = {}) {
   const [internalScope, setInternalScope] = useState<"errors" | "all">("errors");
   const scope = fixedScope ?? internalScope;
@@ -384,9 +426,16 @@ export function SystemLogsPanel({
   const [errorMeta, setErrorMeta] = useState<SystemErrorMetaResponse | null>(initialErrorMeta);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
+  const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const requestSeqRef = useRef(0);
+  const logsRequestSeqRef = useRef(0);
+  const logsAbortRef = useRef<AbortController | null>(null);
+  const metaEpochRef = useRef(0);
+  const metaAbortRef = useRef<AbortController | null>(null);
+  const isNearBottomRef = useRef(true);
+  const prevFingerprintRef = useRef("");
+  const prevAutoScrollRef = useRef(false);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
@@ -401,7 +450,23 @@ export function SystemLogsPanel({
   }, [keyword]);
 
   useEffect(() => {
+    const handleSeen = (event: Event) => {
+      metaEpochRef.current += 1;
+      metaAbortRef.current?.abort();
+      const detail = (event as CustomEvent<Partial<SystemErrorMetaResponse>>).detail;
+      setErrorMeta((prev) => ({
+        unreadCount: 0,
+        latestAt: detail?.latestAt ?? prev?.latestAt ?? null,
+        latestSummary: detail?.latestSummary ?? prev?.latestSummary ?? null,
+        lastSeenAt: detail?.lastSeenAt ?? new Date().toISOString(),
+        totalRecentErrors: detail?.totalRecentErrors ?? prev?.totalRecentErrors ?? 0,
+      }));
+    };
+    window.addEventListener(SYSTEM_ERRORS_SEEN_EVENT, handleSeen);
     return () => {
+      window.removeEventListener(SYSTEM_ERRORS_SEEN_EVENT, handleSeen);
+      logsAbortRef.current?.abort();
+      metaAbortRef.current?.abort();
       if (noticeTimerRef.current !== undefined) {
         clearTimeout(noticeTimerRef.current);
       }
@@ -422,28 +487,30 @@ export function SystemLogsPanel({
   }, []);
 
   const updateMeta = useCallback(
-    (next: SystemErrorMetaResponse) => {
+    (next: SystemErrorMetaResponse, authoritative = false) => {
       setErrorMeta(next);
-      onErrorMetaChange?.(next);
+      onErrorMetaChange?.(next, authoritative ? { authoritative: true } : undefined);
     },
     [onErrorMetaChange],
   );
 
-  const loadMeta = useCallback(async () => {
-    try {
-      const response = await fetch("/api/system/logs/meta", { cache: "no-store" });
-      if (!response.ok) return;
-      const next = (await response.json()) as SystemErrorMetaResponse;
-      updateMeta(next);
-    } catch {
-      // 忽略瞬时元数据拉取波动
-    }
-  }, [updateMeta]);
-
   const loadLogs = useCallback(
     async (options?: { silent?: boolean; withMeta?: boolean }) => {
-      const seq = requestSeqRef.current + 1;
-      requestSeqRef.current = seq;
+      const seq = logsRequestSeqRef.current + 1;
+      logsRequestSeqRef.current = seq;
+      logsAbortRef.current?.abort();
+      const logsController = new AbortController();
+      logsAbortRef.current = logsController;
+
+      let metaEpochAtStart = metaEpochRef.current;
+      let metaController: AbortController | null = null;
+      if (options?.withMeta) {
+        metaAbortRef.current?.abort();
+        metaController = new AbortController();
+        metaAbortRef.current = metaController;
+        metaEpochAtStart = metaEpochRef.current;
+      }
+
       if (!options?.silent) {
         setLoading(true);
       }
@@ -455,33 +522,60 @@ export function SystemLogsPanel({
         if (scope === "all" && levelFilter) params.set("level", levelFilter);
         if (debouncedKeyword) params.set("q", debouncedKeyword);
 
-        const logsPromise = fetch(`/api/system/logs?${params.toString()}`, { cache: "no-store" });
-        const metaPromise = options?.withMeta
-          ? fetch("/api/system/logs/meta", { cache: "no-store" }).catch(() => null)
+        const logsPromise = fetch(`/api/system/logs?${params.toString()}`, {
+          cache: "no-store",
+          signal: logsController.signal,
+        });
+        const metaPromise = metaController
+          ? fetch("/api/system/logs/meta", {
+              cache: "no-store",
+              signal: metaController.signal,
+            }).catch(() => null)
           : null;
 
         const response = await logsPromise;
         if (!response.ok) {
+          if (response.status === 401 || response.status === 403) {
+            setAutoScroll(false);
+          }
           const body = (await response.json().catch(() => ({}))) as { error?: string };
           throw new Error(body.error ?? `加载日志失败（HTTP ${response.status}）`);
         }
         const next = (await response.json()) as LogsApiResponse;
-        if (requestSeqRef.current !== seq) return;
+        if (logsController.signal.aborted || logsRequestSeqRef.current !== seq) return;
         setData(next);
         setLastUpdatedAt(new Date().toISOString());
 
-        if (metaPromise) {
+        if (metaPromise && metaController) {
           const metaRes = await metaPromise;
-          if (metaRes?.ok && requestSeqRef.current === seq) {
+          if (
+            metaRes?.ok &&
+            !metaController.signal.aborted &&
+            metaEpochRef.current === metaEpochAtStart
+          ) {
             const nextMeta = (await metaRes.json()) as SystemErrorMetaResponse;
-            updateMeta(nextMeta);
+            if (!metaController.signal.aborted && metaEpochRef.current === metaEpochAtStart) {
+              updateMeta(nextMeta);
+            }
           }
         }
       } catch (err) {
-        if (requestSeqRef.current !== seq) return;
+        if (
+          logsController.signal.aborted ||
+          logsRequestSeqRef.current !== seq ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          return;
+        }
         setError(err instanceof Error ? err.message : "加载系统日志失败，请稍后重试。");
       } finally {
-        if (requestSeqRef.current === seq) {
+        if (logsAbortRef.current === logsController) {
+          logsAbortRef.current = null;
+        }
+        if (metaController && metaAbortRef.current === metaController) {
+          metaAbortRef.current = null;
+        }
+        if (logsRequestSeqRef.current === seq) {
           setLoading(false);
         }
       }
@@ -559,15 +653,67 @@ export function SystemLogsPanel({
     return [...list].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   }, [data?.entries, normalizedKeyword, autoScroll]);
 
-  useEffect(() => {
-    if (!autoScroll) return;
+  const listFingerprint = useMemo(() => {
+    if (visibleEntries.length === 0) return "0";
+    const firstId = visibleEntries[0]!.id;
+    const lastId = visibleEntries[visibleEntries.length - 1]!.id;
+    return `${visibleEntries.length}:${firstId}:${lastId}`;
+  }, [visibleEntries]);
+
+  const scrollToBottom = useCallback(() => {
     const node = viewportRef.current;
     if (!node) return;
-    const frame = window.requestAnimationFrame(() => {
-      node.scrollTop = node.scrollHeight;
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [autoScroll, visibleEntries]);
+    isNearBottomRef.current = true;
+    setHasUnseenBelow(false);
+    node.scrollTop = node.scrollHeight;
+  }, []);
+
+  const handleViewportScroll = useCallback(() => {
+    const node = viewportRef.current;
+    if (!node) return;
+    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
+    const nearBottom = distance <= NEAR_BOTTOM_THRESHOLD_PX;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setHasUnseenBelow(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const justEnabled = autoScroll && !prevAutoScrollRef.current;
+    prevAutoScrollRef.current = autoScroll;
+    if (!autoScroll) {
+      prevFingerprintRef.current = listFingerprint;
+      setHasUnseenBelow(false);
+      return;
+    }
+
+    const fingerprintChanged = listFingerprint !== prevFingerprintRef.current;
+    prevFingerprintRef.current = listFingerprint;
+    if (!justEnabled && !fingerprintChanged) return;
+
+    const node = viewportRef.current;
+    if (!node) return;
+
+    if (justEnabled) {
+      isNearBottomRef.current = true;
+      setHasUnseenBelow(false);
+      const frame = window.requestAnimationFrame(() => {
+        node.scrollTop = node.scrollHeight;
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+
+    if (isNearBottomRef.current) {
+      setHasUnseenBelow(false);
+      const frame = window.requestAnimationFrame(() => {
+        node.scrollTop = node.scrollHeight;
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+
+    setHasUnseenBelow(true);
+  }, [autoScroll, listFingerprint]);
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -580,6 +726,9 @@ export function SystemLogsPanel({
 
   const handleMarkErrorsRead = async () => {
     if (markingRead) return;
+    // 发起已读请求前即推进代次并取消飞行中的旧元信息查询，杜绝旧响应覆盖清零结果
+    metaEpochRef.current += 1;
+    metaAbortRef.current?.abort();
     setMarkingRead(true);
     setError(null);
     try {
@@ -592,7 +741,9 @@ export function SystemLogsPanel({
         throw new Error(body.error ?? `标记已读失败（HTTP ${response.status}）`);
       }
       const nextMeta = (await response.json()) as SystemErrorMetaResponse;
-      updateMeta(nextMeta);
+      metaEpochRef.current += 1;
+      metaAbortRef.current?.abort();
+      updateMeta(nextMeta, true);
       window.dispatchEvent(new CustomEvent(SYSTEM_ERRORS_SEEN_EVENT, { detail: nextMeta }));
       flashNotice("已标为已读，侧栏红点已清零");
     } catch (err) {
@@ -665,14 +816,14 @@ export function SystemLogsPanel({
             className={`${styles.autoScrollBtn} ${autoScroll ? styles.autoScrollBtnActive : ""}`}
             aria-pressed={autoScroll}
             onClick={() => {
-              setAutoScroll((prev) => {
-                const next = !prev;
-                if (next) {
-                  void loadLogs({ silent: true, withMeta: true });
-                  flashNotice("已开启自动滚动刷新（每 5 秒同步并滚到底部）");
-                }
-                return next;
-              });
+              const next = !autoScroll;
+              setAutoScroll(next);
+              if (next) {
+                isNearBottomRef.current = true;
+                setHasUnseenBelow(false);
+                void loadLogs({ silent: true, withMeta: true });
+                flashNotice("已开启自动滚动刷新（每 5 秒同步并仅在底部时跟随）");
+              }
             }}
           >
             <span className={`${styles.liveDot} ${autoScroll ? styles.liveDotActive : ""}`} aria-hidden />
@@ -684,7 +835,6 @@ export function SystemLogsPanel({
             className="secondary-button"
             onClick={() => {
               void loadLogs({ withMeta: true });
-              void loadMeta();
             }}
             disabled={loading}
           >
@@ -916,8 +1066,22 @@ export function SystemLogsPanel({
 
       {autoScroll ? (
         <div className={styles.streamBanner} role="status">
-          <span>实时滚动模式：按时间正序排列，每 5 秒同步并自动滚至底部</span>
-          <span>最新条目在最下方 ↓</span>
+          <span>
+            {hasUnseenBelow
+              ? "已暂停自动滚底，底部有新日志待查看"
+              : "实时滚动模式：按时间正序排列，靠近底部时每 5 秒自动跟随最新条目"}
+          </span>
+          {hasUnseenBelow ? (
+            <button
+              type="button"
+              className={styles.jumpBottomBtn}
+              onClick={scrollToBottom}
+            >
+              有新日志 · 回到底部
+            </button>
+          ) : (
+            <span>最新条目在最下方 ↓</span>
+          )}
         </div>
       ) : null}
 
@@ -936,9 +1100,13 @@ export function SystemLogsPanel({
           ref={viewportRef}
           className={styles.streamViewport}
           data-testid="system-logs-viewport"
+          onScroll={handleViewportScroll}
         >
           {visibleEntries.map((entry) => {
-            const levelMeta = LEVEL_META[entry.level];
+            const levelMeta = LEVEL_META[entry.level] ?? LEVEL_META.info;
+            const categoryLabel = CATEGORY_LABELS[entry.category] ?? String(entry.category ?? "系统后台");
+            const safeAction = typeof entry.action === "string" ? entry.action : "";
+            const safeMessage = typeof entry.message === "string" ? entry.message : "";
             const hasDetails = Boolean(entry.stack || entry.context || entry.errorDigest);
             const expanded = expandedIds.has(entry.id);
             const entryTs = Date.parse(entry.timestamp);
@@ -959,10 +1127,10 @@ export function SystemLogsPanel({
               >
                 <div className={styles.entryHead}>
                   <span className={`hub-badge ${levelMeta.tone}`}>{levelMeta.label}</span>
-                  <span className="hub-badge tone-muted">{CATEGORY_LABELS[entry.category]}</span>
+                  <span className="hub-badge tone-muted">{categoryLabel}</span>
                   {isUnreadError ? <span className={styles.unreadPill}>新</span> : null}
                   <span className={styles.entryAction}>
-                    {renderHighlightedText(entry.action, keyword)}
+                    {renderHighlightedText(safeAction, keyword)}
                   </span>
                   <span className={styles.entryTime}>{formatTime(entry.timestamp)}</span>
                 </div>
@@ -980,7 +1148,7 @@ export function SystemLogsPanel({
                     ) : null}
                   </div>
                 ) : null}
-                <p className={styles.entryMessage}>{renderHighlightedText(entry.message, keyword)}</p>
+                <p className={styles.entryMessage}>{renderHighlightedText(safeMessage, keyword)}</p>
                 {hasDetails ? (
                   <>
                     <button

@@ -12,6 +12,7 @@ import type { MessagingPlatform } from "./types";
 import {
   beginWeixinLogin,
   createWeixinTransport,
+  formatWeixinPushError,
   pollWeixinLogin,
   WeixinReloginRequiredError,
   type WeixinLoginState,
@@ -161,7 +162,9 @@ export async function sendTestMessagingAction(
     if (error instanceof Error && error.name === "DemoReadOnlyError") {
       return { success: false, message: sanitizeActionError(error, loadedCredentials) };
     }
-    const sanitized = sanitizeActionError(error, loadedCredentials);
+    const formattedError =
+      platform === "weixin" ? formatWeixinPushError(error).message : error;
+    const sanitized = sanitizeActionError(formattedError, loadedCredentials);
     if (sanitized.startsWith("未登录")) {
       return { success: false, message: sanitized };
     }

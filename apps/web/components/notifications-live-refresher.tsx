@@ -1,32 +1,42 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { RefreshCw } from "lucide-react";
-import { NOTIFICATIONS_META_EVENT, type NotificationsMetaDetail } from "./notifications-nav-badge";
+import {
+  getLastNotificationsMetaDetail,
+  NOTIFICATIONS_META_EVENT,
+  type NotificationsMetaDetail,
+} from "./notifications-nav-badge";
 
 const META_WINDOW_LIMIT = 50;
 const REFRESH_DEBOUNCE_MS = 400;
-const VISIBILITY_REFRESH_COOLDOWN_MS = 3_000;
 
 export interface NotificationsFeedSnapshot {
   latestCreatedAt: string;
   count: number;
+  feedDigest?: string | undefined;
 }
 
 /**
  * 纯比对逻辑：判断 `/api/notifications/meta` 广播的最新摘要是否需要触发页面无闪烁刷新。
- * 兼容 meta 上限 50 条与通知页上限 100 条的差异，避免通知 >= 50 条时陷入死循环刷新。
+ * - 双方均有 `feedDigest` 时直接比对摘要，精确捕捉删除非最新条与同毫秒新增，且稳态无死循环；
+ * - 若只提供 `totalCount`（与页面 limit=100 对齐），则同时比较最新时间与总数；
+ * - 若未提供上述新字段（兼容旧调用方），则按 meta 上限 50 条回退比对。
  */
 export function shouldRefreshNotificationsFeed(
   current: NotificationsFeedSnapshot,
-  incoming: Pick<NotificationsMetaDetail, "createdAts" | "storageId">,
+  incoming: Pick<NotificationsMetaDetail, "createdAts" | "storageId" | "totalCount" | "feedDigest">,
   activeStorageId?: string | undefined,
 ): boolean {
   const incomingScope = incoming.storageId ?? "";
   const currentScope = activeStorageId ?? "";
   if (incomingScope !== currentScope) {
     return false;
+  }
+
+  if (current.feedDigest && incoming.feedDigest) {
+    return incoming.feedDigest !== current.feedDigest;
   }
 
   let incomingLatest = "";
@@ -44,6 +54,10 @@ export function shouldRefreshNotificationsFeed(
     }
   } else if (incomingLatest && incomingLatest > current.latestCreatedAt) {
     return true;
+  }
+
+  if (typeof incoming.totalCount === "number" && Number.isFinite(incoming.totalCount)) {
+    return incoming.totalCount !== current.count;
   }
 
   const incomingCount = incoming.createdAts.length;
@@ -71,92 +85,104 @@ function formatSyncTime(ts: number): string {
 
 /**
  * 通知页实时自动刷新条。
- * 复用侧栏 `NotificationsNavBadge` 每 8 秒拉取后派发的 `mt:notifications-meta` 事件（零额外后端请求），
- * 并在标签页回到前台时做温和同步。
+ * 复用侧栏 `NotificationsNavBadge` 每 8 秒拉取及回前台轻量探测后派发的 `mt:notifications-meta` 事件，
+ * 仅在检测到数据真正变化或用户点击「立即刷新」时执行 `router.refresh()`。
  */
 export function NotificationsLiveRefresher({
   latestCreatedAt,
   count,
+  feedDigest,
   storageId,
 }: {
   latestCreatedAt: string;
   count: number;
+  feedDigest?: string | undefined;
   storageId?: string | undefined;
 }) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [autoNotice, setAutoNotice] = useState<string | null>(null);
-  const snapshotRef = useRef<NotificationsFeedSnapshot>({ latestCreatedAt, count });
+  const snapshotRef = useRef<NotificationsFeedSnapshot>({ latestCreatedAt, count, feedDigest });
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const lastRefreshTriggerRef = useRef<number>(0);
+  const pendingRefreshRef = useRef<{ reason: "auto" | "manual"; baselineKey: string } | null>(null);
+  const wasPendingRef = useRef(false);
+
+  const currentKey = `${latestCreatedAt}|${count}|${feedDigest ?? ""}`;
+
+  useLayoutEffect(() => {
+    snapshotRef.current = { latestCreatedAt, count, feedDigest };
+  }, [latestCreatedAt, count, feedDigest]);
 
   useEffect(() => {
-    snapshotRef.current = { latestCreatedAt, count };
-  }, [latestCreatedAt, count]);
+    if (isPending) {
+      wasPendingRef.current = true;
+      return;
+    }
+    if (!wasPendingRef.current) return;
+    wasPendingRef.current = false;
+    const pending = pendingRefreshRef.current;
+    if (!pending) return;
+    pendingRefreshRef.current = null;
+
+    setLastSyncedAt(Date.now());
+    if (pending.reason === "auto") {
+      setAutoNotice(
+        currentKey !== pending.baselineKey ? "检测到新变化，已自动同步" : "已核对最新通知",
+      );
+    } else {
+      setAutoNotice(null);
+    }
+  }, [isPending, currentKey]);
 
   const triggerRefresh = useCallback(
-    (reason: "auto" | "visibility" | "manual") => {
+    (reason: "auto" | "manual") => {
       if (debounceTimerRef.current !== undefined) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = undefined;
       }
-      const now = Date.now();
-      lastRefreshTriggerRef.current = now;
-      if (reason === "auto") {
-        setAutoNotice("检测到新通知，已自动同步");
-      } else if (reason === "visibility") {
-        setAutoNotice("已恢复前台并同步最新通知");
-      } else {
-        setAutoNotice(null);
-      }
+      pendingRefreshRef.current = { reason, baselineKey: currentKey };
       startTransition(() => {
         router.refresh();
       });
-      setLastSyncedAt(now);
     },
-    [router],
+    [router, currentKey],
   );
 
-  const scheduleRefresh = useCallback(
-    (reason: "auto" | "visibility") => {
-      if (debounceTimerRef.current !== undefined) {
-        clearTimeout(debounceTimerRef.current);
-      }
-      debounceTimerRef.current = setTimeout(() => {
-        debounceTimerRef.current = undefined;
-        triggerRefresh(reason);
-      }, REFRESH_DEBOUNCE_MS);
-    },
-    [triggerRefresh],
-  );
+  const scheduleRefresh = useCallback(() => {
+    if (debounceTimerRef.current !== undefined) {
+      clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = undefined;
+      triggerRefresh("auto");
+    }, REFRESH_DEBOUNCE_MS);
+  }, [triggerRefresh]);
 
   useEffect(() => {
-    const handleMeta = (event: Event) => {
+    const checkDetail = (detail: NotificationsMetaDetail | null | undefined) => {
       if (document.visibilityState === "hidden") return;
-      const customEvent = event as CustomEvent<NotificationsMetaDetail>;
-      const detail = customEvent.detail;
       if (!detail || !Array.isArray(detail.createdAts)) return;
       if (shouldRefreshNotificationsFeed(snapshotRef.current, detail, storageId)) {
-        scheduleRefresh("auto");
+        scheduleRefresh();
       }
     };
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
-      if (Date.now() - lastRefreshTriggerRef.current < VISIBILITY_REFRESH_COOLDOWN_MS) return;
-      scheduleRefresh("visibility");
+    // 挂载时立即读取侧栏已派发的最近一次事件快照，避免 Suspense 晚挂载白等 8 秒
+    checkDetail(getLastNotificationsMetaDetail());
+
+    const handleMeta = (event: Event) => {
+      const customEvent = event as CustomEvent<NotificationsMetaDetail>;
+      checkDetail(customEvent.detail);
     };
 
     window.addEventListener(NOTIFICATIONS_META_EVENT, handleMeta);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
       if (debounceTimerRef.current !== undefined) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = undefined;
       }
       window.removeEventListener(NOTIFICATIONS_META_EVENT, handleMeta);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [scheduleRefresh, storageId]);
 

@@ -88,21 +88,51 @@ export class WeixinReloginRequiredError extends Error {
 export const WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT =
   "微信主动推送会话凭证 context_token 已过期或失效，请在微信中给机器人随便发一条消息即可自动刷新会话恢复推送";
 
+const WEIXIN_PREPARE_FAILED_RE = /prepare[\s_-]+failed/i;
 const WEIXIN_CONTEXT_TOKEN_EXPIRED_RE =
-  /(?<![A-Za-z0-9_])(?:ret|errcode)\s*=\s*-2(?![\d])|prepare\s+failed/i;
+  /(?<![A-Za-z0-9_])["']?(?:ret|errcode)["']?\s*[:=：]\s*-2(?![\d.])|prepare[\s_-]+failed/i;
+const NON_SENDMESSAGE_WEIXIN_API_RE = /\b(?:getupdates|get_bot_qrcode|get_qrcode_status)\b/i;
+
+function isContextTokenExpiredFields(
+  api: string,
+  ret: number | undefined,
+  errcode: number | undefined,
+  errmsg: string,
+): boolean {
+  if (api !== "sendmessage") return false;
+  return ret === -2 || errcode === -2 || WEIXIN_PREPARE_FAILED_RE.test(errmsg);
+}
+
+function checkWeixinContextTokenExpired(error: unknown, seen: WeakSet<object>): boolean {
+  if (error instanceof WeixinApiError) {
+    return isContextTokenExpiredFields(error.api, error.ret, error.errcode, error.errmsg);
+  }
+  if (error instanceof Error) {
+    if (seen.has(error)) return false;
+    seen.add(error);
+    if ("cause" in error && error.cause !== undefined && error.cause !== null) {
+      if (error.cause instanceof WeixinApiError) {
+        return checkWeixinContextTokenExpired(error.cause, seen);
+      }
+      if (checkWeixinContextTokenExpired(error.cause, seen)) {
+        return true;
+      }
+    }
+    const message = error.message ?? "";
+    if (NON_SENDMESSAGE_WEIXIN_API_RE.test(message) && !/\bsendmessage\b/i.test(message)) {
+      return false;
+    }
+    return WEIXIN_CONTEXT_TOKEN_EXPIRED_RE.test(message);
+  }
+  const message = String(error ?? "");
+  if (NON_SENDMESSAGE_WEIXIN_API_RE.test(message) && !/\bsendmessage\b/i.test(message)) {
+    return false;
+  }
+  return WEIXIN_CONTEXT_TOKEN_EXPIRED_RE.test(message);
+}
 
 export function isWeixinContextTokenExpiredError(error: unknown): boolean {
-  if (error instanceof WeixinApiError) {
-    if (error.api === "sendmessage" && (error.ret === -2 || error.errcode === -2)) {
-      return true;
-    }
-    if (/prepare\s+failed/i.test(error.errmsg)) {
-      return true;
-    }
-    return error.api === "sendmessage" && WEIXIN_CONTEXT_TOKEN_EXPIRED_RE.test(error.message);
-  }
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return WEIXIN_CONTEXT_TOKEN_EXPIRED_RE.test(message);
+  return checkWeixinContextTokenExpired(error, new WeakSet<object>());
 }
 
 export function formatWeixinPushError(error: unknown): {
@@ -137,9 +167,7 @@ export class WeixinApiError extends Error {
     errmsg: string,
   ) {
     const base = `${api} 失败：ret=${ret ?? "无"} errcode=${errcode ?? "无"} ${errmsg}`.trim();
-    const isContextTokenExpired =
-      api === "sendmessage" &&
-      (ret === -2 || errcode === -2 || /prepare\s+failed/i.test(errmsg));
+    const isContextTokenExpired = isContextTokenExpiredFields(api, ret, errcode, errmsg);
     super(
       isContextTokenExpired
         ? `${WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT}（原始报错：${base}）`

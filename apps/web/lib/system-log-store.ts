@@ -7,6 +7,7 @@ import {
   redactSensitiveString,
   redactSensitiveValue,
   sanitizePathForLog,
+  SYSTEM_LOG_CATEGORY_LABELS,
   type SystemLogCategory,
   type SystemLogEntry,
   type SystemLogFileInfo,
@@ -14,6 +15,9 @@ import {
   type SystemLogSource,
   type SystemLogStats,
 } from "./system-log-redact";
+
+const VALID_LOG_LEVELS = new Set<SystemLogLevel>(["info", "warn", "error"]);
+const MAX_SINGLE_LINE_TAIL_BYTES = 4 * 1024 * 1024;
 
 const DEFAULT_RETENTION_DAYS = 14;
 const MIN_RETENTION_DAYS = 1;
@@ -375,17 +379,46 @@ async function readTailLines(filePath: string, maxBytes: number): Promise<string
     handle = await open(/*turbopackIgnore: true*/ filePath, "r");
     const fileStat = await handle.stat();
     if (fileStat.size <= 0) return [];
-    const readSize = Math.min(fileStat.size, maxBytes);
-    const offset = Math.max(0, fileStat.size - readSize);
-    const buffer = Buffer.alloc(readSize);
-    const { bytesRead } = await handle.read(buffer, 0, readSize, offset);
-    const text = buffer.subarray(0, bytesRead).toString("utf8");
-    const lines = text.split(/\r?\n/);
-    // 若从文件中间开始读，丢弃首行截断片段避免 JSON 解析噪声
-    if (offset > 0 && lines.length > 0) {
-      lines.shift();
+    const hardCap = Math.min(fileStat.size, Math.max(maxBytes, MAX_SINGLE_LINE_TAIL_BYTES));
+    let windowBytes = Math.min(fileStat.size, maxBytes);
+
+    while (true) {
+      const offset = Math.max(0, fileStat.size - windowBytes);
+      const hasPrevByte = offset > 0;
+      const readOffset = hasPrevByte ? offset - 1 : 0;
+      const readLength = windowBytes + (hasPrevByte ? 1 : 0);
+      const buffer = Buffer.alloc(readLength);
+      const { bytesRead } = await handle.read(buffer, 0, readLength, readOffset);
+      if (bytesRead <= 0) return [];
+
+      // 仅当 offset 前一字节不是换行符时，才说明起始位置落在行中间
+      const startsAtLineBoundary = !hasPrevByte || buffer[0] === 0x0a;
+      const slice = hasPrevByte ? buffer.subarray(1, bytesRead) : buffer.subarray(0, bytesRead);
+      const lines = slice.toString("utf8").split(/\r?\n/);
+
+      if (startsAtLineBoundary) {
+        return lines.filter((line) => line.trim().length > 0);
+      }
+
+      const nonEmptyLines = lines.filter((line) => line.trim().length > 0);
+      if (nonEmptyLines.length <= 1) {
+        const candidate = nonEmptyLines[0];
+        if (candidate && parseEntryLine(candidate) !== null) {
+          return [candidate];
+        }
+        if (windowBytes < hardCap) {
+          windowBytes = Math.min(hardCap, windowBytes * 2);
+          continue;
+        }
+        return candidate && parseEntryLine(candidate) !== null ? [candidate] : [];
+      }
+
+      const firstLine = lines[0] ?? "";
+      if (firstLine.trim().length === 0 || parseEntryLine(firstLine) === null) {
+        lines.shift();
+      }
+      return lines.filter((line) => line.trim().length > 0);
     }
-    return lines.filter((line) => line.trim().length > 0);
   } catch {
     return [];
   } finally {
@@ -401,7 +434,20 @@ function parseEntryLine(line: string): SystemLogEntry | null {
     if (typeof obj.id !== "string" || typeof obj.timestamp !== "string" || typeof obj.message !== "string") {
       return null;
     }
-    return obj as unknown as SystemLogEntry;
+    if (typeof obj.level !== "string" || !VALID_LOG_LEVELS.has(obj.level as SystemLogLevel)) {
+      return null;
+    }
+    const safeAction = typeof obj.action === "string" ? obj.action : "";
+    const safeCategory =
+      typeof obj.category === "string" && obj.category in SYSTEM_LOG_CATEGORY_LABELS
+        ? (obj.category as SystemLogCategory)
+        : "system";
+    return {
+      ...obj,
+      level: obj.level as SystemLogLevel,
+      category: safeCategory,
+      action: safeAction,
+    } as unknown as SystemLogEntry;
   } catch {
     return null;
   }
@@ -462,14 +508,18 @@ export async function querySystemLogs(options: QuerySystemLogsOptions = {}): Pro
     if (options.level && entry.level !== options.level) continue;
     if (options.category && entry.category !== options.category) continue;
     if (keyword) {
+      const categoryLabel = SYSTEM_LOG_CATEGORY_LABELS[entry.category] ?? "";
       const haystack = [
-        entry.action,
-        entry.message,
+        typeof entry.action === "string" ? entry.action : "",
+        typeof entry.message === "string" ? entry.message : "",
         entry.path ?? "",
+        entry.method ?? "",
         entry.errorName ?? "",
         entry.errorDigest ?? "",
         entry.category,
+        categoryLabel,
         entry.source,
+        entry.statusCode !== undefined ? String(entry.statusCode) : "",
       ]
         .join(" ")
         .toLowerCase();
@@ -508,10 +558,12 @@ export async function readSystemLogFileForDownload(
 }
 
 function summarizeErrorEntry(entry: SystemLogEntry): string {
-  const action = entry.action.trim();
-  const message = entry.message.trim().replace(/\s+/g, " ");
+  const action = typeof entry.action === "string" ? entry.action.trim() : "";
+  const message =
+    typeof entry.message === "string" ? entry.message.trim().replace(/\s+/g, " ") : "";
   const combined = action && message && message !== action ? `${action}：${message}` : message || action || "系统异常";
-  return combined.length > 160 ? `${combined.slice(0, 159)}…` : combined;
+  const codePoints = Array.from(combined);
+  return codePoints.length > 160 ? `${codePoints.slice(0, 159).join("")}…` : combined;
 }
 
 /**

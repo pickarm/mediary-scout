@@ -47,7 +47,8 @@ vi.mock("./telegram", () => ({
     send: auth.telegramSend,
   }),
 }));
-vi.mock("./weixin", () => {
+vi.mock("./weixin", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./weixin")>();
   class MockWeixinReloginRequiredError extends Error {
     readonly code = -14;
     constructor(message = "微信会话已失效，请重新扫码登录。") {
@@ -62,6 +63,9 @@ vi.mock("./weixin", () => {
       start: async () => undefined,
       send: auth.weixinSend,
     }),
+    formatWeixinPushError: actual.formatWeixinPushError,
+    isWeixinContextTokenExpiredError: actual.isWeixinContextTokenExpiredError,
+    WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT: actual.WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT,
     WeixinReloginRequiredError: MockWeixinReloginRequiredError,
   };
 });
@@ -72,7 +76,7 @@ import {
   sendTestMessagingAction,
 } from "./actions";
 import { readMessagingConnections, saveMessagingConnection } from "./config";
-import { WeixinReloginRequiredError } from "./weixin";
+import { WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT, WeixinReloginRequiredError } from "./weixin";
 beforeEach(() => {
   values.clear();
   vi.clearAllMocks();
@@ -293,5 +297,43 @@ describe("messaging authenticated server actions", () => {
     expect(pollError.message).toContain("cookie=[redacted]");
     expect(pollError.message).not.toContain("qr_tok_secret");
     expect(pollError.message).not.toContain("sid=abc");
+  });
+
+  it("formats non-WeixinApiError ret=-2 and prepare_failed with Chinese diagnosis while redacting secrets", async () => {
+    await saveMessagingConnection(
+      "alice",
+      {
+        platform: "weixin",
+        enabled: true,
+        senderId: "wx_user",
+        botId: "wx-bot-diag",
+        defaultStorageId: null,
+        credentials: {
+          userId: "wx_user",
+          token: "wx_secret_diag_tok",
+          baseUrl: "https://ilinkai.weixin.qq.com",
+        },
+      },
+      repository,
+    );
+    auth.latestOwnerConversation.mockResolvedValueOnce({
+      conversationId: "wx_user",
+      replyToken: "ctx_diag_1",
+    });
+    auth.weixinSend.mockRejectedValueOnce(new Error("sendmessage failed: ret: -2 context_token=raw_ctx_val"));
+    const res1 = await sendTestMessagingAction("weixin");
+    expect(res1.success).toBe(false);
+    expect(res1.message).toContain(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT);
+    expect(res1.message).not.toContain("raw_ctx_val");
+
+    auth.latestOwnerConversation.mockResolvedValueOnce({
+      conversationId: "wx_user",
+      replyToken: "ctx_diag_2",
+    });
+    auth.weixinSend.mockRejectedValueOnce(new Error("prepare_failed with wx_secret_diag_tok"));
+    const res2 = await sendTestMessagingAction("weixin");
+    expect(res2.success).toBe(false);
+    expect(res2.message).toContain(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT);
+    expect(res2.message).not.toContain("wx_secret_diag_tok");
   });
 });

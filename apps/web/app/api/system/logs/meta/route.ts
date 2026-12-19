@@ -15,6 +15,8 @@ import {
 } from "../../../../../lib/workflow-runtime";
 
 const NO_STORE_HEADERS = { "Cache-Control": "no-store" };
+const FUTURE_SKEW_TOLERANCE_MS = 60_000;
+const markSeenLocks = new Map<string, Promise<void>>();
 
 const DEMO_PAYLOAD = {
   unreadCount: 0,
@@ -30,17 +32,58 @@ function parseValidIso(raw: string | null | undefined): string | null {
   return Number.isFinite(Date.parse(trimmed)) ? trimmed : null;
 }
 
-function maxTimestampIso(candidates: Array<string | null | undefined>, fallbackMs: number): string {
-  let maxMs = fallbackMs;
-  for (const candidate of candidates) {
-    const valid = parseValidIso(candidate);
-    if (!valid) continue;
-    const ms = Date.parse(valid);
-    if (Number.isFinite(ms) && ms > maxMs) {
-      maxMs = ms;
+function clampSeenForRead(lastSeenAt: string | null, nowMs: number): string | null {
+  if (!lastSeenAt) return null;
+  const ms = Date.parse(lastSeenAt);
+  if (!Number.isFinite(ms)) return null;
+  const maxAllowedMs = nowMs + FUTURE_SKEW_TOLERANCE_MS;
+  return ms > maxAllowedMs ? new Date(maxAllowedMs).toISOString() : lastSeenAt;
+}
+
+function computeNextLastSeen(
+  prevRaw: string | null | undefined,
+  latestAt: string | null | undefined,
+  nowMs: number,
+): { lastSeenAt: string; shouldWrite: boolean } {
+  const maxAllowedMs = nowMs + FUTURE_SKEW_TOLERANCE_MS;
+  const latestValid = parseValidIso(latestAt);
+  const latestMs = latestValid ? Date.parse(latestValid) : NaN;
+  const clampedLatestMs = Number.isFinite(latestMs) ? Math.min(latestMs, maxAllowedMs) : NaN;
+  const targetMs = Number.isFinite(clampedLatestMs)
+    ? Math.min(maxAllowedMs, Math.max(nowMs, clampedLatestMs))
+    : nowMs;
+
+  const prevValid = parseValidIso(prevRaw);
+  const prevMs = prevValid ? Date.parse(prevValid) : NaN;
+
+  // 若既有水位超出合理未来上限，说明曾被未来时间中毒，主动修正回夹紧水位
+  if (Number.isFinite(prevMs) && prevMs > maxAllowedMs) {
+    return { lastSeenAt: new Date(targetMs).toISOString(), shouldWrite: true };
+  }
+  // 严格单调递增：仅在新水位大于既有合法水位时写入，避免并发请求回退水位
+  if (Number.isFinite(prevMs) && prevMs >= targetMs) {
+    return { lastSeenAt: new Date(prevMs).toISOString(), shouldWrite: false };
+  }
+  return { lastSeenAt: new Date(targetMs).toISOString(), shouldWrite: true };
+}
+
+async function withAccountMarkSeenLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = markSeenLocks.get(accountId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => gate, () => gate);
+  markSeenLocks.set(accountId, chained);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (markSeenLocks.get(accountId) === chained) {
+      markSeenLocks.delete(accountId);
     }
   }
-  return new Date(maxMs).toISOString();
 }
 
 async function authorizeOwnerOrDemo(): Promise<
@@ -96,7 +139,7 @@ export async function GET() {
 
   const repository = getWorkflowRepository();
   const lastSeenRaw = await repository.getAccountSetting(auth.accountId, SYSTEM_ERRORS_LAST_SEEN_KEY);
-  const lastSeenAt = parseValidIso(lastSeenRaw);
+  const lastSeenAt = clampSeenForRead(parseValidIso(lastSeenRaw), Date.now());
   const meta = await getSystemErrorMeta(lastSeenAt);
 
   return NextResponse.json(
@@ -120,12 +163,21 @@ export async function POST() {
   }
 
   const repository = getWorkflowRepository();
-  const [lastSeenRaw, meta] = await Promise.all([
-    repository.getAccountSetting(auth.accountId, SYSTEM_ERRORS_LAST_SEEN_KEY),
-    getSystemErrorMeta(null),
-  ]);
-  const lastSeenAt = maxTimestampIso([lastSeenRaw, meta.latestAt], Date.now());
-  await repository.setAccountSetting(auth.accountId, SYSTEM_ERRORS_LAST_SEEN_KEY, lastSeenAt);
+  const { meta, lastSeenAt } = await withAccountMarkSeenLock(auth.accountId, async () => {
+    const [lastSeenRaw, currentMeta] = await Promise.all([
+      repository.getAccountSetting(auth.accountId, SYSTEM_ERRORS_LAST_SEEN_KEY),
+      getSystemErrorMeta(null),
+    ]);
+    const decision = computeNextLastSeen(lastSeenRaw, currentMeta.latestAt, Date.now());
+    if (decision.shouldWrite) {
+      await repository.setAccountSetting(
+        auth.accountId,
+        SYSTEM_ERRORS_LAST_SEEN_KEY,
+        decision.lastSeenAt,
+      );
+    }
+    return { meta: currentMeta, lastSeenAt: decision.lastSeenAt };
+  });
 
   return NextResponse.json(
     {

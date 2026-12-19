@@ -1,4 +1,5 @@
 import { getLibraryPool } from "../library-runtime";
+import { redactSensitiveString } from "../system-log-redact";
 import { recordSystemLog, type RecordSystemLogInput } from "../system-log-store";
 import { getWorkflowRepository } from "../workflow-runtime";
 import { readMessagingConnections, type MessagingConfigRepository } from "./config";
@@ -46,9 +47,21 @@ export async function sendMessagingNotifications(
   try {
     connections = (await loadConnections(input.accountId)).filter((connection) => connection.enabled);
   } catch (error) {
-    console.error(
-      `[messaging-notify] 读取消息机器人配置失败 (${input.accountId}): ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const safeError = redactSensitiveString(error instanceof Error ? error.message : String(error));
+    try {
+      const recordLog = deps.recordLog ?? recordSystemLog;
+      recordLog({
+        level: "error",
+        category: "messaging",
+        source: "worker",
+        action: "读取消息机器人配置失败",
+        message: `读取消息机器人配置失败（${input.accountId}）：${safeError}`,
+        accountId: input.accountId,
+        ...(error instanceof Error && error.name ? { errorName: error.name } : {}),
+      });
+    } catch {
+      // 系统日志写入失败不得影响主流程
+    }
     return result;
   }
   if (connections.length === 0) return result;
@@ -104,17 +117,11 @@ export async function sendMessagingNotifications(
           connection.platform === "weixin"
             ? formatWeixinPushError(error)
             : null;
-        const message = weixinDiag ? weixinDiag.message : rawMessage;
+        const safeMessage = redactSensitiveString(weixinDiag ? weixinDiag.message : rawMessage);
         const contextTokenExpired = weixinDiag?.contextTokenExpired ?? false;
-        result.failures.push({ platform: connection.platform, error: message });
-        if (contextTokenExpired) {
-          console.error(
-            `[messaging-notify] 推送 weixin 失败（会话凭证已失效）: ${message}`,
-          );
-        } else {
-          console.error(`[messaging-notify] 推送 ${connection.platform} 失败: ${message}`);
-        }
+        result.failures.push({ platform: connection.platform, error: safeMessage });
         try {
+          // 仅写入一次脱敏后的结构化系统日志，避免与全局 console.error 采集器双写两条错误记录
           const recordLog = deps.recordLog ?? recordSystemLog;
           const platformLabel =
             connection.platform === "weixin"
@@ -138,7 +145,7 @@ export async function sendMessagingNotifications(
             action: contextTokenExpired
               ? "微信主动推送会话凭证失效"
               : `${platformLabel}主动推送失败`,
-            message: contextTokenExpired ? message : `${platformLabel}主动推送失败：${message}`,
+            message: contextTokenExpired ? safeMessage : `${platformLabel}主动推送失败：${safeMessage}`,
             accountId: input.accountId,
             ...(errorName ? { errorName } : {}),
             context: {

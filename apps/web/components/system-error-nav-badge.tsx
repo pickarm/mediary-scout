@@ -13,11 +13,13 @@ export interface SystemErrorMetaResponse {
 }
 
 const POLL_INTERVAL_MS = 15_000;
+const AUTH_RETRY_COOLDOWN_MS = 15_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * 侧栏「系统信息」未读新报错红色角标。
  * 每 15 秒轻量轮询 `/api/system/logs/meta`；页面不可见时暂停，
+ * 遇 403 停用轮询，遇 401 暂停高频轮询并允许回前台低频重探恢复；
  * 监听 `mt:system-errors-seen` 自定义事件即时清零。
  */
 export function SystemErrorNavBadge({
@@ -30,6 +32,8 @@ export function SystemErrorNavBadge({
   const [latestSummary, setLatestSummary] = useState<string | null>(null);
   const seenEpochRef = useRef(0);
   const deniedRef = useRef(false);
+  const authPausedRef = useRef(false);
+  const lastAuthProbeAtRef = useRef(0);
 
   useEffect(() => {
     if (visibleWhen === "always") {
@@ -70,7 +74,14 @@ export function SystemErrorNavBadge({
 
     const scheduleNext = () => {
       clearTimer();
-      if (!alive || deniedRef.current || document.visibilityState === "hidden") return;
+      if (
+        !alive ||
+        deniedRef.current ||
+        authPausedRef.current ||
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
       timer = setTimeout(() => {
         void poll();
       }, POLL_INTERVAL_MS);
@@ -92,8 +103,19 @@ export function SystemErrorNavBadge({
           cache: "no-store",
           signal: controller.signal,
         });
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 403) {
           deniedRef.current = true;
+          authPausedRef.current = false;
+          if (alive) {
+            setUnreadCount(0);
+            setLatestSummary(null);
+          }
+          return;
+        }
+        if (res.status === 401) {
+          // 401 可能是瞬时会话过期：暂停高频轮询，允许页面回前台低频重探
+          authPausedRef.current = true;
+          lastAuthProbeAtRef.current = Date.now();
           if (alive) {
             setUnreadCount(0);
             setLatestSummary(null);
@@ -101,6 +123,7 @@ export function SystemErrorNavBadge({
           return;
         }
         if (!res.ok) return;
+        authPausedRef.current = false;
         const data = (await res.json()) as Partial<SystemErrorMetaResponse>;
         if (!alive || seenEpochRef.current !== epochAtStart) return;
         const count = typeof data.unreadCount === "number" && Number.isFinite(data.unreadCount)
@@ -126,11 +149,18 @@ export function SystemErrorNavBadge({
         activeController?.abort();
         return;
       }
+      if (
+        authPausedRef.current &&
+        Date.now() - lastAuthProbeAtRef.current < AUTH_RETRY_COOLDOWN_MS
+      ) {
+        return;
+      }
       void poll();
     };
 
     const handleErrorsSeen = () => {
       seenEpochRef.current += 1;
+      activeController?.abort();
       setUnreadCount(0);
       setLatestSummary(null);
       scheduleNext();

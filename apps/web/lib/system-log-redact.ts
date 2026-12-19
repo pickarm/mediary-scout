@@ -61,11 +61,22 @@ export interface SystemLogStats {
   lastWriteError: string | null;
 }
 
+export const SYSTEM_LOG_CATEGORY_LABELS: Record<SystemLogCategory, string> = {
+  auth: "登录账号",
+  drive: "网盘连接",
+  library: "库管理",
+  acquire: "资源获取",
+  settings: "系统设置",
+  messaging: "消息机器人",
+  client: "前端页面",
+  system: "系统后台",
+};
+
 const REDACTED = "[已脱敏]";
 const SENSITIVE_KEY_PATTERN =
   /pass(?:word)?|pwd|token|secret|cookie|auth(?:orization)?|api[_-]?key|session|sson|device[_-]?code|user[_-]?code|credential/i;
 const SENSITIVE_QUERY_PARAM_PATTERN =
-  /((?:^|[\s?&;,"'])(?:password|pwd|token|access_token|refresh_token|apikey|api_key|secret|cookie|sson|session|devicecode|device_code|user_code|auth|key)\s*[=:]\s*)([^&#\s"',;]+)/gi;
+  /((?:^|[\s?&;,"'{(\[])(?:password|passwd|pwd|context[_-]?token|reply[_-]?token|bot[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|token|apikey|api[_-]?key|app[_-]?secret|client[_-]?secret|secret[_-]?key|secret|cookie|sson|session|devicecode|device[_-]?code|user[_-]?code|auth|key)["']?\s*[=:：]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^&#\s"',;)}\]，）]+)/gi;
 const BEARER_PATTERN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 const MT_SESSION_PATTERN = /(mt_session=)[^;\s&]+/gi;
 const COOKIE_HEADER_PATTERN = /((?:set-)?cookie\s*[:=]\s*)([^\r\n;]+)/gi;
@@ -78,7 +89,11 @@ export function redactSensitiveString(text: string, maxLength = 2000): string {
   result = result.replace(BEARER_PATTERN, `$1${REDACTED}`);
   result = result.replace(MT_SESSION_PATTERN, `$1${REDACTED}`);
   result = result.replace(COOKIE_HEADER_PATTERN, `$1${REDACTED}`);
-  result = result.replace(SENSITIVE_QUERY_PARAM_PATTERN, `$1${REDACTED}`);
+  result = result.replace(SENSITIVE_QUERY_PARAM_PATTERN, (_match, prefix: string, value: string) => {
+    if (value.startsWith('"') && value.endsWith('"')) return `${prefix}"${REDACTED}"`;
+    if (value.startsWith("'") && value.endsWith("'")) return `${prefix}'${REDACTED}'`;
+    return `${prefix}${REDACTED}`;
+  });
   if (result.length > safeMax) {
     result = `${result.slice(0, safeMax)}…(已截断)`;
   }

@@ -14,7 +14,6 @@ import { getSystemErrorMeta, SYSTEM_ERRORS_LAST_SEEN_KEY } from "../../lib/syste
 import {
   getWorkflowRepository,
   hasLoginPassword,
-  isMultiUserEnabled,
   resolveGlobalWorkspace,
   UNAUTHENTICATED_ACCOUNT_ID,
 } from "../../lib/workflow-runtime";
@@ -52,14 +51,14 @@ async function SystemSurface({
   searchParams: Promise<{ w?: string; tab?: string }>;
 }) {
   await connection();
-  if (!isDemoMode() && !isMultiUserEnabled() && process.env.MEDIA_TRACK_DESKTOP !== "1") {
+  if (!isDemoMode() && process.env.MEDIA_TRACK_DESKTOP !== "1") {
     if ((await hasLoginPassword()) !== true) {
       redirect("/login");
     }
   }
   const { w, tab } = await searchParams;
   const workspace = await resolveGlobalWorkspace(w);
-  if (!isDemoMode() && isMultiUserEnabled() && workspace.accountId === UNAUTHENTICATED_ACCOUNT_ID) {
+  if (!isDemoMode() && workspace.accountId === UNAUTHENTICATED_ACCOUNT_ID) {
     redirect("/login");
   }
 
@@ -71,22 +70,27 @@ async function SystemSurface({
       canViewInfraDetails,
     }),
     canViewInfraDetails
-      ? (async (): Promise<SystemErrorMetaResponse> => {
-          const repository = getWorkflowRepository();
-          const lastSeenRaw = await repository.getAccountSetting(
-            workspace.accountId,
-            SYSTEM_ERRORS_LAST_SEEN_KEY,
-          );
-          const lastSeenAt =
-            lastSeenRaw && Number.isFinite(Date.parse(lastSeenRaw)) ? lastSeenRaw : null;
-          const meta = await getSystemErrorMeta(lastSeenAt);
-          return {
-            unreadCount: meta.unreadCount,
-            latestAt: meta.latestAt,
-            latestSummary: meta.latestSummary,
-            lastSeenAt,
-            totalRecentErrors: meta.totalRecentErrors,
-          };
+      ? (async (): Promise<SystemErrorMetaResponse | null> => {
+          try {
+            const repository = getWorkflowRepository();
+            const lastSeenRaw = await repository.getAccountSetting(
+              workspace.accountId,
+              SYSTEM_ERRORS_LAST_SEEN_KEY,
+            );
+            const lastSeenAt =
+              lastSeenRaw && Number.isFinite(Date.parse(lastSeenRaw)) ? lastSeenRaw : null;
+            const meta = await getSystemErrorMeta(lastSeenAt);
+            return {
+              unreadCount: meta.unreadCount,
+              latestAt: meta.latestAt,
+              latestSummary: meta.latestSummary,
+              lastSeenAt,
+              totalRecentErrors: meta.totalRecentErrors,
+            };
+          } catch {
+            // 磁盘日志异常或瞬时 IO 故障时降级为 null，不拖垮整个系统信息页 SSR
+            return null;
+          }
         })()
       : Promise.resolve(null),
   ]);
