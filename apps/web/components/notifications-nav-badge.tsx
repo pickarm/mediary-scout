@@ -5,6 +5,14 @@ import { isDemoModeClient } from "../lib/demo-mode";
 import { DEMO_ACQUIRED_EVENT, demoSessionNotifications, listDemoAcquisitions } from "../lib/demo-session";
 import { getLastSeen, maxIsoTimestamp, NOTIFICATIONS_SEEN_EVENT } from "../lib/notifications-seen";
 
+export const NOTIFICATIONS_META_EVENT = "mt:notifications-meta";
+
+export interface NotificationsMetaDetail {
+  createdAts: string[];
+  lastSeen: string;
+  storageId?: string | undefined;
+}
+
 export function NotificationsNavBadge({ storageId }: { storageId?: string | undefined }) {
   const [createdAts, setCreatedAts] = useState<string[]>([]);
   const [serverLastSeen, setServerLastSeen] = useState("");
@@ -19,8 +27,16 @@ export function NotificationsNavBadge({ storageId }: { storageId?: string | unde
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) return;
       const data = (await res.json()) as { createdAts?: string[]; lastSeen?: string };
-      setCreatedAts(data.createdAts ?? []);
-      setServerLastSeen(data.lastSeen ?? "");
+      const detail: NotificationsMetaDetail = {
+        createdAts: Array.isArray(data.createdAts) ? data.createdAts : [],
+        lastSeen: typeof data.lastSeen === "string" ? data.lastSeen : "",
+        ...(storageId ? { storageId } : {}),
+      };
+      setCreatedAts(detail.createdAts);
+      setServerLastSeen(detail.lastSeen);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent<NotificationsMetaDetail>(NOTIFICATIONS_META_EVENT, { detail }));
+      }
     } catch {
       // transient
     }

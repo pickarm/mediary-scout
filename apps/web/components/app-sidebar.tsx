@@ -7,9 +7,30 @@ import { SearchNavLink } from "./search-memory";
 import { ActivityNavBadge } from "./activity-nav-badge";
 import { NotificationsNavBadge } from "./notifications-nav-badge";
 import { SettingsAttentionBadge } from "./settings-attention-badge";
+import { SystemErrorNavBadge } from "./system-error-nav-badge";
 import { AccountIdentityLoader } from "./account-identity-loader";
 import { GlobalQuickSearch } from "./global-quick-search";
 import styles from "./app-sidebar.module.css";
+
+async function OwnerSystemErrorBadge({ visibleWhen }: { visibleWhen: "mobile" | "desktop" }) {
+  try {
+    const [{ connection }, { isDemoMode }, { resolveCurrentIsOwner }] = await Promise.all([
+      import("next/server"),
+      import("../lib/demo-mode"),
+      import("../lib/settings-attention-server"),
+    ]);
+    await connection();
+    if (isDemoMode()) return null;
+    const isOwner = await resolveCurrentIsOwner();
+    if (!isOwner) return null;
+    return <SystemErrorNavBadge visibleWhen={visibleWhen} />;
+  } catch (error) {
+    if (error && typeof error === "object" && "digest" in error) {
+      throw error;
+    }
+    return null;
+  }
+}
 
 export function AppSidebar({
   active,
@@ -137,6 +158,9 @@ export function AppSidebar({
             >
               <Server size={16} aria-hidden />
               系统信息
+              <Suspense fallback={null}>
+                <OwnerSystemErrorBadge visibleWhen="mobile" />
+              </Suspense>
             </Link>
           </li>
           <li className="nav-settings-item">
@@ -172,6 +196,9 @@ export function AppSidebar({
         >
           <Server size={16} aria-hidden />
           系统信息
+          <Suspense fallback={null}>
+            <OwnerSystemErrorBadge visibleWhen="desktop" />
+          </Suspense>
         </Link>
         <Link className="health-card" href={globalNavHref("/settings", activeStorageId)} style={{ textDecoration: "none", color: "inherit" }}>
           <span className="health-icon">

@@ -5,21 +5,30 @@ import { globalNavHref } from "@media-track/workflow";
 import { AppSidebar } from "../../components/app-sidebar";
 import { GitHubNameplate } from "../../components/github-nameplate";
 import { SystemInfoPanel } from "../../components/system-info-panel";
-import { SystemLogsPanel } from "../../components/system-logs-panel";
+import { SystemWorkspace, type SystemPageTab } from "../../components/system-logs-panel";
+import type { SystemErrorMetaResponse } from "../../components/system-error-nav-badge";
 import { isDemoMode } from "../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
 import { collectSystemInfo } from "../../lib/system-info-server";
+import { getSystemErrorMeta, SYSTEM_ERRORS_LAST_SEEN_KEY } from "../../lib/system-log-store";
 import {
+  getWorkflowRepository,
   hasLoginPassword,
   isMultiUserEnabled,
   resolveGlobalWorkspace,
   UNAUTHENTICATED_ACCOUNT_ID,
 } from "../../lib/workflow-runtime";
 
+function parseInitialTab(raw: string | undefined): SystemPageTab {
+  if (raw === "runtime") return "runtime";
+  if (raw === "errors") return "errors";
+  return "overview";
+}
+
 export default function SystemPage({
   searchParams,
 }: {
-  searchParams: Promise<{ w?: string }>;
+  searchParams: Promise<{ w?: string; tab?: string }>;
 }) {
   return (
     <Suspense fallback={<SystemShell />}>
@@ -37,28 +46,55 @@ function SystemShell() {
   );
 }
 
-async function SystemSurface({ searchParams }: { searchParams: Promise<{ w?: string }> }) {
+async function SystemSurface({
+  searchParams,
+}: {
+  searchParams: Promise<{ w?: string; tab?: string }>;
+}) {
   await connection();
   if (!isDemoMode() && !isMultiUserEnabled() && process.env.MEDIA_TRACK_DESKTOP !== "1") {
     if ((await hasLoginPassword()) !== true) {
       redirect("/login");
     }
   }
-  const { w } = await searchParams;
+  const { w, tab } = await searchParams;
   const workspace = await resolveGlobalWorkspace(w);
   if (!isDemoMode() && isMultiUserEnabled() && workspace.accountId === UNAUTHENTICATED_ACCOUNT_ID) {
     redirect("/login");
   }
 
-  const canViewInfraDetails = isDemoMode() ? false : await resolveCurrentIsOwner();
-  const snapshot = await collectSystemInfo({
-    accountId: workspace.accountId,
-    canViewInfraDetails,
-  });
+  const demo = isDemoMode();
+  const canViewInfraDetails = demo ? false : await resolveCurrentIsOwner();
+  const [snapshot, initialErrorMeta] = await Promise.all([
+    collectSystemInfo({
+      accountId: workspace.accountId,
+      canViewInfraDetails,
+    }),
+    canViewInfraDetails
+      ? (async (): Promise<SystemErrorMetaResponse> => {
+          const repository = getWorkflowRepository();
+          const lastSeenRaw = await repository.getAccountSetting(
+            workspace.accountId,
+            SYSTEM_ERRORS_LAST_SEEN_KEY,
+          );
+          const lastSeenAt =
+            lastSeenRaw && Number.isFinite(Date.parse(lastSeenRaw)) ? lastSeenRaw : null;
+          const meta = await getSystemErrorMeta(lastSeenAt);
+          return {
+            unreadCount: meta.unreadCount,
+            latestAt: meta.latestAt,
+            latestSummary: meta.latestSummary,
+            lastSeenAt,
+            totalRecentErrors: meta.totalRecentErrors,
+          };
+        })()
+      : Promise.resolve(null),
+  ]);
 
   const libraryHref = workspace.basePath === "/" ? "/?tab=library" : `${workspace.basePath}?tab=library`;
   const settingsBase = globalNavHref("/settings", workspace.activeStorageId);
   const settingsUpdateHref = `${settingsBase}${settingsBase.includes("?") ? "&" : "?"}tab=update`;
+  const initialTab = parseInitialTab(tab);
 
   return (
     <div className="app-shell">
@@ -67,22 +103,22 @@ async function SystemSurface({ searchParams }: { searchParams: Promise<{ w?: str
         <div className="section-heading library-heading">
           <div>
             <h1>系统信息</h1>
-            <p>查看数据库连接、Redis 缓存、系统版本、运行时间、入库统计与系统操作/错误日志</p>
+            <p>查看数据库连接、Redis 缓存、系统版本、运行时间、入库统计与运行/错误日志</p>
           </div>
         </div>
-        <SystemInfoPanel
-          initial={snapshot}
-          libraryHref={libraryHref}
-          settingsUpdateHref={settingsUpdateHref}
+        <SystemWorkspace
+          initialTab={initialTab}
+          canViewLogs={canViewInfraDetails}
+          isDemo={demo}
+          initialErrorMeta={initialErrorMeta}
+          overviewContent={
+            <SystemInfoPanel
+              initial={snapshot}
+              libraryHref={libraryHref}
+              settingsUpdateHref={settingsUpdateHref}
+            />
+          }
         />
-        {canViewInfraDetails ? (
-          <SystemLogsPanel />
-        ) : !isDemoMode() ? (
-          <section className="panel" style={{ marginTop: 20, maxWidth: "none" }}>
-            <h2 className="panel-title">系统操作与错误日志</h2>
-            <p className="panel-note">系统操作与错误日志仅限站主查看与下载。</p>
-          </section>
-        ) : null}
         <GitHubNameplate />
       </main>
     </div>

@@ -28,8 +28,26 @@ const MAX_MEMORY_OPERATIONS = 500;
 const MAX_MEMORY_ERRORS = 300;
 const MAX_QUERY_LIMIT = 500;
 const TAIL_READ_BYTES = 512 * 1024;
+const DEFAULT_META_MAX_FILES = 4;
+const DEFAULT_META_TAIL_BYTES = 256 * 1024;
+const DEFAULT_META_MAX_ENTRIES = 500;
 const LOG_FILE_NAME_PATTERN = /^(errors|operations)-(\d{4}-\d{2}-\d{2})(\.prev)?\.jsonl$/;
 const GLOBAL_STORE_KEY = "__mediarySystemLogHub_v1" as const;
+
+export const SYSTEM_ERRORS_LAST_SEEN_KEY = "system_errors_last_seen";
+
+export interface SystemErrorMeta {
+  unreadCount: number;
+  latestAt: string | null;
+  latestSummary: string | null;
+  totalRecentErrors: number;
+}
+
+export interface SystemErrorMetaOptions {
+  maxFiles?: number | undefined;
+  maxTailBytes?: number | undefined;
+  maxEntries?: number | undefined;
+}
 
 export interface RecordSystemLogInput {
   level: SystemLogLevel;
@@ -487,6 +505,88 @@ export async function readSystemLogFileForDownload(
     if (code === "ENOENT") return null;
     throw error;
   }
+}
+
+function summarizeErrorEntry(entry: SystemLogEntry): string {
+  const action = entry.action.trim();
+  const message = entry.message.trim().replace(/\s+/g, " ");
+  const combined = action && message && message !== action ? `${action}：${message}` : message || action || "系统异常";
+  return combined.length > 160 ? `${combined.slice(0, 159)}…` : combined;
+}
+
+/**
+ * 轻量统计近期错误/警告元数据（严格有界尾读磁盘文件并与内存去重，绝不将超大日志全量读入内存）。
+ * 文件不存在或不可读时优雅返回 0 / null。
+ */
+export async function getSystemErrorMeta(
+  sinceIso?: string | null,
+  options: SystemErrorMetaOptions = {},
+): Promise<SystemErrorMeta> {
+  const maxFiles = Math.max(1, Math.min(16, Math.floor(options.maxFiles ?? DEFAULT_META_MAX_FILES)));
+  const maxTailBytes = Math.max(
+    1024,
+    Math.min(1024 * 1024, Math.floor(options.maxTailBytes ?? DEFAULT_META_TAIL_BYTES)),
+  );
+  const maxEntries = Math.max(1, Math.min(2000, Math.floor(options.maxEntries ?? DEFAULT_META_MAX_ENTRIES)));
+
+  const state = getState();
+  const byId = new Map<string, SystemLogEntry>();
+  const logDir = resolveSystemLogDir();
+  if (logDir) {
+    const allFiles = await listSystemLogFiles();
+    const errorFiles = allFiles.filter((file) => file.kind === "errors").slice(0, maxFiles);
+    for (const file of errorFiles) {
+      const lines = await readTailLines(path.join(/*turbopackIgnore: true*/ logDir, file.fileName), maxTailBytes);
+      for (const line of lines) {
+        const entry = parseEntryLine(line);
+        if (entry && isErrorLike(entry.level)) {
+          byId.set(entry.id, entry);
+        }
+      }
+    }
+  }
+
+  for (const entry of state.errors) {
+    if (isErrorLike(entry.level)) {
+      byId.set(entry.id, entry);
+    }
+  }
+
+  const validEntries: Array<{ entry: SystemLogEntry; ts: number }> = [];
+  for (const entry of byId.values()) {
+    const ts = Date.parse(entry.timestamp);
+    if (!Number.isFinite(ts)) continue;
+    validEntries.push({ entry, ts });
+  }
+
+  validEntries.sort((a, b) => {
+    if (b.ts !== a.ts) return b.ts - a.ts;
+    return b.entry.id.localeCompare(a.entry.id);
+  });
+
+  const recent = validEntries.slice(0, maxEntries);
+  if (recent.length === 0) {
+    return {
+      unreadCount: 0,
+      latestAt: null,
+      latestSummary: null,
+      totalRecentErrors: 0,
+    };
+  }
+
+  const latest = recent[0]!.entry;
+  const trimmedSince = sinceIso?.trim() ?? "";
+  const sinceMs = trimmedSince ? Date.parse(trimmedSince) : NaN;
+  const unreadCount = Number.isFinite(sinceMs)
+    ? recent.filter((item) => item.ts > sinceMs).length
+    : recent.length;
+
+  return {
+    unreadCount,
+    latestAt: latest.timestamp,
+    latestSummary: summarizeErrorEntry(latest),
+    totalRecentErrors: recent.length,
+  };
 }
 
 export async function getSystemLogStats(): Promise<SystemLogStats> {

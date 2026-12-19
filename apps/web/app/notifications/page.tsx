@@ -21,6 +21,7 @@ import type { NotificationEvent, NotificationReportStatus } from "@media-track/w
 import { getStorageBrand, isRegisteredStorageProvider, landedSize } from "@media-track/workflow";
 import { NotificationsSeenMarker } from "../../components/notifications-seen-marker";
 import { NotificationsMarkAllReadButton } from "../../components/notifications-mark-all-read-button";
+import { NotificationsLiveRefresher } from "../../components/notifications-live-refresher";
 import { DemoSessionNotifications } from "../../components/demo-session-notifications";
 import { AppSidebar } from "../../components/app-sidebar";
 import { GitHubNameplate } from "../../components/github-nameplate";
@@ -104,7 +105,10 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
         </div>
         <DemoSessionNotifications />
         <Suspense fallback={<FeedSkeleton />}>
-          <NotificationFeed connectedStorageId={workspace.connectedStorageId} />
+          <NotificationFeed
+            connectedStorageId={workspace.connectedStorageId}
+            activeStorageId={workspace.activeStorageId}
+          />
         </Suspense>
         <GitHubNameplate />
       </main>
@@ -112,7 +116,13 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
   );
 }
 
-async function NotificationFeed({ connectedStorageId }: { connectedStorageId: string | null }) {
+async function NotificationFeed({
+  connectedStorageId,
+  activeStorageId,
+}: {
+  connectedStorageId: string | null;
+  activeStorageId?: string | undefined;
+}) {
   // SQLite reads + "today/yesterday" labels are request-time work; declare it
   // so the PPR shell stays static and this hole streams per request.
   await connection();
@@ -157,10 +167,18 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
     posterByName.get(report.titleName) ??
     null;
 
+  let latestCreatedAt = "";
+  for (const item of notifications) {
+    if (item.createdAt > latestCreatedAt) {
+      latestCreatedAt = item.createdAt;
+    }
+  }
+
   if (notifications.length === 0) {
     return (
       <>
         <NotificationsSeenMarker serverLastSeen={serverLastSeen ?? ""} />
+        <NotificationsLiveRefresher latestCreatedAt="" count={0} storageId={activeStorageId} />
         <div className="quiet-state">
           <Bell size={24} aria-hidden />
           <strong>还没有任何记录</strong>
@@ -174,6 +192,11 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
   return (
     <>
       <NotificationsSeenMarker serverLastSeen={serverLastSeen ?? ""} />
+      <NotificationsLiveRefresher
+        latestCreatedAt={latestCreatedAt}
+        count={notifications.length}
+        storageId={activeStorageId}
+      />
       <section className="feed">
       {days.map((day) => (
         <section className="feed-day" key={day.dateKey}>

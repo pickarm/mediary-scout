@@ -1,7 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Copy, Download, FileText, RefreshCw } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCheck,
+  Copy,
+  Download,
+  FileText,
+  RefreshCw,
+  Search,
+  Terminal,
+  X,
+} from "lucide-react";
 import type {
   SystemLogCategory,
   SystemLogEntry,
@@ -9,13 +20,23 @@ import type {
   SystemLogLevel,
   SystemLogStats,
 } from "../lib/system-log-redact";
+import {
+  SYSTEM_ERRORS_SEEN_EVENT,
+  type SystemErrorMetaResponse,
+} from "./system-error-nav-badge";
 import styles from "./system-logs-panel.module.css";
+
+export type SystemPageTab = "overview" | "runtime" | "errors";
 
 interface LogsApiResponse {
   stats: SystemLogStats;
   files: SystemLogFileInfo[];
   entries: SystemLogEntry[];
 }
+
+const AUTO_REFRESH_INTERVAL_MS = 5_000;
+const META_REFRESH_INTERVAL_MS = 15_000;
+const SEARCH_DEBOUNCE_MS = 250;
 
 const CATEGORY_LABELS: Record<SystemLogCategory, string> = {
   auth: "登录账号",
@@ -58,42 +79,439 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function SystemLogsPanel() {
-  const [scope, setScope] = useState<"errors" | "all">("errors");
-  const [date, setDate] = useState("");
-  const [category, setCategory] = useState("");
-  const [keyword, setKeyword] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [copyNotice, setCopyNotice] = useState<string | null>(null);
-  const [data, setData] = useState<LogsApiResponse | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+function entryMatchesKeyword(entry: SystemLogEntry, normalizedKeyword: string): boolean {
+  if (!normalizedKeyword) return true;
+  const haystack = [
+    entry.action,
+    entry.message,
+    entry.path ?? "",
+    entry.method ?? "",
+    entry.errorName ?? "",
+    entry.errorDigest ?? "",
+    entry.category,
+    CATEGORY_LABELS[entry.category],
+    entry.source,
+    entry.statusCode !== undefined ? String(entry.statusCode) : "",
+  ]
+    .join(" ")
+    .toLowerCase();
+  return haystack.includes(normalizedKeyword);
+}
 
-  const loadLogs = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams({ scope, limit: "100" });
-      if (date) params.set("date", date);
-      if (category) params.set("category", category);
-      if (keyword.trim()) params.set("q", keyword.trim());
-      const response = await fetch(`/api/system/logs?${params.toString()}`, { cache: "no-store" });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error ?? `加载日志失败（HTTP ${response.status}）`);
-      }
-      const next = (await response.json()) as LogsApiResponse;
-      setData(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载系统日志失败，请稍后重试。");
-    } finally {
-      setLoading(false);
+function renderHighlightedText(text: string, query: string): ReactNode {
+  const needle = query.trim();
+  if (!needle) return text;
+  const lowerText = text.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let matchIndex = lowerText.indexOf(lowerNeedle, cursor);
+  while (matchIndex !== -1) {
+    if (matchIndex > cursor) {
+      parts.push(text.slice(cursor, matchIndex));
     }
-  }, [scope, date, category, keyword]);
+    parts.push(
+      <mark key={`${matchIndex}-${needle.length}`} className={styles.highlight}>
+        {text.slice(matchIndex, matchIndex + needle.length)}
+      </mark>,
+    );
+    cursor = matchIndex + needle.length;
+    matchIndex = lowerText.indexOf(lowerNeedle, cursor);
+  }
+  if (cursor < text.length) {
+    parts.push(text.slice(cursor));
+  }
+  return parts.length > 0 ? parts : text;
+}
+
+function buildUrlWithTab(nextTab: SystemPageTab): string {
+  const url = new URL(window.location.href);
+  url.searchParams.set("tab", nextTab);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function SystemWorkspace({
+  overviewContent,
+  canViewLogs,
+  isDemo,
+  initialTab = "overview",
+  initialErrorMeta = null,
+}: {
+  overviewContent: ReactNode;
+  canViewLogs: boolean;
+  isDemo: boolean;
+  initialTab?: SystemPageTab | undefined;
+  initialErrorMeta?: SystemErrorMetaResponse | null | undefined;
+}) {
+  const [activeTab, setActiveTab] = useState<SystemPageTab>(initialTab);
+  const [errorMeta, setErrorMeta] = useState<SystemErrorMetaResponse | null>(initialErrorMeta);
 
   useEffect(() => {
-    void loadLogs();
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    setErrorMeta(initialErrorMeta);
+  }, [initialErrorMeta]);
+
+  const refreshMeta = useCallback(async () => {
+    if (!canViewLogs) return;
+    try {
+      const response = await fetch("/api/system/logs/meta", { cache: "no-store" });
+      if (!response.ok) return;
+      const next = (await response.json()) as SystemErrorMetaResponse;
+      setErrorMeta(next);
+    } catch {
+      // 忽略瞬时网络抖动，等待下一次刷新
+    }
+  }, [canViewLogs]);
+
+  useEffect(() => {
+    if (!canViewLogs) return;
+    let alive = true;
+    const handleSeen = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<SystemErrorMetaResponse>>).detail;
+      setErrorMeta((prev) => ({
+        unreadCount: 0,
+        latestAt: detail?.latestAt ?? prev?.latestAt ?? null,
+        latestSummary: detail?.latestSummary ?? prev?.latestSummary ?? null,
+        lastSeenAt: detail?.lastSeenAt ?? new Date().toISOString(),
+        totalRecentErrors: detail?.totalRecentErrors ?? prev?.totalRecentErrors ?? 0,
+      }));
+    };
+
+    const timer = window.setInterval(() => {
+      if (alive && document.visibilityState !== "hidden") {
+        void refreshMeta();
+      }
+    }, META_REFRESH_INTERVAL_MS);
+
+    const handleVisibility = () => {
+      if (alive && document.visibilityState === "visible") {
+        void refreshMeta();
+      }
+    };
+
+    window.addEventListener(SYSTEM_ERRORS_SEEN_EVENT, handleSeen);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener(SYSTEM_ERRORS_SEEN_EVENT, handleSeen);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [canViewLogs, refreshMeta]);
+
+  const switchTab = (nextTab: SystemPageTab) => {
+    setActiveTab(nextTab);
+    if (typeof window !== "undefined") {
+      window.history.replaceState(null, "", buildUrlWithTab(nextTab));
+    }
+  };
+
+  const unreadCount = errorMeta?.unreadCount ?? 0;
+  const totalRecentErrors = errorMeta?.totalRecentErrors ?? 0;
+
+  return (
+    <div className={styles.workspace}>
+      <div className={styles.topTabsBar}>
+        <div className={styles.topTabs} role="tablist" aria-label="系统信息分栏">
+          <button
+            type="button"
+            role="tab"
+            id="system-tab-overview"
+            aria-controls="system-panel-overview"
+            aria-selected={activeTab === "overview"}
+            className={`${styles.topTab} ${activeTab === "overview" ? styles.topTabActive : ""}`}
+            onClick={() => switchTab("overview")}
+          >
+            <Activity size={15} aria-hidden />
+            系统概览
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="system-tab-runtime"
+            aria-controls="system-panel-runtime"
+            aria-selected={activeTab === "runtime"}
+            className={`${styles.topTab} ${activeTab === "runtime" ? styles.topTabActive : ""}`}
+            onClick={() => switchTab("runtime")}
+          >
+            <Terminal size={15} aria-hidden />
+            运行日志
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="system-tab-errors"
+            aria-controls="system-panel-errors"
+            aria-selected={activeTab === "errors"}
+            className={`${styles.topTab} ${
+              activeTab === "errors"
+                ? `${styles.topTabActive} ${unreadCount > 0 ? styles.topTabErrorActive : ""}`
+                : ""
+            }`}
+            onClick={() => switchTab("errors")}
+          >
+            <AlertTriangle size={15} aria-hidden />
+            错误日志
+            {unreadCount > 0 ? (
+              <span
+                className={styles.tabBadgeAlert}
+                data-testid="system-tab-errors-unread"
+                aria-label={`${unreadCount} 条未读新报错`}
+              >
+                {unreadCount > 99 ? "99+" : unreadCount}
+              </span>
+            ) : totalRecentErrors > 0 ? (
+              <span
+                className={styles.tabBadgeMuted}
+                data-testid="system-tab-errors-total"
+                aria-label={`近期共 ${totalRecentErrors} 条错误或警告`}
+              >
+                {totalRecentErrors > 999 ? "999+" : totalRecentErrors}
+              </span>
+            ) : null}
+          </button>
+        </div>
+
+        {canViewLogs ? (
+          <div className={styles.topTabMeta}>
+            {unreadCount > 0 ? (
+              <>
+                <span className={styles.unreadDot} aria-hidden />
+                <span>发现 {unreadCount} 条未读新报错</span>
+              </>
+            ) : (
+              <span>暂无未读新报错</span>
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      <div
+        id="system-panel-overview"
+        role="tabpanel"
+        aria-labelledby="system-tab-overview"
+        className={styles.tabPanel}
+        hidden={activeTab !== "overview"}
+      >
+        {activeTab === "overview" ? overviewContent : null}
+      </div>
+
+      <div
+        id="system-panel-runtime"
+        role="tabpanel"
+        aria-labelledby="system-tab-runtime"
+        className={styles.tabPanel}
+        hidden={activeTab !== "runtime"}
+      >
+        {activeTab === "runtime" ? (
+          canViewLogs ? (
+            <SystemLogsPanel
+              fixedScope="all"
+              initialErrorMeta={errorMeta}
+              onErrorMetaChange={setErrorMeta}
+            />
+          ) : (
+            <section className={`panel ${styles.restrictedPanel}`}>
+              <h2 className="panel-title">运行日志</h2>
+              <p className="panel-note">
+                {isDemo
+                  ? "演示模式不开放系统操作日志查看与下载。"
+                  : "系统操作与错误日志仅限站主查看与下载。"}
+              </p>
+            </section>
+          )
+        ) : null}
+      </div>
+
+      <div
+        id="system-panel-errors"
+        role="tabpanel"
+        aria-labelledby="system-tab-errors"
+        className={styles.tabPanel}
+        hidden={activeTab !== "errors"}
+      >
+        {activeTab === "errors" ? (
+          canViewLogs ? (
+            <SystemLogsPanel
+              fixedScope="errors"
+              initialErrorMeta={errorMeta}
+              onErrorMetaChange={setErrorMeta}
+            />
+          ) : (
+            <section className={`panel ${styles.restrictedPanel}`}>
+              <h2 className="panel-title">错误日志</h2>
+              <p className="panel-note">
+                {isDemo
+                  ? "演示模式不开放系统错误日志查看与下载。"
+                  : "系统操作与错误日志仅限站主查看与下载。"}
+              </p>
+            </section>
+          )
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+export function SystemLogsPanel({
+  fixedScope,
+  initialErrorMeta = null,
+  onErrorMetaChange,
+}: {
+  fixedScope?: "all" | "errors" | undefined;
+  initialErrorMeta?: SystemErrorMetaResponse | null | undefined;
+  onErrorMetaChange?: ((meta: SystemErrorMetaResponse) => void) | undefined;
+} = {}) {
+  const [internalScope, setInternalScope] = useState<"errors" | "all">("errors");
+  const scope = fixedScope ?? internalScope;
+
+  const [date, setDate] = useState("");
+  const [category, setCategory] = useState("");
+  const [levelFilter, setLevelFilter] = useState<"" | SystemLogLevel>("");
+  const [keyword, setKeyword] = useState("");
+  const [debouncedKeyword, setDebouncedKeyword] = useState("");
+  const [autoScroll, setAutoScroll] = useState(false);
+  const [selectedDownloadFile, setSelectedDownloadFile] = useState("");
+
+  const [loading, setLoading] = useState(true);
+  const [markingRead, setMarkingRead] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [data, setData] = useState<LogsApiResponse | null>(null);
+  const [errorMeta, setErrorMeta] = useState<SystemErrorMetaResponse | null>(initialErrorMeta);
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const requestSeqRef = useRef(0);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    setErrorMeta(initialErrorMeta);
+  }, [initialErrorMeta]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedKeyword(keyword.trim());
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== undefined) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashNotice = useCallback((message: string, durationMs = 3_000) => {
+    if (noticeTimerRef.current !== undefined) {
+      clearTimeout(noticeTimerRef.current);
+    }
+    setNotice(message);
+    if (durationMs > 0) {
+      noticeTimerRef.current = setTimeout(() => {
+        setNotice(null);
+        noticeTimerRef.current = undefined;
+      }, durationMs);
+    }
+  }, []);
+
+  const updateMeta = useCallback(
+    (next: SystemErrorMetaResponse) => {
+      setErrorMeta(next);
+      onErrorMetaChange?.(next);
+    },
+    [onErrorMetaChange],
+  );
+
+  const loadMeta = useCallback(async () => {
+    try {
+      const response = await fetch("/api/system/logs/meta", { cache: "no-store" });
+      if (!response.ok) return;
+      const next = (await response.json()) as SystemErrorMetaResponse;
+      updateMeta(next);
+    } catch {
+      // 忽略瞬时元数据拉取波动
+    }
+  }, [updateMeta]);
+
+  const loadLogs = useCallback(
+    async (options?: { silent?: boolean; withMeta?: boolean }) => {
+      const seq = requestSeqRef.current + 1;
+      requestSeqRef.current = seq;
+      if (!options?.silent) {
+        setLoading(true);
+      }
+      setError(null);
+      try {
+        const params = new URLSearchParams({ scope, limit: "200" });
+        if (date) params.set("date", date);
+        if (category) params.set("category", category);
+        if (scope === "all" && levelFilter) params.set("level", levelFilter);
+        if (debouncedKeyword) params.set("q", debouncedKeyword);
+
+        const logsPromise = fetch(`/api/system/logs?${params.toString()}`, { cache: "no-store" });
+        const metaPromise = options?.withMeta
+          ? fetch("/api/system/logs/meta", { cache: "no-store" }).catch(() => null)
+          : null;
+
+        const response = await logsPromise;
+        if (!response.ok) {
+          const body = (await response.json().catch(() => ({}))) as { error?: string };
+          throw new Error(body.error ?? `加载日志失败（HTTP ${response.status}）`);
+        }
+        const next = (await response.json()) as LogsApiResponse;
+        if (requestSeqRef.current !== seq) return;
+        setData(next);
+        setLastUpdatedAt(new Date().toISOString());
+
+        if (metaPromise) {
+          const metaRes = await metaPromise;
+          if (metaRes?.ok && requestSeqRef.current === seq) {
+            const nextMeta = (await metaRes.json()) as SystemErrorMetaResponse;
+            updateMeta(nextMeta);
+          }
+        }
+      } catch (err) {
+        if (requestSeqRef.current !== seq) return;
+        setError(err instanceof Error ? err.message : "加载系统日志失败，请稍后重试。");
+      } finally {
+        if (requestSeqRef.current === seq) {
+          setLoading(false);
+        }
+      }
+    },
+    [scope, date, category, levelFilter, debouncedKeyword, updateMeta],
+  );
+
+  useEffect(() => {
+    void loadLogs({ withMeta: true });
   }, [loadLogs]);
+
+  // 自动滚动刷新：开启后每 5 秒静默拉取并自动滚动到底部查看最新条目
+  useEffect(() => {
+    if (!autoScroll) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") {
+        void loadLogs({ silent: true, withMeta: true });
+      }
+    }, AUTO_REFRESH_INTERVAL_MS);
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void loadLogs({ silent: true, withMeta: true });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [autoScroll, loadLogs]);
 
   const availableDates = useMemo(() => {
     const dates = new Set<string>();
@@ -102,6 +520,14 @@ export function SystemLogsPanel() {
     }
     return [...dates].sort((a, b) => b.localeCompare(a));
   }, [data?.files]);
+
+  const relevantFiles = useMemo(() => {
+    const files = data?.files ?? [];
+    if (scope === "errors") {
+      return files.filter((file) => file.kind === "errors");
+    }
+    return files;
+  }, [data?.files, scope]);
 
   const latestErrorFile = useMemo(
     () => (data?.files ?? []).find((file) => file.kind === "errors" && !file.isRotated) ?? null,
@@ -112,6 +538,37 @@ export function SystemLogsPanel() {
     [data?.files],
   );
 
+  useEffect(() => {
+    if (relevantFiles.length === 0) {
+      setSelectedDownloadFile("");
+      return;
+    }
+    if (!relevantFiles.some((file) => file.fileName === selectedDownloadFile)) {
+      const preferred = scope === "errors" ? latestErrorFile : latestOperationFile;
+      setSelectedDownloadFile(preferred?.fileName ?? relevantFiles[0]!.fileName);
+    }
+  }, [relevantFiles, selectedDownloadFile, scope, latestErrorFile, latestOperationFile]);
+
+  const normalizedKeyword = keyword.trim().toLowerCase();
+  const visibleEntries = useMemo(() => {
+    const list = (data?.entries ?? []).filter((entry) => entryMatchesKeyword(entry, normalizedKeyword));
+    if (!autoScroll) {
+      return list;
+    }
+    // 开启自动滚动刷新时按时间正序（旧 → 新）排列，自动滚到底部即可实时盯最新日志
+    return [...list].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  }, [data?.entries, normalizedKeyword, autoScroll]);
+
+  useEffect(() => {
+    if (!autoScroll) return;
+    const node = viewportRef.current;
+    if (!node) return;
+    const frame = window.requestAnimationFrame(() => {
+      node.scrollTop = node.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [autoScroll, visibleEntries]);
+
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
@@ -121,18 +578,44 @@ export function SystemLogsPanel() {
     });
   };
 
-  const copyRecentErrors = async () => {
-    const entries = data?.entries ?? [];
-    if (entries.length === 0) {
-      setCopyNotice("当前筛选下没有可复制的日志");
+  const handleMarkErrorsRead = async () => {
+    if (markingRead) return;
+    setMarkingRead(true);
+    setError(null);
+    try {
+      const response = await fetch("/api/system/logs/meta", {
+        method: "POST",
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error ?? `标记已读失败（HTTP ${response.status}）`);
+      }
+      const nextMeta = (await response.json()) as SystemErrorMetaResponse;
+      updateMeta(nextMeta);
+      window.dispatchEvent(new CustomEvent(SYSTEM_ERRORS_SEEN_EVENT, { detail: nextMeta }));
+      flashNotice("已标为已读，侧栏红点已清零");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "标记已读失败，请稍后重试。");
+    } finally {
+      setMarkingRead(false);
+    }
+  };
+
+  const copySummary = async () => {
+    if (visibleEntries.length === 0) {
+      flashNotice("当前筛选下没有可复制的日志");
       return;
     }
-    const text = entries
-      .slice(0, 20)
+    const targetList = autoScroll ? [...visibleEntries].reverse() : visibleEntries;
+    const text = targetList
+      .slice(0, 50)
       .map((item) => {
         const parts = [
           `[${formatTime(item.timestamp)}] [${LEVEL_META[item.level].label}] [${CATEGORY_LABELS[item.category]}] ${item.action}`,
-          item.method || item.path ? `${item.method ?? ""} ${item.path ?? ""}${item.statusCode ? ` -> HTTP ${item.statusCode}` : ""}`.trim() : "",
+          item.method || item.path
+            ? `${item.method ?? ""} ${item.path ?? ""}${item.statusCode !== undefined ? ` -> HTTP ${item.statusCode}` : ""}`.trim()
+            : "",
           item.message,
           item.errorDigest ? `digest: ${item.errorDigest}` : "",
         ].filter(Boolean);
@@ -141,51 +624,82 @@ export function SystemLogsPanel() {
       .join("\n");
     try {
       await navigator.clipboard.writeText(text);
-      setCopyNotice("已复制最近日志摘要，直接粘贴发送即可排查");
-      window.setTimeout(() => setCopyNotice(null), 3_000);
+      flashNotice(`已复制 ${Math.min(50, targetList.length)} 条${scope === "errors" ? "错误" : ""}日志摘要`);
     } catch {
-      setCopyNotice("复制失败，请手动选中或直接点击下载日志文件");
+      flashNotice("复制失败，请手动选中或直接下载原始日志文件", 4_000);
     }
   };
 
   const triggerDownload = (fileName: string) => {
+    if (!fileName) return;
     window.location.href = `/api/system/logs?download=${encodeURIComponent(fileName)}`;
   };
 
   const stats = data?.stats;
-  const entries = data?.entries ?? [];
+  const unreadCount = errorMeta?.unreadCount ?? 0;
+  const lastSeenMs = errorMeta?.lastSeenAt ? Date.parse(errorMeta.lastSeenAt) : NaN;
+  const panelTitle = scope === "errors" ? "错误日志" : "运行日志";
+  const panelDesc =
+    scope === "errors"
+      ? "集中查看全系统错误与警告，已自动脱敏密码与令牌，支持一键标为已读并清零侧栏红点"
+      : "查看全系统操作记录、接口调用与警告/错误事件，支持实时滚动刷新与关键词筛选";
 
   return (
-    <section className={`panel ${styles.panel}`} aria-label="系统操作与错误日志">
+    <section className={`panel ${styles.panel}`} aria-label={panelTitle}>
       <div className="panel-header">
         <div>
           <h2 className="panel-title">
-            <FileText size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
-            系统操作与错误日志
+            {scope === "errors" ? (
+              <AlertTriangle size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8, color: "var(--negative)" }} />
+            ) : (
+              <FileText size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            )}
+            {panelTitle}
           </h2>
-          <p className="panel-note">
-            自动记录全系统操作，错误与警告同时单独保存到本地磁盘（已自动脱敏密码与令牌，仅站主可见）
-          </p>
+          <p className="panel-note">{panelDesc}</p>
         </div>
-        <button
-          type="button"
-          className="secondary-button"
-          onClick={() => {
-            void loadLogs();
-          }}
-          disabled={loading}
-        >
-          <RefreshCw size={14} className={loading ? "spin" : undefined} aria-hidden />
-          {loading ? "刷新中…" : "刷新日志"}
-        </button>
+
+        <div className={styles.headerActions}>
+          <button
+            type="button"
+            className={`${styles.autoScrollBtn} ${autoScroll ? styles.autoScrollBtnActive : ""}`}
+            aria-pressed={autoScroll}
+            onClick={() => {
+              setAutoScroll((prev) => {
+                const next = !prev;
+                if (next) {
+                  void loadLogs({ silent: true, withMeta: true });
+                  flashNotice("已开启自动滚动刷新（每 5 秒同步并滚到底部）");
+                }
+                return next;
+              });
+            }}
+          >
+            <span className={`${styles.liveDot} ${autoScroll ? styles.liveDotActive : ""}`} aria-hidden />
+            {autoScroll ? "自动滚动刷新：开" : "自动滚动刷新：关"}
+          </button>
+
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => {
+              void loadLogs({ withMeta: true });
+              void loadMeta();
+            }}
+            disabled={loading}
+          >
+            <RefreshCw size={14} className={loading ? "spin" : undefined} aria-hidden />
+            {loading ? "刷新中…" : "立即刷新"}
+          </button>
+        </div>
       </div>
 
       {stats ? (
         <div className={styles.statsRow}>
-          <div className={styles.statBox}>
-            <span className={styles.statLabel}>本地保存目录</span>
-            <span className={`${styles.statValue} ${styles.statValueMono}`}>
-              {stats.diskEnabled ? (stats.logDir ?? "已启用") : "仅内存（测试模式）"}
+          <div className={`${styles.statBox} ${unreadCount > 0 ? styles.statBoxAlert : ""}`}>
+            <span className={styles.statLabel}>未读新报错</span>
+            <span className={`${styles.statValue} ${unreadCount > 0 ? styles.statValueAlert : ""}`}>
+              {unreadCount} 条
             </span>
           </div>
           <div className={styles.statBox}>
@@ -193,7 +707,7 @@ export function SystemLogsPanel() {
             <span className={styles.statValue}>{stats.todayErrorCount} 条</span>
           </div>
           <div className={styles.statBox}>
-            <span className={styles.statLabel}>今日记录总数</span>
+            <span className={styles.statLabel}>今日操作总数</span>
             <span className={styles.statValue}>{stats.todayOperationCount} 条</span>
           </div>
           <div className={styles.statBox}>
@@ -212,26 +726,28 @@ export function SystemLogsPanel() {
       ) : null}
 
       <div className={styles.controls}>
-        <div className={styles.scopeTabs} role="tablist" aria-label="日志范围">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === "errors"}
-            className={`${styles.scopeTab} ${scope === "errors" ? styles.scopeTabActive : ""}`}
-            onClick={() => setScope("errors")}
-          >
-            仅看错误日志
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === "all"}
-            className={`${styles.scopeTab} ${scope === "all" ? styles.scopeTabActive : ""}`}
-            onClick={() => setScope("all")}
-          >
-            全部操作日志
-          </button>
-        </div>
+        {!fixedScope ? (
+          <div className={styles.scopeTabs} role="tablist" aria-label="日志范围">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scope === "errors"}
+              className={`${styles.scopeTab} ${scope === "errors" ? styles.scopeTabActive : ""}`}
+              onClick={() => setInternalScope("errors")}
+            >
+              仅看错误日志
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scope === "all"}
+              className={`${styles.scopeTab} ${scope === "all" ? styles.scopeTabActive : ""}`}
+              onClick={() => setInternalScope("all")}
+            >
+              全部操作日志
+            </button>
+          </div>
+        ) : null}
 
         <select
           className={styles.select}
@@ -261,14 +777,44 @@ export function SystemLogsPanel() {
           ))}
         </select>
 
-        <input
-          className={styles.searchInput}
-          type="search"
-          aria-label="搜索日志关键词"
-          placeholder="搜索路径、操作或报错关键词…"
-          value={keyword}
-          onChange={(event) => setKeyword(event.target.value)}
-        />
+        {scope === "all" ? (
+          <select
+            className={styles.select}
+            aria-label="按日志级别筛选"
+            value={levelFilter}
+            onChange={(event) => setLevelFilter(event.target.value as "" | SystemLogLevel)}
+          >
+            <option value="">全部级别</option>
+            <option value="info">仅操作</option>
+            <option value="warn">仅警告</option>
+            <option value="error">仅错误</option>
+          </select>
+        ) : null}
+
+        <div className={styles.searchWrap}>
+          <Search size={14} className={styles.searchIcon} aria-hidden />
+          <input
+            className={styles.searchInput}
+            type="search"
+            aria-label="行级关键词筛选"
+            placeholder="筛选路径、操作、状态码或报错关键词…"
+            value={keyword}
+            onChange={(event) => setKeyword(event.target.value)}
+          />
+          {keyword ? (
+            <button
+              type="button"
+              className={styles.clearBtn}
+              aria-label="清空关键词"
+              onClick={() => {
+                setKeyword("");
+                setDebouncedKeyword("");
+              }}
+            >
+              <X size={13} aria-hidden />
+            </button>
+          ) : null}
+        </div>
       </div>
 
       <div className={styles.actionRow}>
@@ -276,40 +822,91 @@ export function SystemLogsPanel() {
           <button
             type="button"
             className="secondary-button"
+            data-testid="btn-mark-system-errors-read"
             onClick={() => {
-              void copyRecentErrors();
+              void handleMarkErrorsRead();
+            }}
+            disabled={markingRead || unreadCount === 0}
+          >
+            <CheckCheck size={14} aria-hidden />
+            {markingRead ? "处理中…" : unreadCount > 0 ? "一键标为已读" : "已全部已读"}
+          </button>
+
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => {
+              void copySummary();
             }}
           >
             <Copy size={14} aria-hidden />
-            复制最近日志摘要
+            {scope === "errors" ? "复制错误摘要" : "复制日志摘要"}
           </button>
-          {latestErrorFile ? (
+
+          {scope === "errors" && latestErrorFile ? (
             <button
               type="button"
               className="secondary-button"
               onClick={() => triggerDownload(latestErrorFile.fileName)}
             >
               <Download size={14} aria-hidden />
-              下载错误日志（{latestErrorFile.dateKey}）
+              下载完整错误日志（{latestErrorFile.dateKey}）
             </button>
           ) : null}
-          {latestOperationFile ? (
+
+          {scope === "all" && latestOperationFile ? (
             <button
               type="button"
               className="secondary-button"
               onClick={() => triggerDownload(latestOperationFile.fileName)}
             >
               <Download size={14} aria-hidden />
-              下载操作日志（{latestOperationFile.dateKey}）
+              下载完整运行日志（{latestOperationFile.dateKey}）
             </button>
           ) : null}
+
+          {relevantFiles.length > 1 ? (
+            <div className={styles.fileDownloadGroup}>
+              <select
+                className={`${styles.select} ${styles.fileSelect}`}
+                aria-label="选择历史原始日志文件"
+                value={selectedDownloadFile}
+                onChange={(event) => setSelectedDownloadFile(event.target.value)}
+              >
+                {relevantFiles.map((file) => (
+                  <option key={file.fileName} value={file.fileName}>
+                    {file.fileName}（{formatBytes(file.sizeBytes)}）
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => triggerDownload(selectedDownloadFile)}
+                disabled={!selectedDownloadFile}
+              >
+                <Download size={14} aria-hidden />
+                下载所选
+              </button>
+            </div>
+          ) : null}
         </div>
-        {copyNotice ? (
-          <span className={styles.copyNotice}>{copyNotice}</span>
+
+        {notice ? (
+          <span className={styles.copyNotice} role="status">{notice}</span>
         ) : (
-          <span className={styles.hintText}>当前展示最近 {entries.length} 条记录（最多 100 条）</span>
+          <span className={styles.hintText}>
+            当前展示 {visibleEntries.length} 条记录
+            {lastUpdatedAt ? ` · 更新于 ${formatTime(lastUpdatedAt)}` : ""}
+          </span>
         )}
       </div>
+
+      {stats?.diskEnabled && stats.logDir ? (
+        <span className={`${styles.hintText} ${styles.statValueMono}`}>
+          本地日志目录：{stats.logDir}
+        </span>
+      ) : null}
 
       {error ? (
         <p className={styles.errorNote} role="alert">
@@ -317,44 +914,73 @@ export function SystemLogsPanel() {
         </p>
       ) : null}
 
-      {entries.length === 0 ? (
+      {autoScroll ? (
+        <div className={styles.streamBanner} role="status">
+          <span>实时滚动模式：按时间正序排列，每 5 秒同步并自动滚至底部</span>
+          <span>最新条目在最下方 ↓</span>
+        </div>
+      ) : null}
+
+      {visibleEntries.length === 0 ? (
         <div className={styles.emptyState}>
           {loading
             ? "正在读取系统日志…"
-            : scope === "errors"
-              ? "当前没有捕获到错误或警告日志。"
-              : "当前筛选条件下暂无操作日志。"}
+            : normalizedKeyword
+              ? `未找到包含「${keyword.trim()}」的日志记录。`
+              : scope === "errors"
+                ? "当前没有捕获到错误或警告日志。"
+                : "当前筛选条件下暂无操作日志。"}
         </div>
       ) : (
-        <div className={styles.list}>
-          {entries.map((entry) => {
+        <div
+          ref={viewportRef}
+          className={styles.streamViewport}
+          data-testid="system-logs-viewport"
+        >
+          {visibleEntries.map((entry) => {
             const levelMeta = LEVEL_META[entry.level];
             const hasDetails = Boolean(entry.stack || entry.context || entry.errorDigest);
             const expanded = expandedIds.has(entry.id);
-            const cardTone = entry.level === "error"
-              ? styles.entryError
-              : entry.level === "warn"
-                ? styles.entryWarn
-                : "";
+            const entryTs = Date.parse(entry.timestamp);
+            const isUnreadError =
+              (entry.level === "error" || entry.level === "warn") &&
+              unreadCount > 0 &&
+              (!Number.isFinite(lastSeenMs) || (Number.isFinite(entryTs) && entryTs > lastSeenMs));
+            const cardTone =
+              entry.level === "error"
+                ? styles.entryError
+                : entry.level === "warn"
+                  ? styles.entryWarn
+                  : "";
             return (
-              <article key={entry.id} className={`${styles.entryCard} ${cardTone}`}>
+              <article
+                key={entry.id}
+                className={`${styles.entryCard} ${cardTone} ${isUnreadError ? styles.entryUnread : ""}`}
+              >
                 <div className={styles.entryHead}>
                   <span className={`hub-badge ${levelMeta.tone}`}>{levelMeta.label}</span>
                   <span className="hub-badge tone-muted">{CATEGORY_LABELS[entry.category]}</span>
-                  <span className={styles.entryAction}>{entry.action}</span>
+                  {isUnreadError ? <span className={styles.unreadPill}>新</span> : null}
+                  <span className={styles.entryAction}>
+                    {renderHighlightedText(entry.action, keyword)}
+                  </span>
                   <span className={styles.entryTime}>{formatTime(entry.timestamp)}</span>
                 </div>
                 {(entry.method || entry.path || entry.statusCode !== undefined || entry.durationMs !== undefined) ? (
                   <div className={styles.entryMeta}>
                     {entry.method || entry.path ? (
-                      <span>{`${entry.method ?? ""} ${entry.path ?? ""}`.trim()}</span>
+                      <span>
+                        {renderHighlightedText(`${entry.method ?? ""} ${entry.path ?? ""}`.trim(), keyword)}
+                      </span>
                     ) : null}
                     {entry.statusCode !== undefined ? <span>HTTP {entry.statusCode}</span> : null}
                     {entry.durationMs !== undefined ? <span>{entry.durationMs} ms</span> : null}
-                    {entry.errorName ? <span>{entry.errorName}</span> : null}
+                    {entry.errorName ? (
+                      <span>{renderHighlightedText(entry.errorName, keyword)}</span>
+                    ) : null}
                   </div>
                 ) : null}
-                <p className={styles.entryMessage}>{entry.message}</p>
+                <p className={styles.entryMessage}>{renderHighlightedText(entry.message, keyword)}</p>
                 {hasDetails ? (
                   <>
                     <button
