@@ -130,6 +130,12 @@ export interface ConfirmIdentityInput {
   mediaType: "movie" | "tv" | "anime";
   seasonNumber?: number;
   episodeNumbers?: number[];
+  allowExtendedEpisodes?: boolean;
+}
+
+/** 判断待确认原因是否属于集号超出 TMDB 默认收录范围，用于界面展示放宽入库选项。 */
+export function isExtendedEpisodeReason(reason: string): boolean {
+  return /超出.*TMDB|不在 TMDB 季集|TMDB.*收录集数|季集范围/i.test(reason);
 }
 
 export function validateEpisodeNumbers(value: string): { numbers?: number[]; error?: string } {

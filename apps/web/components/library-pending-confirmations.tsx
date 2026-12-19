@@ -106,7 +106,7 @@ export function LibraryPendingConfirmations({
 
   const handleConfirm = async (
     item: PendingConfirmationItem,
-    input: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[] },
+    input: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[]; allowExtendedEpisodes?: boolean },
   ) => {
     if (!storageId || frozen || busyFileIds.has(item.fileId)) return;
     const signal = controllerRef.current?.signal;

@@ -294,24 +294,33 @@ export interface TmdbSeasonDetails {
   }>;
 }
 
-interface TmdbEpisodeGroupSummary {
+export interface TmdbEpisodeGroupSummary {
   id: string;
+  name?: string;
+  description?: string;
   type?: number;
+  episode_count?: number;
+  group_count?: number;
 }
 
-interface TmdbEpisodeGroupEpisode {
+export interface TmdbEpisodeGroupEpisode {
   order?: number;
+  season_number?: number;
+  episode_number?: number;
   name?: string | null;
   air_date?: string | null;
 }
 
-interface TmdbEpisodeGroupSubgroup {
+export interface TmdbEpisodeGroupSubgroup {
   name: string;
   order?: number;
   episodes: TmdbEpisodeGroupEpisode[];
 }
 
-interface TmdbEpisodeGroupDetails {
+export interface TmdbEpisodeGroupDetails {
+  id?: string;
+  name?: string;
+  description?: string;
   type?: number;
   groups: TmdbEpisodeGroupSubgroup[];
 }
@@ -380,6 +389,17 @@ export class TmdbMetadataProvider {
         language: this.language,
       }),
     );
+  }
+
+  /** 安全读取剧集组详情：404 或异常时返回 null，不阻断识别主流程。 */
+  async getTvEpisodeGroupDetail(groupId: string): Promise<TmdbEpisodeGroupDetails | null> {
+    const normalized = groupId.trim();
+    if (!normalized) return null;
+    try {
+      return await this.getTvEpisodeGroup(normalized);
+    } catch {
+      return null;
+    }
   }
 
   async getMovieDetails(tmdbId: number): Promise<TmdbMovieDetails> {
@@ -1213,8 +1233,19 @@ function parseEpisodeGroupSummaries(value: unknown): TmdbEpisodeGroupSummary[] {
   return value["results"].filter(isRecord).flatMap((entry) => {
     const id = typeof entry["id"] === "string" ? entry["id"] : "";
     if (!id) return [];
+    const name = typeof entry["name"] === "string" && entry["name"].trim() ? entry["name"].trim() : undefined;
+    const description = typeof entry["description"] === "string" && entry["description"].trim() ? entry["description"].trim() : undefined;
     const type = optionalNumberValue(entry["type"]);
-    return [{ id, ...(type === undefined ? {} : { type }) }];
+    const episodeCount = optionalNumberValue(entry["episode_count"]);
+    const groupCount = optionalNumberValue(entry["group_count"]);
+    return [{
+      id,
+      ...(name === undefined ? {} : { name }),
+      ...(description === undefined ? {} : { description }),
+      ...(type === undefined ? {} : { type }),
+      ...(episodeCount === undefined ? {} : { episode_count: episodeCount }),
+      ...(groupCount === undefined ? {} : { group_count: groupCount }),
+    }];
   });
 }
 
@@ -1222,6 +1253,9 @@ function parseEpisodeGroupDetails(value: unknown): TmdbEpisodeGroupDetails {
   if (!isRecord(value)) {
     return { groups: [] };
   }
+  const id = typeof value["id"] === "string" && value["id"].trim() ? value["id"].trim() : undefined;
+  const name = typeof value["name"] === "string" && value["name"].trim() ? value["name"].trim() : undefined;
+  const description = typeof value["description"] === "string" && value["description"].trim() ? value["description"].trim() : undefined;
   const groups = Array.isArray(value["groups"])
     ? value["groups"].filter(isRecord).map((group) => {
         const order = optionalNumberValue(group["order"]);
@@ -1231,10 +1265,14 @@ function parseEpisodeGroupDetails(value: unknown): TmdbEpisodeGroupDetails {
           episodes: Array.isArray(group["episodes"])
             ? group["episodes"].filter(isRecord).map((episode) => {
                 const episodeOrder = optionalNumberValue(episode["order"]);
-                const name = optionalStringOrNull(episode["name"]);
+                const seasonNumber = optionalNumberValue(episode["season_number"]);
+                const episodeNumber = optionalNumberValue(episode["episode_number"]);
+                const episodeName = optionalStringOrNull(episode["name"]);
                 return {
                   ...(episodeOrder === undefined ? {} : { order: episodeOrder }),
-                  ...(name === null ? {} : { name }),
+                  ...(seasonNumber === undefined ? {} : { season_number: seasonNumber }),
+                  ...(episodeNumber === undefined ? {} : { episode_number: episodeNumber }),
+                  ...(episodeName === null ? {} : { name: episodeName }),
                   air_date: typeof episode["air_date"] === "string" ? episode["air_date"] : null,
                 };
               })
@@ -1243,7 +1281,13 @@ function parseEpisodeGroupDetails(value: unknown): TmdbEpisodeGroupDetails {
       })
     : [];
   const type = optionalNumberValue(value["type"]);
-  return { groups, ...(type === undefined ? {} : { type }) };
+  return {
+    ...(id === undefined ? {} : { id }),
+    ...(name === undefined ? {} : { name }),
+    ...(description === undefined ? {} : { description }),
+    groups,
+    ...(type === undefined ? {} : { type }),
+  };
 }
 
 type TmdbSearchResult =

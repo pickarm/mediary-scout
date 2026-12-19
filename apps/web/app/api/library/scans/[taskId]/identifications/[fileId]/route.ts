@@ -17,13 +17,14 @@ export async function POST(request: NextRequest, context: RouteContext): Promise
   try {
     const accountId = await libraryAccount(request, true);
     const body = await readJson(request);
-    const allowed = new Set(["storageId", "tmdbId", "mediaType", "seasonNumber", "episodeNumbers"]);
+    const allowed = new Set(["storageId", "tmdbId", "mediaType", "seasonNumber", "episodeNumbers", "allowExtendedEpisodes"]);
     if (Object.keys(body).some((key) => !allowed.has(key))) throw new LibraryApiError(400, "请求包含不支持的字段。");
     const storageId = requireString(body.storageId, "网盘");
     if (typeof body.tmdbId !== "number" || !Number.isSafeInteger(body.tmdbId) || body.tmdbId < 1) throw new LibraryApiError(400, "TMDB ID 无效。");
     if (body.mediaType !== "movie" && body.mediaType !== "tv" && body.mediaType !== "anime") throw new LibraryApiError(400, "媒体类型无效。");
     if (body.seasonNumber !== undefined && (typeof body.seasonNumber !== "number" || !Number.isSafeInteger(body.seasonNumber))) throw new LibraryApiError(400, "季号无效。");
     if (body.episodeNumbers !== undefined && (!Array.isArray(body.episodeNumbers) || body.episodeNumbers.length > 50 || body.episodeNumbers.some((n) => typeof n !== "number" || !Number.isSafeInteger(n)))) throw new LibraryApiError(400, "集号列表无效。");
+    if (body.allowExtendedEpisodes !== undefined && typeof body.allowExtendedEpisodes !== "boolean") throw new LibraryApiError(400, "允许超出集号选项无效。");
     const { taskId, fileId } = await context.params;
     const scope = { accountId, connectedStorageId: storageId };
     const service = await getLibraryIdentificationService(scope);
@@ -35,6 +36,7 @@ export async function POST(request: NextRequest, context: RouteContext): Promise
       mediaType: body.mediaType,
       ...(body.seasonNumber === undefined ? {} : { seasonNumber: body.seasonNumber as number }),
       ...(body.episodeNumbers === undefined ? {} : { episodeNumbers: body.episodeNumbers as number[] }),
+      ...(body.allowExtendedEpisodes === undefined ? {} : { allowExtendedEpisodes: body.allowExtendedEpisodes }),
     });
     wakeLibraryAutoOrganizationWorker();
     return Response.json(result);

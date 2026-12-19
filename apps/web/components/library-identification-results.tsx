@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CircleAlert, LoaderCircle, RefreshCw, Search, Check } from "lucide-react";
 import styles from "./library-identification-results.module.css";
 import {
-  confirmIdentity, extractInitialSeasonEpisode, loadIdentificationPage, parseIdentityCandidate, parseIdentityEvidence,
+  confirmIdentity, extractInitialSeasonEpisode, isExtendedEpisodeReason, loadIdentificationPage, parseIdentityCandidate, parseIdentityEvidence,
   setSeasonAutoAcquire, startIdentification, validateEpisodeNumbers,
   type IdentificationFilter, type IdentificationPage, type IdentificationResultItem, type IdentityCandidate,
 } from "./library-identification-client";
@@ -131,7 +131,7 @@ export function LibraryIdentificationResults({ storageId, configId, taskId, froz
     finally { if (current(scopeGeneration, signal)) setRecognitionBusy(false); }
   };
 
-  const confirm = async (item: IdentificationResultItem, input: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[] }) => {
+  const confirm = async (item: IdentificationResultItem, input: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[]; allowExtendedEpisodes?: boolean }) => {
     if (!storageId || !taskId || frozen || busyFileIds.has(item.fileId)) return;
     const scopeGeneration = generation.current; const signal = controllerRef.current?.signal;
     if (!signal) return;
@@ -209,7 +209,7 @@ export function LibraryIdentificationResults({ storageId, configId, taskId, froz
 
 export function IdentificationCard({ item, frozen, busy, onConfirm }: {
   item: IdentificationResultItem; frozen: boolean; busy: boolean;
-  onConfirm: (item: IdentificationResultItem, input: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[] }) => Promise<void>;
+  onConfirm: (item: IdentificationResultItem, input: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[]; allowExtendedEpisodes?: boolean }) => Promise<void>;
 }) {
   const candidates = item.candidates.map(parseIdentityCandidate).filter((candidate): candidate is IdentityCandidate => candidate !== null);
   const evidence = item.evidence.map(parseIdentityEvidence).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
@@ -219,15 +219,18 @@ export function IdentificationCard({ item, frozen, busy, onConfirm }: {
   const initialSeasonEpisode = extractInitialSeasonEpisode(item);
   const [season, setSeason] = useState(initialSeasonEpisode.season);
   const [episodes, setEpisodes] = useState(initialSeasonEpisode.episodes);
+  const extendedReason = isExtendedEpisodeReason(item.reason);
+  const [allowExtendedEpisodes, setAllowExtendedEpisodes] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const chosen = candidateIndex === "manual" ? null : candidates[Number(candidateIndex)] ?? null;
+  const isTvLike = chosen?.mediaType === "tv" || chosen?.mediaType === "anime" || (!chosen && mediaType !== "movie");
   const choose = async () => {
     setFormError(null);
     const tmdbId = chosen?.tmdbId ?? Number(manualId);
     const resolvedType = chosen?.mediaType ?? mediaType;
     if (!Number.isSafeInteger(tmdbId) || tmdbId < 1) { setFormError("请选择候选或输入有效的 TMDB ID。"); return; }
     if (resolvedType !== "movie" && resolvedType !== "tv" && resolvedType !== "anime") { setFormError("请选择媒体类型。"); return; }
-    const payload: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[] } = { tmdbId, mediaType: resolvedType };
+    const payload: { tmdbId: number; mediaType: "movie" | "tv" | "anime"; seasonNumber?: number; episodeNumbers?: number[]; allowExtendedEpisodes?: boolean } = { tmdbId, mediaType: resolvedType };
     if (resolvedType !== "movie") {
       const seasonNumber = Number(season);
       if (!Number.isSafeInteger(seasonNumber) || seasonNumber < 0 || seasonNumber > 99) { setFormError("季号必须是 0 至 99 的整数；0 表示特别篇。"); return; }
@@ -235,6 +238,7 @@ export function IdentificationCard({ item, frozen, busy, onConfirm }: {
       const parsed = validateEpisodeNumbers(episodes);
       if (parsed.error) { setFormError(parsed.error); return; }
       if (parsed.numbers?.length) payload.episodeNumbers = parsed.numbers;
+      if (extendedReason) payload.allowExtendedEpisodes = allowExtendedEpisodes;
     }
     await onConfirm(item, payload);
   };
@@ -258,10 +262,25 @@ export function IdentificationCard({ item, frozen, busy, onConfirm }: {
         <label>媒体类型<select value={mediaType} onChange={(event) => setMediaType(event.target.value as "movie" | "tv" | "anime")} disabled={frozen || busy}><option value="movie">电影</option><option value="tv">剧集</option><option value="anime">动画剧集</option></select></label>
       </div>}
       {chosen && <p className={styles.selectedCandidate}>将确认：{chosen.title}{chosen.year ? ` (${chosen.year})` : ""}，{mediaTypeLabel(chosen.mediaType)} · TMDB {chosen.tmdbId}。服务器会重新核实TMDB资料。</p>}
-      {(chosen?.mediaType === "tv" || chosen?.mediaType === "anime" || (!chosen && mediaType !== "movie")) && <div className={styles.manualFields}>
+      {isTvLike && <div className={styles.manualFields}>
         <label>季号<input inputMode="numeric" value={season} onChange={(event) => setSeason(event.target.value)} disabled={frozen || busy} /><small>0 表示特别篇。</small></label>
         <label>集号<input value={episodes} onChange={(event) => setEpisodes(event.target.value)} placeholder="例如 1-3, 5" disabled={frozen || busy} /><small>必填，支持逗号列表与范围，最多 50 集。</small></label>
       </div>}
+      {isTvLike && extendedReason && (
+        <div className={styles.notice} role="note" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6, width: "min(580px, 100%)" }}>
+          <span>TMDB 该季默认收录集数较少，可按实际文件集号直接入库</span>
+          <label style={{ display: "inline-flex", flexDirection: "row", alignItems: "center", gap: 6, color: "var(--text)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={allowExtendedEpisodes}
+              disabled={frozen || busy}
+              onChange={(event) => setAllowExtendedEpisodes(event.target.checked)}
+              style={{ minHeight: "auto", width: "auto", accentColor: "var(--accent)" }}
+            />
+            <span>允许超出 TMDB 集号直接归档</span>
+          </label>
+        </div>
+      )}
       {formError && <p className={styles.formError} role="alert">{formError}</p>}
       <button className="primary-button" type="button" onClick={() => void choose()} disabled={frozen || busy || !item.file}><Check size={14} />确认文件身份</button>
       <p className={styles.separation}>这是对现有扫描文件做身份确认，不是选择下载或转存资源。</p>

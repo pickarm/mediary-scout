@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  confirmIdentity, extractInitialSeasonEpisode, loadIdentificationPage, parseIdentityCandidate, setSeasonAutoAcquire,
+  confirmIdentity, extractInitialSeasonEpisode, isExtendedEpisodeReason, loadIdentificationPage, parseIdentityCandidate, setSeasonAutoAcquire,
   startIdentification, validateEpisodeNumbers,
 } from "./library-identification-client";
 
@@ -69,5 +69,29 @@ describe("library identification browser API", () => {
   it("surfaces API write errors so the UI can retain the previous setting and offer retry", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue(response({ error: "当前文件身份存在冲突" }, 409));
     await expect(confirmIdentity("storage-1", "task-1", "file-1", { tmdbId: 4, mediaType: "movie" })).rejects.toThrow("当前文件身份存在冲突");
+  });
+
+  it("detects extended episode reasons and forwards allowExtendedEpisodes on confirm", async () => {
+    expect(isExtendedEpisodeReason("集号超出 TMDB 季集范围")).toBe(true);
+    expect(isExtendedEpisodeReason("所选集号不在 TMDB 季集资料中")).toBe(true);
+    expect(isExtendedEpisodeReason("没有与名称和年份一致的 TMDB 作品")).toBe(false);
+
+    const fetchMock = vi.fn().mockResolvedValue(response({ item: {} }));
+    globalThis.fetch = fetchMock;
+    await confirmIdentity("storage-1", "task-1", "file-2", {
+      tmdbId: 1855,
+      mediaType: "tv",
+      seasonNumber: 7,
+      episodeNumbers: [25, 26],
+      allowExtendedEpisodes: true,
+    });
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      storageId: "storage-1",
+      tmdbId: 1855,
+      mediaType: "tv",
+      seasonNumber: 7,
+      episodeNumbers: [25, 26],
+      allowExtendedEpisodes: true,
+    });
   });
 });

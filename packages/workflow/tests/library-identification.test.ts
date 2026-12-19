@@ -460,4 +460,288 @@ describe("library identification", () => {
     expect(result.episodes.map((ep) => ep.episodeCode)).toContain("S03E12");
     expect(result.existingMediaFiles).toMatchObject([{ fileId: "rmvb-file-1", episodeCode: "S03E12" }]);
   });
+
+  describe("episode groups, extended episodes, AI continuous context, and false-positive fixes", () => {
+    it("confirms Star Trek Voyager extended tail DVD episodes with evidence and tolerates missing search hits under trusted marker", async () => {
+      const voyager: IdentityCandidate = {
+        tmdbId: 1855,
+        mediaType: "tv",
+        title: "星际迷航：重返地球",
+        originalTitle: "Star Trek: Voyager",
+        year: 1995,
+        reason: "TMDB",
+      };
+      const tmdb: IdentificationTmdbPort = {
+        search: vi.fn(async () => {
+          throw new Error("search unavailable");
+        }),
+        getTitle: vi.fn(async (id: number) => {
+          if (id !== 1855) throw new Error("not found");
+          return detail(voyager, {
+            seasons: [
+              { seasonNumber: 1, episodeCount: 15 },
+              { seasonNumber: 5, episodeCount: 25 },
+              { seasonNumber: 7, episodeCount: 24 },
+            ],
+          });
+        }),
+        getSeason: vi.fn(async (_id: number, seasonNo: number) => {
+          const count = seasonNo === 7 ? 24 : seasonNo === 5 ? 25 : 15;
+          return Array.from({ length: count }, (_, idx) => ({
+            episodeNumber: idx + 1,
+            airDate: "2001-05-23",
+            title: `Episode ${idx + 1}`,
+          }));
+        }),
+        getTvEpisodeGroups: vi.fn(async () => []),
+        getTvEpisodeGroupDetail: vi.fn(async () => null),
+      };
+
+      const s07 = await identifyScanFile({
+        file: facts("Star.Trek.Voyager.S07E25E26.DVDRip.x264-MARS.mkv", "Season 07"),
+        parentDirectoryName: "Season 07",
+        ancestorDirectoryNames: ["Season 07", "星际迷航：重返地球 (1995) {tmdb-1855}", "TV"],
+        mediaKind: "tv",
+      }, { tmdb });
+      expect(s07.status, s07.reason).toBe("confirmed");
+      expect(s07.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S07E25", "S07E26"]);
+      expect(s07.season?.totalEpisodes).toBe(26);
+      expect(s07.evidence.some((e) => e.kind === "extended_episode_range" && e.value.includes("TMDB 收录至第 24 集"))).toBe(true);
+
+      const s05 = await identifyScanFile({
+        file: facts("Star.Trek.Voyager.S05E26.DVDRip.x264-MARS.mkv", "Season 05"),
+        parentDirectoryName: "Season 05",
+        ancestorDirectoryNames: ["Season 05", "星际迷航：重返地球 (1995) {tmdb-1855}", "TV"],
+        mediaKind: "tv",
+      }, { tmdb });
+      expect(s05.status, s05.reason).toBe("confirmed");
+      expect(s05.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S05E26"]);
+
+      const s01 = await identifyScanFile({
+        file: facts("Star.Trek.Voyager.S01E16.DVDRip.x264-MARS.mkv", "Season 01"),
+        parentDirectoryName: "Season 01",
+        ancestorDirectoryNames: ["Season 01", "星际迷航：重返地球 (1995) {tmdb-1855}", "TV"],
+        mediaKind: "tv",
+      }, { tmdb });
+      expect(s01.status, s01.reason).toBe("confirmed");
+      expect(s01.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S01E16"]);
+    });
+
+    it("maps higher season numbers via TMDB episode groups (Tokyo Revengers S04E08 & Apothecary S03E07)", async () => {
+      const tokyo: IdentityCandidate = {
+        tmdbId: 109123,
+        mediaType: "anime",
+        title: "东京复仇者",
+        originalTitle: "東京リベンジャーズ",
+        year: 2021,
+        reason: "TMDB",
+      };
+      const tmdbTokyo: IdentificationTmdbPort = {
+        search: vi.fn(async () => [tokyo]),
+        getTitle: vi.fn(async () => detail(tokyo, { genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 1, episodeCount: 24 }, { seasonNumber: 2, episodeCount: 26 }] })),
+        getSeason: vi.fn(async (_id, s) => Array.from({ length: s === 1 ? 24 : 26 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2023-10-01", title: `Ep ${idx + 1}` }))),
+        getTvEpisodeGroups: vi.fn(async () => [{ id: "g-split", name: "分季播出", type: 1, groupCount: 4 }]),
+        getTvEpisodeGroupDetail: vi.fn(async () => ({
+          id: "g-split",
+          name: "分季播出",
+          type: 1,
+          groups: [
+            { name: "Season 1", order: 1, episodes: Array.from({ length: 12 }, (_, i) => ({ order: i, seasonNumber: 1, episodeNumber: i + 1 })) },
+            { name: "Season 2", order: 2, episodes: Array.from({ length: 12 }, (_, i) => ({ order: i, seasonNumber: 1, episodeNumber: i + 13 })) },
+            { name: "Season 3", order: 3, episodes: Array.from({ length: 13 }, (_, i) => ({ order: i, seasonNumber: 2, episodeNumber: i + 1 })) },
+            { name: "Season 4", order: 4, episodes: Array.from({ length: 13 }, (_, i) => ({ order: i, seasonNumber: 2, episodeNumber: i + 14 })) },
+          ],
+        })),
+      };
+      const resTokyo = await identifyScanFile({
+        file: facts("东京复仇者.S04E08.1080p.mkv", "东京复仇者 (2021) {tmdb-109123}"),
+        parentDirectoryName: "东京复仇者 (2021) {tmdb-109123}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbTokyo });
+      expect(resTokyo.status, resTokyo.reason).toBe("confirmed");
+      expect(resTokyo.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S02E21"]);
+      expect(resTokyo.evidence.some((e) => e.kind === "episode_group_mapped")).toBe(true);
+
+      const apothecary: IdentityCandidate = {
+        tmdbId: 220542,
+        mediaType: "anime",
+        title: "药屋少女的呢喃",
+        originalTitle: "薬屋のひとりごと",
+        year: 2023,
+        reason: "TMDB",
+      };
+      const tmdbApothecary: IdentificationTmdbPort = {
+        search: vi.fn(async () => [apothecary]),
+        getTitle: vi.fn(async () => detail(apothecary, { genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 1, episodeCount: 24 }] })),
+        getSeason: vi.fn(async () => []),
+        getTvEpisodeGroups: vi.fn(async () => [{ id: "g-ap", name: "Cours", type: 6, groupCount: 3 }]),
+        getTvEpisodeGroupDetail: vi.fn(async () => ({
+          id: "g-ap",
+          name: "Cours",
+          type: 6,
+          groups: [
+            { name: "Season 1", order: 1, episodes: Array.from({ length: 12 }, (_, i) => ({ order: i, name: `A${i + 1}`, airDate: "2023-11-01" })) },
+            { name: "Season 2", order: 2, episodes: Array.from({ length: 12 }, (_, i) => ({ order: i, name: `B${i + 1}`, airDate: "2024-01-01" })) },
+            { name: "Season 3", order: 3, episodes: Array.from({ length: 12 }, (_, i) => ({ order: i, name: `C${i + 1}`, airDate: "2025-02-01" })) },
+          ],
+        })),
+      };
+      const resAp = await identifyScanFile({
+        file: facts("药屋少女的呢喃.S03E07.1080p.mkv", "药屋少女的呢喃 (2023) {tmdb-220542}"),
+        parentDirectoryName: "药屋少女的呢喃 (2023) {tmdb-220542}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbApothecary });
+      expect(resAp.status, resAp.reason).toBe("confirmed");
+      expect(resAp.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S03E07"]);
+    });
+
+    it("resolves unmapped seasons via episode title matching and AI context with siblings and season summaries", async () => {
+      const show: IdentityCandidate = {
+        tmdbId: 77777,
+        mediaType: "anime",
+        title: "测试长番",
+        originalTitle: "Test Long Anime",
+        year: 2022,
+        reason: "TMDB",
+      };
+      const tmdb: IdentificationTmdbPort = {
+        search: vi.fn(async () => [show]),
+        getTitle: vi.fn(async () => detail(show, { genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 1, episodeCount: 12 }, { seasonNumber: 2, episodeCount: 12 }] })),
+        getSeason: vi.fn(async (_id, s) =>
+          Array.from({ length: 12 }, (_, i) => ({
+            episodeNumber: i + 1,
+            airDate: "2023-01-01",
+            title: s === 2 && i === 3 ? "月下密谈" : `Episode ${i + 1}`,
+          })),
+        ),
+        getTvEpisodeGroups: vi.fn(async () => []),
+        getTvEpisodeGroupDetail: vi.fn(async () => null),
+      };
+
+      const titleMatched = await identifyScanFile({
+        file: facts("测试长番 S03E04 「月下密谈」.mkv", "测试长番 (2022) {tmdb-77777}"),
+        parentDirectoryName: "测试长番 (2022) {tmdb-77777}",
+        mediaKind: "tv",
+      }, { tmdb });
+      expect(titleMatched.status, titleMatched.reason).toBe("confirmed");
+      expect(titleMatched.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S02E04"]);
+      expect(titleMatched.evidence.some((e) => e.kind === "episode_title_matched")).toBe(true);
+
+      const suggester = vi.fn(async () => ({
+        title: "测试长番",
+        tmdbId: 77777,
+        year: 2022,
+        seasonNumber: 2,
+        episodeNumbers: [8],
+        confidence: "high" as const,
+      }));
+      const aiMatched = await identifyScanFile({
+        file: facts("测试长番.S03E08.1080p.mkv", "测试长番 (2022) {tmdb-77777}"),
+        parentDirectoryName: "测试长番 (2022) {tmdb-77777}",
+        siblingVideoFilenames: ["测试长番.S03E07.1080p.mkv", "测试长番.S03E09.1080p.mkv"],
+        mediaKind: "tv",
+      }, { tmdb, suggester });
+      expect(aiMatched.status, aiMatched.reason).toBe("confirmed");
+      expect(aiMatched.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S02E08"]);
+      expect(suggester).toHaveBeenCalledWith(expect.objectContaining({
+        siblingVideoFilenames: ["测试长番.S03E07.1080p.mkv", "测试长番.S03E09.1080p.mkv"],
+        candidateSeasonsSummary: expect.arrayContaining([expect.stringContaining("S01: 12集"), expect.stringContaining("S02: 12集")]),
+      }));
+    });
+
+    it("supports leading-space episode titles in TV context without breaking movie titles, plus 3-digit underscore episodes", async () => {
+      const xmen: IdentityCandidate = { tmdbId: 5001, mediaType: "tv", title: "X战警", originalTitle: "X-Men", year: 1992, reason: "TMDB" };
+      const tmdbTv = provider({ candidates: [xmen], details: detail(xmen, { seasons: [{ seasonNumber: 1, episodeCount: 13 }, { seasonNumber: 2, episodeCount: 25 }] }) });
+      const leading = await identifyScanFile({
+        file: facts("01 The Nightmare Begins.mkv", "Season 01"),
+        parentDirectoryName: "Season 01",
+        ancestorDirectoryNames: ["Season 01", "X战警 (1992) {tmdb-5001}"],
+        mediaKind: "tv",
+      }, { tmdb: tmdbTv });
+      expect(leading.status, leading.reason).toBe("confirmed");
+      expect(leading.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S01E01"]);
+
+      const threeDigit = await identifyScanFile({
+        file: facts("XMen_S02E009_1080p.mkv", "X战警 (1992) {tmdb-5001}"),
+        parentDirectoryName: "X战警 (1992) {tmdb-5001}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbTv });
+      expect(threeDigit.status, threeDigit.reason).toBe("confirmed");
+      expect(threeDigit.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S02E09"]);
+
+      const odyssey: IdentityCandidate = { tmdbId: 62, mediaType: "movie", title: "2001太空漫游", originalTitle: "2001 Space Odyssey", year: 1968, reason: "TMDB" };
+      const movieRes = await identifyScanFile({
+        file: facts("2001 Space Odyssey (1968).mkv"),
+        mediaKind: "movie",
+      }, { tmdb: provider({ candidates: [odyssey], details: detail(odyssey) }) });
+      expect(movieRes.status, movieRes.reason).toBe("confirmed");
+      expect(movieRes.title?.type).toBe("movie");
+
+      const movie1917: IdentityCandidate = { tmdbId: 530915, mediaType: "movie", title: "1917", originalTitle: "1917", year: 2019, reason: "TMDB" };
+      const movie1917Res = await identifyScanFile({
+        file: facts("1917 (2019).mkv"),
+        mediaKind: "movie",
+      }, { tmdb: provider({ candidates: [movie1917], details: detail(movie1917) }) });
+      expect(movie1917Res.status, movie1917Res.reason).toBe("confirmed");
+      expect(movie1917Res.title?.type).toBe("movie");
+    });
+
+    it("tolerates ±1 year mismatch under explicit TMDB marker (Vampire Hunter D Bloodlust 2000 vs 2001)", async () => {
+      const vhd: IdentityCandidate = { tmdbId: 15999, mediaType: "movie", title: "吸血鬼猎人D：血欲", originalTitle: "Vampire Hunter D: Bloodlust", year: 2000, reason: "TMDB" };
+      const tmdb = provider({ candidates: [vhd], details: detail(vhd) });
+      const ok = await identifyScanFile({
+        file: facts("Vampire Hunter D Bloodlust (2001) 1080p.mkv", "吸血鬼猎人D：血欲 (2000) {tmdb-15999}"),
+        parentDirectoryName: "吸血鬼猎人D：血欲 (2000) {tmdb-15999}",
+        mediaKind: "movie",
+      }, { tmdb });
+      expect(ok.status, ok.reason).toBe("confirmed");
+      expect(ok.evidence.some((e) => e.kind === "year_tolerance")).toBe(true);
+
+      const twoYearsOff = await identifyScanFile({
+        file: facts("Vampire Hunter D Bloodlust (2002) 1080p.mkv", "吸血鬼猎人D：血欲 (2000) {tmdb-15999}"),
+        parentDirectoryName: "吸血鬼猎人D：血欲 (2000) {tmdb-15999}",
+        mediaKind: "movie",
+      }, { tmdb });
+      expect(twoYearsOff.status).toBe("pending");
+      expect(twoYearsOff.reason).toMatch(/年份冲突/);
+    });
+
+    it("exempts S00E01/OVA/SP tags under movie directory with explicit movie TMDB marker and ignores ancestor BDMV streams", async () => {
+      const hotd: IdentityCandidate = { tmdbId: 88888, mediaType: "movie", title: "学园默示录：尸海漂浮", originalTitle: "Highschool of the Dead: Drifters of the Dead", year: 2011, reason: "TMDB" };
+      const tmdb = provider({ candidates: [hotd], details: detail(hotd) });
+      const s00Movie = await identifyScanFile({
+        file: facts("Highschool.of.the.Dead.S00E01.OVA.1080p.mkv", "学园默示录：尸海漂浮 (2011) {tmdb-88888}"),
+        parentDirectoryName: "学园默示录：尸海漂浮 (2011) {tmdb-88888}",
+        ancestorDirectoryNames: ["学园默示录：尸海漂浮 (2011) {tmdb-88888}", "Movies"],
+        mediaKind: "mixed",
+      }, { tmdb });
+      expect(s00Movie.status, s00Movie.reason).toBe("confirmed");
+      expect(s00Movie.title?.type).toBe("movie");
+      expect(s00Movie.evidence.some((e) => e.kind === "movie_special_exempt")).toBe(true);
+
+      const bdmvAncestor = await identifyScanFile({
+        file: { fileId: "m2ts-1", parentDirectoryId: "stream-1", name: "00001.m2ts", path: "00001.m2ts", sizeBytes: 1024, modifiedAt: null, isDirectory: false },
+        parentDirectoryName: "STREAM",
+        ancestorDirectoryNames: ["STREAM", "BDMV", "Movie (2011)"],
+        mediaKind: "movie",
+      }, { tmdb });
+      expect(bdmvAncestor.status).toBe("ignored");
+    });
+
+    it("still rejects marker conflict when file title clearly names a completely different work", async () => {
+      const other: IdentityCandidate = { tmdbId: 9999, mediaType: "movie", title: "星际穿越", originalTitle: "Interstellar", year: 2014, reason: "TMDB" };
+      const tmdb: IdentificationTmdbPort = {
+        search: vi.fn(async () => [other]),
+        getTitle: vi.fn(async (id: number) => (id === 27205 ? detail(film) : detail(other))),
+        getSeason: vi.fn(async () => []),
+      };
+      const conflict = await identifyScanFile({
+        file: facts("星际穿越 (2010) {tmdb-27205}.mkv", "Movies"),
+        parentDirectoryName: "Movies",
+        mediaKind: "movie",
+      }, { tmdb });
+      expect(conflict.status).toBe("pending");
+      expect(conflict.reason).toMatch(/标记/);
+    });
+  });
 });

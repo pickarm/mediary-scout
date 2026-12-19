@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { identifyScanFile, type IdentificationTmdbPort } from "../src/library/identification.js";
+import { createTmdbIdentificationAdapter, identifyScanFile, type IdentificationTmdbPort } from "../src/library/identification.js";
+import type { MediaSearchProvider } from "../src/search-view.js";
+import type { TmdbMetadataProvider } from "../src/tmdb-provider.js";
 
 function makeTmdb(titles: Record<number, {
   title: string;
@@ -359,5 +361,42 @@ describe("guangya real-world parsing fixes", () => {
     );
     expect(reZeroOva.status, reZeroOva.reason).toBe("confirmed");
     expect(reZeroOva.title?.type).toBe("movie");
+  });
+
+  it("parses Komi-san bracketed and three-digit episodes and preserves adapter episode titles with safe fallbacks", async () => {
+    const komiTmdb = makeTmdb({
+      123876: { title: "古见同学有交流障碍症", originalTitle: "古見さんは、コミュ症です。", year: 2021, seasons: [{ seasonNumber: 1, episodeCount: 12 }, { seasonNumber: 2, episodeCount: 24 }] },
+    });
+    const komi = await identifyScanFile({
+      file: {
+        fileId: "komi-1",
+        parentDirectoryId: "dir-komi-s2",
+        name: "[LoliHouse] Komi-san wa, Komyushou desu. S02E022 [WebRip 1080p].mkv",
+        path: "Anime/古见同学有交流障碍症 (2021) {tmdb-123876}/Season 02/[LoliHouse] Komi-san wa, Komyushou desu. S02E022 [WebRip 1080p].mkv",
+        sizeBytes: 300_000_000,
+        modifiedAt: null,
+        isDirectory: false,
+      },
+      parentDirectoryName: "Season 02",
+      ancestorDirectoryNames: ["Season 02", "古见同学有交流障碍症 (2021) {tmdb-123876}", "Anime"],
+      mediaKind: "tv",
+    }, { tmdb: komiTmdb });
+    expect(komi.status, komi.reason).toBe("confirmed");
+    expect(komi.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S02E22"]);
+
+    const mockSearch: MediaSearchProvider = { searchMedia: async () => [] };
+    const mockMeta = {
+      getTvSeason: vi.fn(async () => ({
+        season_number: 1,
+        episodes: [{ episode_number: 1, name: "真实的单集标题", air_date: "2024-01-01" }],
+      })),
+      getTvEpisodeGroups: vi.fn(async () => { throw new Error("404"); }),
+      getTvEpisodeGroupDetail: vi.fn(async () => null),
+    } as unknown as TmdbMetadataProvider;
+    const adapter = createTmdbIdentificationAdapter(mockSearch, mockMeta);
+    const season = await adapter.getSeason(1, 1);
+    expect(season[0]?.title).toBe("真实的单集标题");
+    expect(await adapter.getTvEpisodeGroups?.(1)).toEqual([]);
+    expect(await adapter.getTvEpisodeGroupDetail?.("bad-id")).toBeNull();
   });
 });
