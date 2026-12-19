@@ -43,6 +43,7 @@ export interface PendingConfirmationPage {
   items: PendingConfirmationItem[];
   counts: { pending: number; failed: number; ignored: number; total: number };
   latestTaskId: string | null;
+  reidentifying?: boolean;
   nextCursor: string | null;
   hasMore: boolean;
 }

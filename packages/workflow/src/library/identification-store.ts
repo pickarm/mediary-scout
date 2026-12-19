@@ -115,6 +115,7 @@ export interface PendingConfirmationPage {
   items: PendingConfirmationItem[];
   counts: { pending: number; failed: number; ignored: number; total: number };
   latestTaskId: string | null;
+  reidentifying: boolean;
   nextCursor: string | null;
   hasMore: boolean;
 }
@@ -514,7 +515,7 @@ export class PostgresIdentificationStore {
     const [cursorUpdatedAt, cursorFileId] = parseCompositeCursor(input.cursor);
     const statuses: readonly StoredIdentificationStatus[] = filter === "all" ? ["pending", "failed", "ignored"] : [filter];
 
-    const [countsResult, rowsResult, latestTaskResult] = await Promise.all([
+    const [countsResult, rowsResult, latestTaskResult, activeJobResult] = await Promise.all([
       this.pool.query<{ status: string; count: string }>(
         `WITH latest_per_file AS (
            SELECT DISTINCT ON (i.file_id)
@@ -524,6 +525,7 @@ export class PostgresIdentificationStore {
                ON t.account_id=i.account_id AND t.connected_storage_id=i.connected_storage_id AND t.task_id=i.task_id
             WHERE i.account_id=$1 AND i.connected_storage_id=$2
               AND t.config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+              AND t.status IN ('completed','partial')
             ORDER BY i.file_id, i.updated_at DESC, i.task_id DESC
          )
          SELECT status, count(*)::text AS count
@@ -591,6 +593,17 @@ export class PostgresIdentificationStore {
           ORDER BY updated_at DESC, task_id DESC LIMIT 1`,
         [scope.accountId, scope.connectedStorageId],
       ),
+      this.pool.query<{ active: number }>(
+        `SELECT 1 AS active FROM library_identification_jobs j
+           JOIN library_scan_tasks t
+             ON t.account_id=j.account_id AND t.connected_storage_id=j.connected_storage_id AND t.task_id=j.task_id
+          WHERE j.account_id=$1 AND j.connected_storage_id=$2
+            AND t.config_id NOT LIKE 'msg\\_%' ESCAPE '\\'
+            AND t.status IN ('completed','partial')
+            AND (j.status = 'pending' OR (j.status = 'running' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at > $3))
+          LIMIT 1`,
+        [scope.accountId, scope.connectedStorageId, new Date().toISOString()],
+      ),
     ]);
 
     const counts = { pending: 0, failed: 0, ignored: 0, total: 0 };
@@ -635,6 +648,7 @@ export class PostgresIdentificationStore {
       items,
       counts,
       latestTaskId: latestTaskResult.rows[0]?.task_id ?? null,
+      reidentifying: (activeJobResult.rowCount ?? 0) > 0,
       nextCursor: hasMore && last ? `${last.updatedAt}\u0000${last.fileId}` : null,
       hasMore,
     };
@@ -686,7 +700,8 @@ export class PostgresIdentificationStore {
           "INSERT INTO library_identification_jobs (account_id,connected_storage_id,task_id,status,after_file_id,attempts,last_error,created_at,updated_at) " +
           "VALUES ($1,$2,$3,'pending',NULL,0,NULL,$4,$4) " +
           "ON CONFLICT (account_id,connected_storage_id,task_id) DO UPDATE SET status='pending',lease_id=NULL,lease_expires_at=NULL,after_file_id=NULL,last_error=NULL,updated_at=EXCLUDED.updated_at " +
-          "WHERE library_identification_jobs.status IN ('completed','failed','cancelled','waiting','pending')",
+          "WHERE library_identification_jobs.status IN ('completed','failed','cancelled','waiting','pending') " +
+          "OR (library_identification_jobs.status = 'running' AND (library_identification_jobs.lease_expires_at IS NULL OR library_identification_jobs.lease_expires_at <= EXCLUDED.updated_at))",
           [scope.accountId, scope.connectedStorageId, taskId, now],
         );
       }

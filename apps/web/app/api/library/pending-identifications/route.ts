@@ -31,6 +31,7 @@ export async function GET(request: NextRequest): Promise<Response> {
       items: page.items,
       counts: page.counts,
       latestTaskId: page.latestTaskId,
+      reidentifying: page.reidentifying,
       nextCursor: encodeCursor(page.nextCursor),
       hasMore: page.hasMore,
     });

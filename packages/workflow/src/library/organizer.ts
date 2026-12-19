@@ -12,6 +12,11 @@ import {
   type NamingTemplateKind,
   type NamingValues,
 } from "./naming.js";
+import {
+  decideSameNameOverwrite,
+  isCompanionSubtitleName,
+  matchesVideoCompanionSubtitle,
+} from "./media-quality-policy.js";
 import { PostgresOrganizationStore, type OrganizationStore } from "./organization-store.js";
 
 export interface OrganizationScope { accountId: string; connectedStorageId: string; }
@@ -95,12 +100,26 @@ export interface OrganizationPlanInput {
   /** Required for deterministic plan retries. */
   now?: string;
 }
+export interface OrganizationStorageItem {
+  fileId: string;
+  parentId: string;
+  name: string;
+  isDirectory: boolean;
+  sizeBytes?: number | null;
+}
 export interface OrganizationStorage {
-  list(parentId: string): Promise<readonly { fileId: string; parentId: string; name: string; isDirectory: boolean }[]>;
-  read(fileId: string, knownParentIds: readonly string[]): Promise<{ fileId: string; parentId: string; name: string; isDirectory: boolean } | null>;
+  list(parentId: string): Promise<readonly OrganizationStorageItem[]>;
+  read(fileId: string, knownParentIds: readonly string[]): Promise<OrganizationStorageItem | null>;
   createDir(parentId: string, name: string): Promise<string>;
   rename(fileId: string, name: string): Promise<void>;
   move(fileId: string, parentId: string): Promise<void>;
+  deleteFile?(fileId: string, parentId: string): Promise<void>;
+}
+export interface FileReplacedEvent {
+  replacedFileId: string;
+  replacementFileId: string;
+  parentId: string;
+  targetName: string;
 }
 export interface OrganizerOptions {
   store: OrganizationStore;
@@ -113,6 +132,10 @@ export interface OrganizerOptions {
   sleep?: (milliseconds: number) => Promise<void>;
   /** 网盘写入后回读未收敛（目录列表最终一致性）时的有界退避，默认 300/600/1200/2000 ms。 */
   readbackRetryDelaysMs?: readonly number[];
+  /** 碰撞时批量查询目标已有文件整理前的历史名称/路径，用于识别 PT 站与特效字幕保护。 */
+  lookupFileOriginalNames?: (fileIds: readonly string[]) => Promise<ReadonlyMap<string, readonly string[]>>;
+  /** 大文件成功删除并替换同名旧文件后触发，用于清理旧文件在库中的索引与绑定。 */
+  onFileReplaced?: (event: FileReplacedEvent) => Promise<void>;
 }
 export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 5;
 const DEFAULT_READBACK_RETRY_DELAYS_MS: readonly number[] = [300, 600, 1_200, 2_000];
@@ -248,7 +271,16 @@ export class LibraryOrganizer {
           operation.targetParentId = target.parentId;
           const targetListing = await this.options.storage.list(target.parentId);
           const collision = targetListing.find((item) => item.name.toLocaleLowerCase("en-US") === operation.targetName.toLocaleLowerCase("en-US") && item.fileId !== operation.fileId);
-          if (collision) throw new OrganizationConflictError(`目标文件名已被其他provider ID占用：${operation.targetName}`);
+          if (collision) {
+            const handled = await this.handleSameNameCollision(operation, collision, target.parentId, targetListing);
+            if (handled.kind === "keep_existing") {
+              operation.status = "failed";
+              operation.error = handled.reason;
+              await this.persist(scope, taskId, operationKey, leaseId, operation);
+              processed += 1;
+              return;
+            }
+          }
           const result = await this.reconcileAndExecute(operation, target.parentId);
           if (result.parentId !== target.parentId || result.name !== operation.targetName) throw new OrganizationConflictError("回读位置或文件名与整理目标不符");
           operation.targetParentId = result.parentId;
@@ -378,10 +410,62 @@ export class LibraryOrganizer {
     throw new OrganizationConflictError(`创建目标目录“${name}”后回读未发现目录`);
   }
 
+  private async handleSameNameCollision(
+    operation: OrganizationOperation,
+    collision: OrganizationStorageItem,
+    targetParentId: string,
+    targetListing: readonly OrganizationStorageItem[],
+  ): Promise<{ kind: "overwritten" } | { kind: "keep_existing"; reason: string }> {
+    if (collision.isDirectory) {
+      throw new OrganizationConflictError(`目标文件名已被同名目录占用：${operation.targetName}`);
+    }
+    const incoming = await this.readInitialLocation(operation, targetParentId);
+    const historicalNames = (await this.options.lookupFileOriginalNames?.([collision.fileId]))?.get(collision.fileId) ?? [];
+    const existingNames = [...new Set([collision.name, ...historicalNames])];
+    const existingCompanionSubtitles = targetListing
+      .filter(
+        (item) =>
+          !item.isDirectory
+          && item.fileId !== collision.fileId
+          && matchesVideoCompanionSubtitle(collision.name, item.name),
+      )
+      .map((item) => item.name);
+    const decision = decideSameNameOverwrite({
+      existingNames,
+      ...(isCompanionSubtitleName(operation.targetName) ? {} : { existingCompanionSubtitles }),
+      existingSizeBytes: collision.sizeBytes ?? null,
+      incomingSizeBytes: incoming?.sizeBytes ?? null,
+      supportsDelete: typeof this.options.storage.deleteFile === "function",
+    });
+    if (decision.action === "keep_existing") {
+      return { kind: "keep_existing", reason: decision.reason };
+    }
+    if (decision.action === "conflict") {
+      throw new OrganizationConflictError(decision.reason);
+    }
+    await this.options.storage.deleteFile!(collision.fileId, targetParentId);
+    for (let attempt = 0; ; attempt += 1) {
+      const afterListing = await this.options.storage.list(targetParentId);
+      const stillThere = afterListing.some((item) => item.fileId === collision.fileId);
+      if (!stillThere) break;
+      if (attempt >= this.readbackRetryDelaysMs.length) {
+        throw new OrganizationConflictError(`覆盖前删除目标旧文件（${collision.name}）后回读仍存在，已中止覆盖`);
+      }
+      await this.sleep(this.readbackRetryDelaysMs[attempt]!);
+    }
+    await this.options.onFileReplaced?.({
+      replacedFileId: collision.fileId,
+      replacementFileId: operation.fileId,
+      parentId: targetParentId,
+      targetName: operation.targetName,
+    });
+    return { kind: "overwritten" };
+  }
+
   /** 写入后按文件 ID 回读直至收敛到目标位置与名称；回读异常（如过渡态重复 ID）与未收敛均在有界退避内重试。 */
-  private async readUntilTarget(operation: OrganizationOperation, targetParentId: string): Promise<{ fileId: string; parentId: string; name: string; isDirectory: boolean } | null> {
+  private async readUntilTarget(operation: OrganizationOperation, targetParentId: string): Promise<OrganizationStorageItem | null> {
     const known = unique([operation.originalParentId, targetParentId]);
-    let last: { fileId: string; parentId: string; name: string; isDirectory: boolean } | null = null;
+    let last: OrganizationStorageItem | null = null;
     let lastError: unknown;
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -399,7 +483,7 @@ export class LibraryOrganizer {
   }
 
   /** 写前初读仅对瞬态跨目录重复 ID 做有界退避等待收敛，不改变真实缺失或非重复报错行为。 */
-  private async readInitialLocation(operation: OrganizationOperation, targetParentId: string): Promise<{ fileId: string; parentId: string; name: string; isDirectory: boolean } | null> {
+  private async readInitialLocation(operation: OrganizationOperation, targetParentId: string): Promise<OrganizationStorageItem | null> {
     const known = unique([operation.originalParentId, targetParentId]);
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -706,13 +790,23 @@ function bounded(value: number, min: number, max: number): number { if (!Number.
 function scopeKey(scope: OrganizationScope, taskId: string, operationKey: string): string { return `${scope.accountId}\0${scope.connectedStorageId}\0${taskId}\0${operationKey}`; }
 function safeError(error: unknown): string { return error instanceof Error ? error.message.slice(0,1000) : "整理失败：未知错误"; }
 
-export function createGuangYaOrganizationStorage(client: Pick<GuangYaClient,"listFilesPage"|"createDir"|"renameFile"|"moveFiles">): OrganizationStorage {
+export function createGuangYaOrganizationStorage(
+  client: Pick<GuangYaClient, "listFilesPage" | "createDir" | "renameFile" | "moveFiles"> & {
+    deleteFiles?: (fileIds: string[]) => Promise<void>;
+  },
+): OrganizationStorage {
   const list = async (parentId: string) => {
-    const byId = new Map<string, { fileId:string; parentId:string; name:string; isDirectory:boolean }>();
+    const byId = new Map<string, OrganizationStorageItem>();
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const response = await client.listFilesPage(parentId,page,PAGE_SIZE);
       for (const item of response.items) {
-        byId.set(item.fileId, { fileId:item.fileId,parentId:item.parentId,name:item.fileName,isDirectory:item.resType === 2 });
+        byId.set(item.fileId, {
+          fileId: item.fileId,
+          parentId: item.parentId,
+          name: item.fileName,
+          isDirectory: item.resType === 2,
+          sizeBytes: Number.isFinite(item.fileSize) ? item.fileSize : null,
+        });
       }
       if (!response.hasMore) return [...byId.values()];
     }
@@ -721,7 +815,7 @@ export function createGuangYaOrganizationStorage(client: Pick<GuangYaClient,"lis
   return {
     list,
     async read(fileId, knownParentIds) {
-      const matches: { fileId:string; parentId:string; name:string; isDirectory:boolean }[] = [];
+      const matches: OrganizationStorageItem[] = [];
       for (const parentId of unique([...knownParentIds])) matches.push(...(await list(parentId)).filter((item) => item.fileId === fileId && item.parentId === parentId));
       if (matches.length > 1) throw new OrganizationConflictError("按已知父目录回读到重复fileID，无法确定实际位置");
       return matches[0] ?? null;
@@ -729,6 +823,7 @@ export function createGuangYaOrganizationStorage(client: Pick<GuangYaClient,"lis
     createDir: (parentId,name) => client.createDir(parentId,name),
     rename: (fileId,name) => client.renameFile(fileId,name),
     move: (fileId,parentId) => client.moveFiles([fileId],parentId),
+    ...(client.deleteFiles ? { deleteFile: (fileId) => client.deleteFiles!([fileId]) } : {}),
   };
 }
 

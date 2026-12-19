@@ -35,7 +35,7 @@ type PickedRoot = LibraryScanRoot & { selectionToken?: string };
 type ExtraSourceRoot = PickedRoot & { checked: boolean };
 type PickerKind = "extra" | "movie" | "tv";
 type SelectionChange = { storageId: string | null; configId: string | null; taskId: string | null; dirty: boolean };
-export type LibraryWorkspaceTab = "organize" | "confirm" | "missing";
+export type LibraryWorkspaceTab = "organize" | "confirm" | "missing" | "duplicates";
 const TEMPLATE_KINDS = ["movieDirectory", "movieFile", "tvDirectory", "seasonDirectory", "episodeFile"] as const;
 const CONCURRENCY_OPTIONS = Array.from(
   { length: MAX_ORGANIZE_CONCURRENCY - MIN_ORGANIZE_CONCURRENCY + 1 },

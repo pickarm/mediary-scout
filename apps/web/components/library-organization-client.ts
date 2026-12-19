@@ -366,3 +366,85 @@ export async function reorganizeDriftedFiles(
     }),
   });
 }
+
+export interface QualityDuplicateSubtitleView {
+  fileId: string;
+  parentDirectoryId: string;
+  name: string;
+  sizeBytes: number | null;
+}
+
+export interface QualityDuplicateFileView {
+  fileId: string;
+  parentDirectoryId: string;
+  name: string;
+  path: string;
+  sizeBytes: number | null;
+  resolution: string;
+  resolutionRank: number;
+  protected: boolean;
+  isPt: boolean;
+  hasSpecialSubtitle: boolean;
+  protectionReasons: string[];
+  companionSubtitles: QualityDuplicateSubtitleView[];
+}
+
+export interface QualityDuplicateGroupView {
+  groupKey: string;
+  mediaTitleId: string;
+  trackedSeasonId: string;
+  mediaType: "movie" | "tv" | "anime";
+  tmdbId: number;
+  title: string;
+  year: number | null;
+  seasonNumber: number | null;
+  episodeCode: string | null;
+  bestResolution: string;
+  bestResolutionRank: number;
+  bestFiles: QualityDuplicateFileView[];
+  redundantFiles: QualityDuplicateFileView[];
+}
+
+export interface QualityDuplicateReportView {
+  groups: QualityDuplicateGroupView[];
+  summary: {
+    groupCount: number;
+    redundantFileCount: number;
+    protectedFileCount: number;
+    reclaimableBytes: number;
+  };
+}
+
+export interface DeleteQualityDuplicatesResponse {
+  deletedFileIds: string[];
+  deletedSubtitleIds: string[];
+  failed: Array<{ fileId: string; reason: string }>;
+  reclaimedBytes: number;
+}
+
+export async function loadQualityDuplicates(
+  storageId: string,
+  signal?: AbortSignal,
+): Promise<QualityDuplicateReportView> {
+  return requestJson<QualityDuplicateReportView>(
+    `/api/library/quality-duplicates?storageId=${encodeURIComponent(storageId)}`,
+    signal ? { signal } : {},
+  );
+}
+
+export async function deleteQualityDuplicates(
+  storageId: string,
+  input: { fileIds: readonly string[]; includeCompanionSubtitles: boolean },
+  signal?: AbortSignal,
+): Promise<DeleteQualityDuplicatesResponse> {
+  return requestJson<DeleteQualityDuplicatesResponse>("/api/library/quality-duplicates", {
+    method: "POST",
+    ...(signal ? { signal } : {}),
+    body: JSON.stringify({
+      storageId,
+      action: "delete",
+      fileIds: input.fileIds,
+      includeCompanionSubtitles: input.includeCompanionSubtitles,
+    }),
+  });
+}

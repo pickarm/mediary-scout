@@ -66,8 +66,9 @@ class MemoryStore implements OrganizationStore {
 }
 
 class MemoryStorage implements OrganizationStorage {
-  items = new Map<string,{fileId:string;parentId:string;name:string;isDirectory:boolean}>();
+  items = new Map<string,{fileId:string;parentId:string;name:string;isDirectory:boolean;sizeBytes?:number|null}>();
   dirSequence = 0;
+  deletedIds: string[] = [];
   moveEffect: "success"|"timeout-after-success"|"timeout-before-success"|"lie" = "success";
   renameEffect: "success"|"lie" = "success";
   async list(parentId:string) { return [...this.items.values()].filter((item) => item.parentId === parentId).map((item) => ({...item})); }
@@ -78,6 +79,13 @@ class MemoryStorage implements OrganizationStorage {
     if (this.moveEffect === "timeout-before-success") throw new Error("timeout");
     if (this.moveEffect !== "lie") { const item = this.items.get(fileId)!; this.items.set(fileId,{...item,parentId}); }
     if (this.moveEffect === "timeout-after-success") throw new Error("timeout");
+  }
+  async deleteFile(fileId: string, parentId: string) {
+    const existing = this.items.get(fileId);
+    if (existing && existing.parentId === parentId) {
+      this.items.delete(fileId);
+      this.deletedIds.push(fileId);
+    }
   }
 }
 
@@ -473,5 +481,77 @@ describe("safe library organizer", () => {
     expect(result.plan.status).toBe("completed");
     expect(result.plan.operations[0]?.status).toBe("verified");
     expect(sleeps).toEqual([10, 20]);
+  });
+
+  it("overwrites a smaller unprotected existing file when the incoming file is larger", async () => {
+    const store = new MemoryStore();
+    const storage = new MemoryStorage();
+    storage.items.set("dir-movie", { fileId: "dir-movie", parentId: "target", name: "Film (2024)", isDirectory: true });
+    storage.items.set("old-small", { fileId: "old-small", parentId: "dir-movie", name: "Film (2024).mkv", isDirectory: false, sizeBytes: 500_000_000 });
+    storage.items.set("new-large", { fileId: "new-large", parentId: "src", name: "raw.mkv", isDirectory: false, sizeBytes: 1_500_000_000 });
+    const replaced: Array<{ replacedFileId: string; replacementFileId: string }> = [];
+    const organizer = new LibraryOrganizer({
+      store,
+      storage,
+      sleep: async () => undefined,
+      readbackRetryDelaysMs: [1],
+      onFileReplaced: async (event) => { replaced.push(event); },
+      idFactory: () => "op-overwrite",
+    });
+    await organizer.plan({ ...input([confirmed("new-large", "src", "raw.mkv")]), templates: { movieDirectory: "{title} ({year})", movieFile: "{title} ({year}){ext}" } });
+    const result = await organizer.execute(scope, "task", "organize-1");
+    expect(result.plan.status).toBe("completed");
+    expect(storage.deletedIds).toEqual(["old-small"]);
+    expect(storage.items.get("new-large")?.parentId).toBe("dir-movie");
+    expect(replaced).toEqual([expect.objectContaining({ replacedFileId: "old-small", replacementFileId: "new-large" })]);
+  });
+
+  it("protects an existing PT release from overwrite without tripping the circuit breaker", async () => {
+    const store = new MemoryStore();
+    const storage = new MemoryStorage();
+    storage.items.set("dir-movie", { fileId: "dir-movie", parentId: "target", name: "Film (2024)", isDirectory: true });
+    storage.items.set("old-pt", { fileId: "old-pt", parentId: "dir-movie", name: "Film (2024).mkv", isDirectory: false, sizeBytes: 500_000_000 });
+    storage.items.set("new-large", { fileId: "new-large", parentId: "src", name: "raw.mkv", isDirectory: false, sizeBytes: 2_000_000_000 });
+    const organizer = new LibraryOrganizer({
+      store,
+      storage,
+      lookupFileOriginalNames: async () => new Map([["old-pt", ["[DBD-Raws][Film][1080P][BDRip].mkv"]]]),
+      idFactory: () => "op-pt-protect",
+    });
+    await organizer.plan({ ...input([confirmed("new-large", "src", "raw.mkv")]), templates: { movieDirectory: "{title} ({year})", movieFile: "{title} ({year}){ext}" } });
+    const result = await organizer.execute(scope, "task", "organize-1", { maxConsecutiveFailures: 1 });
+    expect(result.circuitBreaker).toBeUndefined();
+    expect(storage.deletedIds).toEqual([]);
+    expect(result.plan.operations[0]?.status).toBe("failed");
+    expect(result.plan.operations[0]?.error).toContain("PT来源");
+  });
+
+  it("protects an existing file with special effects subtitles (.ass) from overwrite", async () => {
+    const store = new MemoryStore();
+    const storage = new MemoryStorage();
+    storage.items.set("dir-movie", { fileId: "dir-movie", parentId: "target", name: "Film (2024)", isDirectory: true });
+    storage.items.set("old-subbed", { fileId: "old-subbed", parentId: "dir-movie", name: "Film (2024).mkv", isDirectory: false, sizeBytes: 500_000_000 });
+    storage.items.set("old-ass", { fileId: "old-ass", parentId: "dir-movie", name: "Film (2024).zh.ass", isDirectory: false, sizeBytes: 120_000 });
+    storage.items.set("new-large", { fileId: "new-large", parentId: "src", name: "raw.mkv", isDirectory: false, sizeBytes: 2_000_000_000 });
+    const organizer = new LibraryOrganizer({ store, storage, idFactory: () => "op-ass-protect" });
+    await organizer.plan({ ...input([confirmed("new-large", "src", "raw.mkv")]), templates: { movieDirectory: "{title} ({year})", movieFile: "{title} ({year}){ext}" } });
+    const result = await organizer.execute(scope, "task", "organize-1", { maxConsecutiveFailures: 1 });
+    expect(result.circuitBreaker).toBeUndefined();
+    expect(storage.deletedIds).toEqual([]);
+    expect(result.plan.operations[0]?.error).toContain("特效字幕");
+  });
+
+  it("keeps the existing file when its size is greater than or equal to the incoming file", async () => {
+    const store = new MemoryStore();
+    const storage = new MemoryStorage();
+    storage.items.set("dir-movie", { fileId: "dir-movie", parentId: "target", name: "Film (2024)", isDirectory: true });
+    storage.items.set("old-big", { fileId: "old-big", parentId: "dir-movie", name: "Film (2024).mkv", isDirectory: false, sizeBytes: 1_500_000_000 });
+    storage.items.set("new-small", { fileId: "new-small", parentId: "src", name: "raw.mkv", isDirectory: false, sizeBytes: 1_000_000_000 });
+    const organizer = new LibraryOrganizer({ store, storage, idFactory: () => "op-keep-big" });
+    await organizer.plan({ ...input([confirmed("new-small", "src", "raw.mkv")]), templates: { movieDirectory: "{title} ({year})", movieFile: "{title} ({year}){ext}" } });
+    const result = await organizer.execute(scope, "task", "organize-1", { maxConsecutiveFailures: 1 });
+    expect(result.circuitBreaker).toBeUndefined();
+    expect(storage.deletedIds).toEqual([]);
+    expect(result.plan.operations[0]?.error).toContain("已保留现有版本");
   });
 });

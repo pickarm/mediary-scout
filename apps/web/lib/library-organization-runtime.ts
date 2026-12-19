@@ -86,7 +86,12 @@ export class OrganizationRuntimeService {
       if (this.primeSourceAncestors) {
         await this.primeAncestorDirectories(taskId, existing, storage);
       }
-      const organizer = new LibraryOrganizer({ store: this.store, storage });
+      const organizer = new LibraryOrganizer({
+        store: this.store,
+        storage,
+        lookupFileOriginalNames: (fileIds) => this.lookupFileHistoricalNames(fileIds),
+        onFileReplaced: (event) => this.cleanupReplacedFile(event.replacedFileId),
+      });
       const concurrency = await this.store.getTaskOrganizeConcurrency(this.scope, taskId);
       const execution = await organizer.execute(this.scope, taskId, operationKey, {
         maxOperations: MAX_EXECUTE_OPERATIONS,
@@ -310,6 +315,83 @@ export class OrganizationRuntimeService {
     }
   }
 
+  private async lookupFileHistoricalNames(fileIds: readonly string[]): Promise<ReadonlyMap<string, readonly string[]>> {
+    const result = new Map<string, string[]>();
+    const uniqueIds = [...new Set(fileIds.filter(Boolean))];
+    if (uniqueIds.length === 0) return result;
+    const append = (fileId: string, value: string | null | undefined) => {
+      if (!value || !value.trim()) return;
+      const list = result.get(fileId) ?? [];
+      if (!list.includes(value)) list.push(value);
+      result.set(fileId, list);
+    };
+    const [scanRows, opRows, idxRows] = await Promise.all([
+      this.pool
+        .query<{ file_id: string; name: string; path: string }>(
+          `SELECT file_id, name, path FROM library_scan_files
+            WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=ANY($3::text[])`,
+          [this.scope.accountId, this.scope.connectedStorageId, uniqueIds],
+        )
+        .catch(() => ({ rows: [] as Array<{ file_id: string; name: string; path: string }> })),
+      this.pool
+        .query<{ file_id: string; original_name: string }>(
+          `SELECT file_id, original_name FROM library_organization_operations
+            WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=ANY($3::text[])`,
+          [this.scope.accountId, this.scope.connectedStorageId, uniqueIds],
+        )
+        .catch(() => ({ rows: [] as Array<{ file_id: string; original_name: string }> })),
+      this.pool
+        .query<{ file_id: string; organized_name: string; organized_relative_path: string }>(
+          `SELECT file_id, organized_name, organized_relative_path FROM library_organized_index
+            WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=ANY($3::text[])`,
+          [this.scope.accountId, this.scope.connectedStorageId, uniqueIds],
+        )
+        .catch(() => ({ rows: [] as Array<{ file_id: string; organized_name: string; organized_relative_path: string }> })),
+    ]);
+    for (const row of scanRows.rows) {
+      append(row.file_id, row.name);
+      append(row.file_id, row.path);
+    }
+    for (const row of opRows.rows) {
+      append(row.file_id, row.original_name);
+    }
+    for (const row of idxRows.rows) {
+      append(row.file_id, row.organized_name);
+      append(row.file_id, row.organized_relative_path);
+    }
+    return result;
+  }
+
+  private async cleanupReplacedFile(replacedFileId: string): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "DELETE FROM library_file_bindings WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=$3",
+        [this.scope.accountId, this.scope.connectedStorageId, replacedFileId],
+      );
+      const hasIndex = await client.query<{ exists: boolean }>(
+        "SELECT to_regclass('public.library_organized_index') IS NOT NULL AS exists",
+      );
+      if (hasIndex.rows[0]?.exists) {
+        await client.query(
+          "DELETE FROM library_organized_index WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=$3",
+          [this.scope.accountId, this.scope.connectedStorageId, replacedFileId],
+        );
+      }
+      await client.query(
+        "DELETE FROM library_scan_files WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=$3",
+        [this.scope.accountId, this.scope.connectedStorageId, replacedFileId],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   private async withWriteFence<T>(run: () => Promise<T>): Promise<T> {
     if (!this.accountKey || !this.coordinator) return run();
     return this.coordinator.run([this.accountKey], async () => {
@@ -387,6 +469,14 @@ function checkedGuangYaStorage(storage: OrganizationStorage, beforeWrite: () => 
       await beforeWrite();
       await storage.move(fileId, parentId);
     },
+    ...(storage.deleteFile
+      ? {
+          async deleteFile(fileId: string, parentId: string) {
+            await beforeWrite();
+            await storage.deleteFile!(fileId, parentId);
+          },
+        }
+      : {}),
   };
 }
 

@@ -10,6 +10,7 @@ interface OrganizationItem {
   parentId: string;
   name: string;
   isDirectory: boolean;
+  sizeBytes: number | null;
 }
 
 export function createStorageDirectoryReader(executor: StorageExecutor): DirectoryReader {
@@ -63,6 +64,7 @@ export function createStorageOrganizationStorage(executor: StorageExecutor): Org
           parentId: item.parentId,
           name: item.name,
           isDirectory: item.isDirectory,
+          sizeBytes: item.sizeBytes,
         };
         byId.set(mapped.fileId, mapped);
         cache(mapped);
@@ -103,6 +105,16 @@ export function createStorageOrganizationStorage(executor: StorageExecutor): Org
       });
       if (!result.moved.includes(fileId)) throw new Error("移动返回结果未包含请求的provider ID");
       knownParents.set(fileId, new Set([parentId]));
+    },
+    async deleteFile(fileId, parentId) {
+      const result = await executor.deleteFiles({
+        directoryId: parentId,
+        fileIds: [fileId],
+      });
+      if (!result.deleted.includes(fileId)) {
+        throw new Error("删除旧文件返回结果未包含请求的provider ID");
+      }
+      knownParents.delete(fileId);
     },
   };
 }

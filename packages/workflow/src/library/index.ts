@@ -19,3 +19,5 @@ export * from "./auto-organization-store.js";
 export * from "./acquisition-bindings.js";
 export * from "./acquisition-naming.js";
 export * from "./storage-adapter.js";
+export * from "./media-quality-policy.js";
+export * from "./duplicate-quality-detector.js";

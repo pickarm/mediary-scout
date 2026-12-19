@@ -129,7 +129,9 @@ export function LibraryPendingConfirmations({
 
   const handleAiRetry = async () => {
     if (!storageId || frozen || retryingAi) return;
+    const scopeGen = generation.current;
     const signal = controllerRef.current?.signal;
+    const baselineTotal = page?.counts.total ?? 0;
     setRetryingAi(true);
     setError(null);
     setNotice(null);
@@ -137,13 +139,51 @@ export function LibraryPendingConfirmations({
       const result = await retryPendingConfirmationsWithAi(storageId, undefined, signal);
       if (result.resetFiles === 0) {
         setNotice("当前没有可重新提交 AI 识别的待确认或失败文件。");
-      } else {
-        setNotice(`已将 ${result.resetFiles} 个文件重新交由规则与 AI 识别，稍后自动刷新结果…`);
-        if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = window.setTimeout(() => {
-          void loadFirst(storageId, filter);
-        }, 3_000);
+        return;
       }
+      setNotice(`已提交 ${result.resetFiles} 个文件交由规则与 AI 重新识别，正在后台处理并自动刷新…`);
+      if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
+
+      let attempts = 0;
+      let sawActive = false;
+      const poll = async () => {
+        if (generation.current !== scopeGen || signal?.aborted) return;
+        attempts += 1;
+        try {
+          const next = await loadPendingConfirmations(storageId, { limit: 30, status: filter }, signal);
+          if (generation.current !== scopeGen || signal?.aborted) return;
+          setPage(next);
+          onCountsChange?.(next.counts.total);
+          sawActive = sawActive || Boolean(next.reidentifying);
+          if (next.reidentifying) {
+            if (attempts >= 120) {
+              setNotice(`后台重新识别仍在进行（共提交 ${result.resetFiles} 个文件，当前已回流待确认 ${next.counts.total} 个），请稍后点击「刷新」查看最新结果。`);
+              return;
+            }
+            setNotice(`正在后台重新识别（共提交 ${result.resetFiles} 个文件，当前已回流待确认 ${next.counts.total} 个）…`);
+          } else if (sawActive || attempts >= 2) {
+            const resolved = Math.max(0, baselineTotal - next.counts.total);
+            if (resolved > 0) {
+              setNotice(`重新识别已完成：共自动处理 ${resolved} 个文件，剩余 ${next.counts.total} 个待手动确认。`);
+              onConfirmed?.();
+            } else {
+              setNotice(`重新识别已完成：剩余 ${next.counts.total} 个文件仍存在季集或年份歧义，需手动核对。`);
+            }
+            return;
+          } else {
+            setNotice(`已提交 ${result.resetFiles} 个文件重新识别，正在等待后台结果…`);
+          }
+        } catch {
+          if (attempts >= 120) return;
+        }
+        pollTimerRef.current = window.setTimeout(() => {
+          void poll();
+        }, 3_000);
+      };
+
+      pollTimerRef.current = window.setTimeout(() => {
+        void poll();
+      }, 3_000);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "提交 AI 重新识别失败。");
     } finally {
@@ -171,10 +211,10 @@ export function LibraryPendingConfirmations({
               type="button"
               data-testid="btn-ai-reidentify"
               onClick={() => void handleAiRetry()}
-              disabled={frozen || retryingAi || loading || (page?.counts.total ?? 0) === 0}
+              disabled={frozen || retryingAi || loading || Boolean(page?.reidentifying) || (page?.counts.total ?? 0) === 0}
             >
               <Sparkles size={14} />
-              {retryingAi ? "提交中…" : "让 AI 重新识别"}
+              {retryingAi ? "提交中…" : page?.reidentifying ? "后台识别中…" : "让 AI 重新识别"}
             </button>
             <button
               className="secondary-button"
@@ -218,9 +258,11 @@ export function LibraryPendingConfirmations({
             </div>
           )}
 
-          {notice && (
+          {notice ? (
             <p className={styles.notice} role="status">{notice}</p>
-          )}
+          ) : page?.reidentifying ? (
+            <p className={styles.notice} role="status">后台正在识别扫描文件，完成后可点击「刷新」查看最新待确认数量。</p>
+          ) : null}
 
           {loading && !page ? (
             <div className={styles.loading}>
