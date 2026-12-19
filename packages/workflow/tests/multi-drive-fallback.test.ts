@@ -742,4 +742,57 @@ describe("多盘 1→N 全局试错、验货回退与跨盘补齐", () => {
     const auditAfter = sandbox.auditTrail().filter((e) => e.type === "candidate_fallback").length;
     expect(auditAfter).toBe(auditBefore);
   });
+
+  it("transferUntilLanded 失败但落盘遇 unverified_lag 时记失败并立即中断；transferCandidate 清理垃圾后同步过滤返回值", async () => {
+    const sim = new Storage115Simulator({
+      packs: {
+        junk_cand: { files: [{ path: "垃圾.txt", sizeBytes: 128 }] },
+      },
+      linkKinds: { lag_failed: "share", next_cand: "share", junk_cand: "share" },
+    });
+    let nextCalled = false;
+    const stagingDir = await sim.createDirectory({ name: "staging", parentId: "root" });
+    const movieDir = stagingDir;
+    const storage = wrapCustomTransfer(sim, {
+      lag_failed: async () => ({
+        status: "failed",
+        materializedFileIds: ["delayed-real-id"],
+        providerMessage: "quark async lag",
+      }),
+      next_cand: async () => {
+        nextCalled = true;
+        return { status: "succeeded", materializedFileIds: [] };
+      },
+    });
+    const sandbox = new TaskSandbox({
+      provider: new FakeResourceProviderV2({
+        results: {
+          movie: [
+            { id: "lag_failed", title: "滞后候选" },
+            { id: "next_cand", title: "下一顺位" },
+            { id: "junk_cand", title: "垃圾候选" },
+          ],
+        },
+      }),
+      storage,
+      stagingDirectoryId: stagingDir,
+      targetMovieDirectoryId: movieDir,
+      need: ["MOVIE"],
+    });
+    const snapId = (await sandbox.searchResources("movie")).snapshot!.id;
+
+    const lagRes = await sandbox.transferUntilLanded({ candidateIds: ["lag_failed", "next_cand"] });
+    expect(lagRes.transferredCandidateId).toBeNull();
+    expect(nextCalled).toBe(false);
+    expect(lagRes.attempts).toHaveLength(1);
+    expect(lagRes.attempts[0]).toMatchObject({ candidateId: "lag_failed", status: "failed" });
+    expect(lagRes.attempts[0]?.providerMessage).toContain("回读滞后");
+    expect(
+      sandbox.auditTrail().some((e) => e.type === "candidate_attempt_failed" && e.message.includes("回读滞后")),
+    ).toBe(true);
+
+    const junkRes = await sandbox.transferCandidate({ snapshotId: snapId, candidateId: "junk_cand" });
+    expect(junkRes.landingWarning).toContain("未检测到有效正片视频");
+    expect(junkRes.staging).toEqual([]);
+  });
 });

@@ -15,6 +15,7 @@ import {
   DEFAULT_CPU_BACKPRESSURE_PERCENT,
   createCgroupCpuTotalsReader,
   createCpuUsageSampler,
+  createDefaultCpuTotalsReader,
   defaultRuntime,
   drainQueueOnce,
   resolveCpuBackpressureThreshold,
@@ -899,5 +900,42 @@ describe("CPU backpressure buffer before claiming queued runs", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("resets CPU sampler baseline and skips a beat when default reader switches between cgroup and os.cpus()", () => {
+    let clock = 0;
+    let useCgroup = true;
+    let cgroupStep = 0;
+    let osStep = 0;
+    const cgroupSeq = [
+      { idle: 0, total: 1_000_000 },
+      { idle: 200_000, total: 2_000_000 }, // 80%
+      { idle: 0, total: 500_000 },
+    ];
+    const osSeq = [
+      { idle: 900_000_000, total: 1_000_000_000 },
+      { idle: 900_000_500, total: 1_000_001_000 }, // 50%
+    ];
+    const reader = createDefaultCpuTotalsReader(() => clock, {
+      readCgroup: () => (useCgroup ? (cgroupSeq[cgroupStep++] ?? null) : null),
+      readOs: () => osSeq[osStep++] ?? null,
+    });
+    const sampler = createCpuUsageSampler({ readTotals: reader, now: () => clock, minWindowMs: 100 });
+
+    expect(sampler.sample()).toBeNull();
+    clock = 200;
+    expect(sampler.sample()).toBeCloseTo(80, 3);
+
+    // cgroup 瞬时失败切至 os.cpus()：重置基线放行一拍，绝不跨量纲相减
+    useCgroup = false;
+    clock = 400;
+    expect(sampler.sample()).toBeNull();
+    clock = 600;
+    expect(sampler.sample()).toBeCloseTo(50, 3);
+
+    // cgroup 恢复切回 cgroup：再次重置基线放行一拍
+    useCgroup = true;
+    clock = 800;
+    expect(sampler.sample()).toBeNull();
   });
 });

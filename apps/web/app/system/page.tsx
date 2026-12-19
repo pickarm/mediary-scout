@@ -14,6 +14,7 @@ import { getSystemErrorMeta, SYSTEM_ERRORS_LAST_SEEN_KEY } from "../../lib/syste
 import {
   getWorkflowRepository,
   hasLoginPassword,
+  isMultiUserEnabled,
   resolveGlobalWorkspace,
   UNAUTHENTICATED_ACCOUNT_ID,
 } from "../../lib/workflow-runtime";
@@ -51,7 +52,7 @@ async function SystemSurface({
   searchParams: Promise<{ w?: string; tab?: string }>;
 }) {
   await connection();
-  if (!isDemoMode() && process.env.MEDIA_TRACK_DESKTOP !== "1") {
+  if (!isDemoMode() && !isMultiUserEnabled() && process.env.MEDIA_TRACK_DESKTOP !== "1") {
     if ((await hasLoginPassword()) !== true) {
       redirect("/login");
     }

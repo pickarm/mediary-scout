@@ -159,6 +159,7 @@ export function buildSandboxToolSet(
             options.drives,
             options.primaryStorageId,
             options.hasSelectionPreference === true,
+            options.movie ? "movie" : "tv",
           ),
         }),
     },

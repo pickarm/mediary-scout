@@ -482,10 +482,11 @@ export function readSkillSection(
   drives?: readonly PromptDriveSummary[],
   primaryStorageId?: string | null,
   hasSelectionPreference = false,
+  agentKind?: "movie" | "tv",
 ): string {
   const multiBlock =
     drives && drives.length > 1
-      ? buildMultiDriveAllocationBlock(drives, primaryStorageId, hasSelectionPreference)
+      ? buildMultiDriveAllocationBlock(drives, primaryStorageId, hasSelectionPreference, agentKind)
       : "";
   if (section === "dead-links-black-box") {
     if (drives && drives.length > 1) {

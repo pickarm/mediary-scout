@@ -1199,8 +1199,8 @@ export class TaskSandbox {
   private async cleanupJunkMaterializedFiles(
     fileIds: readonly string[],
     stagingSnapshot: readonly SimTreeFile[],
-  ): Promise<void> {
-    if (!this.storage || !this.stagingDirectoryId || fileIds.length === 0) return;
+  ): Promise<string[]> {
+    if (!this.storage || !this.stagingDirectoryId || fileIds.length === 0) return [];
     const requested = new Set(fileIds);
     const removable = stagingSnapshot
       .filter(
@@ -1210,13 +1210,14 @@ export class TaskSandbox {
           (!file.isVideo || file.sizeBytes <= 0),
       )
       .map((file) => file.id);
-    if (removable.length === 0) return;
+    if (removable.length === 0) return [];
     try {
       await this.storage.deleteFiles({
         directoryId: this.stagingDirectoryId,
         fileIds: removable,
       });
       this.markThrown(removable);
+      return removable;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       this.auditEvents.push({
@@ -1224,6 +1225,7 @@ export class TaskSandbox {
         message: `清理已证实无效残留文件失败（不阻断回退）：${reason}`,
         data: { fileIds: removable, error: reason },
       });
+      return [];
     }
   }
 
@@ -1313,7 +1315,7 @@ export class TaskSandbox {
       throw error;
     }
     const multiDrive = this.isMultiDriveMode();
-    const staging = await this.listTreeOf(this.stagingDirectoryId);
+    let staging = await this.listTreeOf(this.stagingDirectoryId);
     // A systemic block ONLY when nothing actually landed — a provider can mark an
     // attempt failed yet materialize files (e.g. quark); the truth is the landing
     // point (staging / materializedFileIds), not the status flag.
@@ -1373,7 +1375,11 @@ export class TaskSandbox {
         // 防止击穿替换任务的 SANDBOX_REPLACEMENT_NOT_LANDED 防伪门禁。
         this.releaseLink(input.candidateId);
         if (check.status === "junk") {
-          await this.cleanupJunkMaterializedFiles(check.confirmedJunkIds, staging);
+          const removedIds = await this.cleanupJunkMaterializedFiles(check.confirmedJunkIds, staging);
+          if (removedIds.length > 0) {
+            const removedSet = new Set(removedIds);
+            staging = staging.filter((file) => !removedSet.has(file.id));
+          }
           landingWarning =
             "本次落盘验货未检测到有效正片视频（可能为空文件夹、仅含压缩包/图片或 0 字节文件）。请立即顺延尝试下一顺位候选（包括切换其他可用网盘），并清理残留。";
         } else if (check.status === "unverified_lag") {
@@ -1626,11 +1632,6 @@ export class TaskSandbox {
         };
       }
 
-      attempts.push({
-        candidateId,
-        status: attempt.status,
-        ...(attempt.providerMessage ? { providerMessage: attempt.providerMessage } : {}),
-      });
       // Failed-but-landed (quark) counts only if landing verification confirms valid video.
       if (attempt.materializedFileIds.length > 0) {
         const stagingAfter = await this.listTreeOf(this.stagingDirectoryId);
@@ -1643,11 +1644,25 @@ export class TaskSandbox {
           this.releaseLink(candidateId);
           if (check.status === "junk") {
             await this.cleanupJunkMaterializedFiles(check.confirmedJunkIds, stagingAfter);
+          } else if (check.status === "unverified_lag") {
+            const lagReason =
+              "回读滞后：暂未在目录中看到本次新落盘文件，已暂停继续尝试以免误删或重复落盘，请先调用 inspectStaging 核实。";
+            const detail = attempt.providerMessage?.trim()
+              ? `${lagReason}（原提示：${attempt.providerMessage.trim()}）`
+              : lagReason;
+            recordAttemptFailure(candidateId, driveInfo?.label, detail);
+            break;
           }
         }
       } else {
         this.releaseLink(candidateId);
       }
+
+      attempts.push({
+        candidateId,
+        status: attempt.status,
+        ...(attempt.providerMessage ? { providerMessage: attempt.providerMessage } : {}),
+      });
 
       // Layer-1: stop on systemic block in single-drive mode (or when no alternative
       // unblocked drive remains globally). In multi-drive mode, only whole-drive hard

@@ -1001,7 +1001,7 @@ describe("library identification", () => {
       expect(res13.status).toBe("pending");
       expect(res13.existingMediaFiles).toEqual([]);
 
-      // 即使目录名是中文，TMDB originalTitle 命中数字片名也禁用 leadingSpaceEps
+      // 即使目录名是中文，TMDB originalTitle 命中数字片名也禁用 leadingSpaceEps，且回滚时清理伪 episode_code 证据
       const res13Cn = await identifyScanFile({
         file: facts("13 Reasons Why.mkv", "Season 1"),
         parentDirectoryName: "Season 1",
@@ -1009,6 +1009,7 @@ describe("library identification", () => {
         mediaKind: "tv",
       }, { tmdb: tmdbReasons });
       expect(res13Cn.status).toBe("pending");
+      expect(res13Cn.evidence.filter((e) => e.kind === "episode_code" || e.kind === "special")).toEqual([]);
 
       // ^0\d 不能绕过 start > 200 上限
       const longShow: IdentityCandidate = { tmdbId: 66799, mediaType: "tv", title: "长番", originalTitle: "Long Show", year: 2010, reason: "TMDB" };
@@ -1161,6 +1162,58 @@ describe("library identification", () => {
       // Season 0 未列在 details.seasons 但 getSeason 有资料时允许手动确认
       await fakeService.confirmFile({ scope, taskId: "t1", fileId: "f1", tmdbId: 42009, mediaType: "tv", seasonNumber: 0, episodeNumbers: [1] });
       expect(capturedEpisodes.find((e) => e.episodeCode === "S00E01")).toBeDefined();
+    });
+
+    it("supports v2 episode suffixes, ignores resolution/spec after 第N季, and rejects plain Error containing 404 in isTmdbNotFound", async () => {
+      const show: IdentityCandidate = { tmdbId: 90400, mediaType: "anime", title: "测试番剧", originalTitle: "Test Anime", year: 2024, reason: "TMDB" };
+      const tmdbV2: IdentificationTmdbPort = {
+        search: vi.fn(async () => [show]),
+        getTitle: vi.fn(async () => detail(show, { genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 1, episodeCount: 12 }, { seasonNumber: 2, episodeCount: 24 }] })),
+        getSeason: vi.fn(async (_id, s) => Array.from({ length: s === 2 ? 24 : 12 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2024-01-01", title: `Ep ${idx + 1}` }))),
+      };
+
+      const v2s1 = await identifyScanFile({
+        file: facts("S01E01v2.mkv", "测试番剧 (2024) {tmdb-90400}"),
+        parentDirectoryName: "测试番剧 (2024) {tmdb-90400}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbV2 });
+      expect(v2s1.status, v2s1.reason).toBe("confirmed");
+      expect(v2s1.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S01E01"]);
+
+      const v2s2 = await identifyScanFile({
+        file: facts("S02E022v2.mkv", "测试番剧 (2024) {tmdb-90400}"),
+        parentDirectoryName: "测试番剧 (2024) {tmdb-90400}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbV2 });
+      expect(v2s2.status, v2s2.reason).toBe("confirmed");
+      expect(v2s2.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S02E22"]);
+
+      const seasonResEp = await identifyScanFile({
+        file: facts("第1季 1080p EP05.mkv", "测试番剧 (2024) {tmdb-90400}"),
+        parentDirectoryName: "测试番剧 (2024) {tmdb-90400}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbV2 });
+      expect(seasonResEp.status, seasonResEp.reason).toBe("confirmed");
+      expect(seasonResEp.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S01E05"]);
+
+      const season2160p = await identifyScanFile({
+        file: facts("第1季 2160p.mkv", "测试番剧 (2024) {tmdb-90400}"),
+        parentDirectoryName: "测试番剧 (2024) {tmdb-90400}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbV2 });
+      expect(season2160p.status).toBe("pending");
+      expect(season2160p.reason).toContain("缺少明确季集号");
+
+      // 普通错误文案碰巧含 404 不得被误判为 TMDB 不存在并静默返回空列表
+      const adapter = createTmdbIdentificationAdapter(
+        { searchMedia: vi.fn(async () => []) } as never,
+        {
+          getTvEpisodeGroups: vi.fn(async () => { throw new Error("upstream retry after 404 ms"); }),
+          getTvEpisodeGroupDetail: vi.fn(async () => { throw new Error("gateway trace 404"); }),
+        } as never,
+      );
+      await expect(adapter.getTvEpisodeGroups!(90400)).rejects.toThrow("upstream retry after 404 ms");
+      await expect(adapter.getTvEpisodeGroupDetail!("g-1")).rejects.toThrow("gateway trace 404");
     });
   });
 });

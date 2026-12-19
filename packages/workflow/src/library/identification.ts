@@ -146,12 +146,13 @@ interface ParsedName {
   marker?: { type?: "movie" | "tv"; id: number };
 }
 const EP_BOUNDARY_PREFIX = "(?:^|(?<=[\\s._\\-[({【]))";
+const EP_BOUNDARY_SUFFIX = "(?:v\\d+)?(?![\\dA-Za-z])";
 const EPISODE_PATTERNS = [
-  new RegExp(`${EP_BOUNDARY_PREFIX}S(\\d{1,2})\\s*E(\\d{1,4})((?:\\s*E\\d{1,4})+)(?![\\dA-Za-z])`, "i"),
-  new RegExp(`${EP_BOUNDARY_PREFIX}S(\\d{1,2})\\s*E(\\d{1,4})(?:\\s*[-+&～~至]\\s*(?:S(\\d{1,2})\\s*)?E?(\\d{1,4})(?![\\dA-Za-z]))?(?![\\dA-Za-z])`, "i"),
-  new RegExp(`${EP_BOUNDARY_PREFIX}(\\d{1,2})x(\\d{1,4})(?:\\s*[-+&～~]\\s*(?:(\\d{1,2})x)?(\\d{1,4})(?![\\dA-Za-z]))?(?![\\dA-Za-z])`, "i"),
-  /第\s*(\d{1,2})\s*季\s*(?:第\s*)?(\d{1,4})(?:\s*[-+&～~至]\s*(?:第\s*)?(\d{1,4}))?\s*(?:集|话|話)?(?![\d])/,
-  new RegExp(`${EP_BOUNDARY_PREFIX}Season\\s*(\\d{1,2})\\s*(?:Episode|Ep\\.?|E)\\s*(\\d{1,4})(?:\\s*[-+&～~]\\s*(?:Episode|Ep\\.?|E)?\\s*(\\d{1,4})(?![\\dA-Za-z]))?(?![\\dA-Za-z])`, "i"),
+  new RegExp(`${EP_BOUNDARY_PREFIX}S(\\d{1,2})\\s*E(\\d{1,4})((?:\\s*E\\d{1,4})+)${EP_BOUNDARY_SUFFIX}`, "i"),
+  new RegExp(`${EP_BOUNDARY_PREFIX}S(\\d{1,2})\\s*E(\\d{1,4})(?:\\s*[-+&～~至]\\s*(?:S(\\d{1,2})\\s*)?E?(\\d{1,4})${EP_BOUNDARY_SUFFIX})?${EP_BOUNDARY_SUFFIX}`, "i"),
+  new RegExp(`${EP_BOUNDARY_PREFIX}(\\d{1,2})x(\\d{1,4})(?:\\s*[-+&～~]\\s*(?:(\\d{1,2})x)?(\\d{1,4})${EP_BOUNDARY_SUFFIX})?${EP_BOUNDARY_SUFFIX}`, "i"),
+  /第\s*(\d{1,2})\s*季\s*(?:第\s*)?(\d{1,4})(?:\s*[-+&～~至]\s*(?:第\s*)?(\d{1,4}))?(?:\s*(?:集|话|話)(?!\d)|(?:v\d+)?(?!\d|\s*(?:p|k|fps|bit)(?![\dA-Za-z])))/i,
+  new RegExp(`${EP_BOUNDARY_PREFIX}Season\\s*(\\d{1,2})\\s*(?:Episode|Ep\\.?|E)\\s*(\\d{1,4})(?:\\s*[-+&～~]\\s*(?:Episode|Ep\\.?|E)?\\s*(\\d{1,4})${EP_BOUNDARY_SUFFIX})?${EP_BOUNDARY_SUFFIX}`, "i"),
 ];
 const DISC_SPLIT_HINT_RE = /\b(?:dvd(?:rip|remux|scr)?)\b/i;
 const MOVIE_DIR_NAMES = new Set(["电影", "movie", "movies", "film", "films", "剧场版", "劇場版"]);
@@ -712,6 +713,11 @@ export async function identifyScanFile(input: IdentifyScanFileInput, deps: Ident
     if (leadingNumberLooksLikeTitle(fileParsed.title, candidateTitles)) {
       usedLeadingSpaceEps = false;
       ep = directorySeason ?? fileParsed;
+      for (let idx = evidence.length - 1; idx >= 0; idx -= 1) {
+        if ((evidence[idx]?.kind === "episode_code" || evidence[idx]?.kind === "special") && evidence[idx]?.source === "filename") {
+          evidence.splice(idx, 1);
+        }
+      }
       if (input.mediaKind === "tv" && ep.eps.length === 0) {
         return base(f.fileId, "pending", "剧集文件缺少明确季集号", evidence, candidates);
       }
@@ -1576,8 +1582,7 @@ export function createTmdbIdentificationAdapter(searchProvider: MediaSearchProvi
 
 function isTmdbNotFound(error: unknown): boolean {
   return error instanceof TmdbNotFoundError
-    || (error instanceof TmdbHttpError && error.status === 404)
-    || (error instanceof Error && /\b404\b/.test(error.message));
+    || (error instanceof TmdbHttpError && error.status === 404);
 }
 
 function sanitizePromptText(value: string, maxLength: number): string {

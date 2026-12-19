@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createTmdbIdentificationAdapter, identifyScanFile, type IdentificationTmdbPort } from "../src/library/identification.js";
 import type { MediaSearchProvider } from "../src/search-view.js";
-import type { TmdbMetadataProvider } from "../src/tmdb-provider.js";
+import { TmdbNotFoundError, type TmdbMetadataProvider } from "../src/tmdb-provider.js";
 
 function makeTmdb(titles: Record<number, {
   title: string;
@@ -391,7 +391,7 @@ describe("guangya real-world parsing fixes", () => {
         season_number: 1,
         episodes: [{ episode_number: 1, name: "真实的单集标题", air_date: "2024-01-01" }],
       })),
-      getTvEpisodeGroups: vi.fn(async () => { throw new Error("404"); }),
+      getTvEpisodeGroups: vi.fn(async () => { throw new TmdbNotFoundError("not found"); }),
       getTvEpisodeGroupDetail: vi.fn(async () => null),
     } as unknown as TmdbMetadataProvider;
     const adapter = createTmdbIdentificationAdapter(mockSearch, mockMeta);

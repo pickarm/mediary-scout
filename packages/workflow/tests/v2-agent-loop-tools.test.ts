@@ -133,5 +133,12 @@ describe("readSkill description — section list derived from the single source 
     expect(protocolWith.body).toContain("已启用用户选源偏好");
     expect(deadLinksWith.body).toContain("已启用用户选源偏好");
     expect(protocolWithout.body).not.toContain("已启用用户选源偏好");
+    // 剧集任务重读多盘规则时不得输出电影专属 transferUntilLanded 说明
+    expect(protocolWith.body).not.toContain("transferUntilLanded({ candidateIds })");
+    expect(deadLinksWith.body).not.toContain("transferUntilLanded({ candidateIds })");
+
+    const movieTools = buildSandboxToolSet(sandbox, { movie: true, drives, hasSelectionPreference: true });
+    const movieProtocol = (await call(movieTools.readSkill, { section: "protocol" })) as unknown as { body: string };
+    expect(movieProtocol.body).toContain("transferUntilLanded({ candidateIds })");
   });
 });

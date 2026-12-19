@@ -17,6 +17,7 @@ const CPU_BACKPRESSURE_ESCALATION_INTERVAL_MS = 10 * 60_000;
 export interface CpuTotals {
   idle: number;
   total: number;
+  source?: string | undefined;
 }
 
 export interface CpuBackpressureState {
@@ -191,12 +192,27 @@ export function createCgroupCpuTotalsReader(options?: {
   };
 }
 
-function createDefaultCpuTotalsReader(now: () => number): () => CpuTotals | null {
-  const cgroupReader = createCgroupCpuTotalsReader({ now });
-  return () => cgroupReader() ?? readOsCpuTotals();
+export function createDefaultCpuTotalsReader(
+  now: () => number,
+  options?: {
+    readCgroup?: (() => CpuTotals | null) | undefined;
+    readOs?: (() => CpuTotals | null) | undefined;
+  },
+): () => CpuTotals | null {
+  const cgroupReader = options?.readCgroup ?? createCgroupCpuTotalsReader({ now });
+  const osReader = options?.readOs ?? readOsCpuTotals;
+  return () => {
+    const cgroup = cgroupReader();
+    if (cgroup) return { idle: cgroup.idle, total: cgroup.total, source: "cgroup" };
+    const osTotals = osReader();
+    if (osTotals) return { idle: osTotals.idle, total: osTotals.total, source: "os" };
+    return null;
+  };
 }
 
 function computeCpuBusyPercent(start: CpuTotals, end: CpuTotals): number | null {
+  // cgroup（微秒配额）与 os.cpus()（毫秒累计）量纲不同，来源切换时丢弃本拍并由采样器重置基线。
+  if (start.source !== end.source) return null;
   const totalDelta = end.total - start.total;
   const idleDelta = end.idle - start.idle;
   if (!Number.isFinite(totalDelta) || totalDelta <= 0) return null;
