@@ -36,6 +36,9 @@ export interface GuangYaDeviceCode {
   userCode: string;
   /** What the QR encodes: an https URL the 光鸭 app (or a logged-in browser) opens. */
   verificationUrl: string;
+  /** Complete URL returned directly by GuangYa (already includes user_code and `%20`
+   *  encoded scope). Prefer encoding this verbatim so clients never rewrite query params. */
+  verificationUriComplete?: string;
   /** Seconds until the code dies (server says 120). */
   expiresIn: number;
   /** Minimum seconds between polls (server says 2). */
@@ -81,6 +84,7 @@ export class GuangYaDeviceLogin {
     const deviceCode = readString(body, "device_code");
     const userCode = readString(body, "user_code");
     const verificationUrl = readString(body, "verification_url");
+    const verificationUriComplete = readString(body, "verification_uri_complete");
     if (!response.ok || !deviceCode || !userCode || !verificationUrl) {
       // OAuth errors often omit error_description and carry only `error`
       // (permission_denied / not_found) — keep that code in the message.
@@ -94,6 +98,7 @@ export class GuangYaDeviceLogin {
       deviceCode,
       userCode,
       verificationUrl,
+      ...(verificationUriComplete ? { verificationUriComplete } : {}),
       expiresIn: readNumber(body, "expires_in") ?? 120,
       interval: readNumber(body, "interval") ?? 2,
     };

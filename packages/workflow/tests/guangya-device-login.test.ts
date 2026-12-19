@@ -41,6 +41,15 @@ describe("GuangYaDeviceLogin.start", () => {
     expect(code.verificationUrl).toBe(STARTED.verification_url);
     expect(code.expiresIn).toBe(120);
     expect(code.interval).toBe(2);
+    expect(code.verificationUriComplete).toBeUndefined();
+  });
+
+  it("passes through verification_uri_complete verbatim when supplied", async () => {
+    const complete =
+      "https://www.guangyapan.com/auth/device?client_id=aMe-8VSlkrbQXpUR&scope=user%20profile%20sso%20offline&user_code=AWsmjcpywlHJnwG8MQ";
+    const { login } = client(() => jsonResponse({ ...STARTED, verification_uri_complete: complete }));
+    const code = await login.start();
+    expect(code.verificationUriComplete).toBe(complete);
   });
 
   // Regression pin for a live 403: sending ANY scope (including "*" and "user")

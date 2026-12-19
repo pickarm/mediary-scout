@@ -1,32 +1,37 @@
-/** Build the string the 光鸭 login QR must encode.
- *
- *  `/v1/auth/device/code` returns `verification_url` WITHOUT a `user_code`:
- *
- *    https://account.guangyapan.com/__/auth/device/?client_id=…&scope=…
- *
- *  The real site appends `&user_code=<user_code>` before handing the value to its
- *  QR canvas (read off the canvas's React props on 2026-10-26 — the rendered
- *  image has a logo in the middle so a decoder can't read it back). Without that
- *  parameter the 光鸭 app resolves the scanned URL to a **404**: `user_code` is
- *  what identifies WHICH pending authorization is being approved.
- *
- *  Live regression: the first version of this feature shipped without it and the
- *  user's very first scan landed on 404.
+/** 构造光鸭扫码登录二维码内容：
+ *  1. 优先原样返回服务端下发的 `verificationUriComplete`，避免二次改写查询参数编码；
+ *  2. 若缺失则手动保留原有参数的原始百分号编码（绝不使用 URLSearchParams 重编码，
+ *     否则 `scope=user%20profile%20sso%20offline` 会被改成 `+`，导致光鸭 App 点「确认登录」报「无权限访问」）。
  */
 export function buildGuangYaQrContent(input: {
   verificationUrl: string;
   userCode: string;
+  verificationUriComplete?: string;
 }): string {
+  const complete = input.verificationUriComplete?.trim();
+  if (complete) return complete;
   const { verificationUrl, userCode } = input;
   if (!userCode) return verificationUrl;
-  // Prefer URL/searchParams: string concatenation neither dedupes an existing
-  // user_code nor copes with a #fragment if the upstream format ever changes.
-  try {
-    const url = new URL(verificationUrl);
-    url.searchParams.set("user_code", userCode);
-    return url.toString();
-  } catch {
-    const joiner = verificationUrl.includes("?") ? "&" : "?";
-    return `${verificationUrl}${joiner}user_code=${encodeURIComponent(userCode)}`;
-  }
+
+  const hashIdx = verificationUrl.indexOf("#");
+  const hash = hashIdx === -1 ? "" : verificationUrl.slice(hashIdx);
+  const withoutHash = hashIdx === -1 ? verificationUrl : verificationUrl.slice(0, hashIdx);
+  const queryIdx = withoutHash.indexOf("?");
+  const base = queryIdx === -1 ? withoutHash : withoutHash.slice(0, queryIdx);
+  const rawQuery = queryIdx === -1 ? "" : withoutHash.slice(queryIdx + 1);
+
+  const keptPairs = rawQuery
+    ? rawQuery.split("&").filter((pair) => {
+        if (!pair) return false;
+        const eqIdx = pair.indexOf("=");
+        const rawKey = eqIdx === -1 ? pair : pair.slice(0, eqIdx);
+        try {
+          return decodeURIComponent(rawKey) !== "user_code";
+        } catch {
+          return rawKey !== "user_code";
+        }
+      })
+    : [];
+  keptPairs.push(`user_code=${encodeURIComponent(userCode)}`);
+  return `${base}?${keptPairs.join("&")}${hash}`;
 }

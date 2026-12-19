@@ -5,10 +5,21 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "../lib/use-router";
 import { buildGuangYaQrContent } from "../lib/guangya-qr-content";
 
-type Session = { deviceCode: string; userCode: string; verificationUrl: string; expiresIn: number; interval: number };
+type Session = {
+  deviceCode: string;
+  userCode: string;
+  verificationUrl: string;
+  verificationUriComplete?: string;
+  expiresIn: number;
+  interval: number;
+};
 
 function qrContent(session: Session): string {
-  return buildGuangYaQrContent({ verificationUrl: session.verificationUrl, userCode: session.userCode });
+  return buildGuangYaQrContent({
+    verificationUrl: session.verificationUrl,
+    userCode: session.userCode,
+    ...(session.verificationUriComplete ? { verificationUriComplete: session.verificationUriComplete } : {}),
+  });
 }
 type Phase = "idle" | "loading" | "waiting" | "done" | "expired" | "error";
 
@@ -66,6 +77,7 @@ export function GuangYaQrConnect() {
         deviceCode: data.deviceCode,
         userCode: data.userCode,
         verificationUrl: data.verificationUrl,
+        ...(data.verificationUriComplete ? { verificationUriComplete: data.verificationUriComplete } : {}),
         expiresIn: data.expiresIn ?? 120,
         interval: data.interval ?? 2,
       };

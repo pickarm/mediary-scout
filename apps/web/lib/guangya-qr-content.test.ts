@@ -63,4 +63,29 @@ describe("buildGuangYaQrContent", () => {
       LIVE_VERIFICATION_URL,
     );
   });
+
+  it("returns verificationUriComplete verbatim when provided", () => {
+    const complete =
+      "https://www.guangyapan.com/auth/device?client_id=aMe-8VSlkrbQXpUR&scope=user%20profile%20sso%20offline&user_code=AWsmjcpywlHJnwG8MQ";
+    expect(
+      buildGuangYaQrContent({
+        verificationUrl: "https://www.guangyapan.com/auth/device?client_id=other",
+        userCode: "OTHER",
+        verificationUriComplete: complete,
+      }),
+    ).toBe(complete);
+  });
+
+  it("preserves %20 encoding in scope instead of rewriting spaces to + and preserves fragments", () => {
+    const raw = buildGuangYaQrContent({
+      verificationUrl:
+        "https://www.guangyapan.com/auth/device?client_id=aMe-8VSlkrbQXpUR&scope=user%20profile%20sso%20offline&user_code=OLD#confirm",
+      userCode: "NEW",
+    });
+    expect(raw).toContain("scope=user%20profile%20sso%20offline");
+    expect(raw).not.toContain("user+profile");
+    expect(raw).toContain("user_code=NEW");
+    expect(raw).not.toContain("OLD");
+    expect(raw.endsWith("#confirm")).toBe(true);
+  });
 });
