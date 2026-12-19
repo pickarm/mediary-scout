@@ -61,6 +61,9 @@ describe("library identification browser API", () => {
     expect(validateEpisodeNumbers("1-3, 5，7")).toEqual({ numbers: [1, 2, 3, 5, 7] });
     expect(validateEpisodeNumbers("").error).toContain("至少一个集号");
     expect(validateEpisodeNumbers("0,2").error).toContain("正整数");
+    expect(validateEpisodeNumbers("2001").error).toContain("2000");
+    expect(validateEpisodeNumbers("100000000").error).toContain("2000");
+    expect(validateEpisodeNumbers("1999-2002").error).toContain("2000");
     expect(validateEpisodeNumbers("1-51").error).toContain("50");
     expect(validateEpisodeNumbers("999999999999999999999").error).toContain("正整数");
     expect(validateEpisodeNumbers(Array.from({ length: 51 }, (_, index) => String(index + 1)).join(",")).error).toContain("50");
@@ -74,6 +77,7 @@ describe("library identification browser API", () => {
   it("detects extended episode reasons and forwards allowExtendedEpisodes on confirm", async () => {
     expect(isExtendedEpisodeReason("集号超出 TMDB 季集范围")).toBe(true);
     expect(isExtendedEpisodeReason("所选集号不在 TMDB 季集资料中")).toBe(true);
+    expect(isExtendedEpisodeReason("TMDB 未提供可验证的季集范围")).toBe(false);
     expect(isExtendedEpisodeReason("没有与名称和年份一致的 TMDB 作品")).toBe(false);
 
     const fetchMock = vi.fn().mockResolvedValue(response({ item: {} }));

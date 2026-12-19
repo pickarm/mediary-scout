@@ -220,7 +220,7 @@ export function IdentificationCard({ item, frozen, busy, onConfirm }: {
   const [season, setSeason] = useState(initialSeasonEpisode.season);
   const [episodes, setEpisodes] = useState(initialSeasonEpisode.episodes);
   const extendedReason = isExtendedEpisodeReason(item.reason);
-  const [allowExtendedEpisodes, setAllowExtendedEpisodes] = useState(true);
+  const [allowExtendedEpisodes, setAllowExtendedEpisodes] = useState(extendedReason);
   const [formError, setFormError] = useState<string | null>(null);
   const chosen = candidateIndex === "manual" ? null : candidates[Number(candidateIndex)] ?? null;
   const isTvLike = chosen?.mediaType === "tv" || chosen?.mediaType === "anime" || (!chosen && mediaType !== "movie");
@@ -238,7 +238,7 @@ export function IdentificationCard({ item, frozen, busy, onConfirm }: {
       const parsed = validateEpisodeNumbers(episodes);
       if (parsed.error) { setFormError(parsed.error); return; }
       if (parsed.numbers?.length) payload.episodeNumbers = parsed.numbers;
-      if (extendedReason) payload.allowExtendedEpisodes = allowExtendedEpisodes;
+      payload.allowExtendedEpisodes = allowExtendedEpisodes;
     }
     await onConfirm(item, payload);
   };
@@ -266,7 +266,7 @@ export function IdentificationCard({ item, frozen, busy, onConfirm }: {
         <label>季号<input inputMode="numeric" value={season} onChange={(event) => setSeason(event.target.value)} disabled={frozen || busy} /><small>0 表示特别篇。</small></label>
         <label>集号<input value={episodes} onChange={(event) => setEpisodes(event.target.value)} placeholder="例如 1-3, 5" disabled={frozen || busy} /><small>必填，支持逗号列表与范围，最多 50 集。</small></label>
       </div>}
-      {isTvLike && extendedReason && (
+      {isTvLike && (extendedReason ? (
         <div className={styles.notice} role="note" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6, width: "min(580px, 100%)" }}>
           <span>TMDB 该季默认收录集数较少，可按实际文件集号直接入库</span>
           <label style={{ display: "inline-flex", flexDirection: "row", alignItems: "center", gap: 6, color: "var(--text)", cursor: "pointer" }}>
@@ -280,7 +280,18 @@ export function IdentificationCard({ item, frozen, busy, onConfirm }: {
             <span>允许超出 TMDB 集号直接归档</span>
           </label>
         </div>
-      )}
+      ) : (
+        <label style={{ display: "inline-flex", flexDirection: "row", alignItems: "center", gap: 6, color: "var(--text)", cursor: "pointer", fontSize: "0.85rem" }}>
+          <input
+            type="checkbox"
+            checked={allowExtendedEpisodes}
+            disabled={frozen || busy}
+            onChange={(event) => setAllowExtendedEpisodes(event.target.checked)}
+            style={{ minHeight: "auto", width: "auto", accentColor: "var(--accent)" }}
+          />
+          <span>允许超出 TMDB 集号直接归档（默认关闭，仅在确认文件为额外集时勾选）</span>
+        </label>
+      ))}
       {formError && <p className={styles.formError} role="alert">{formError}</p>}
       <button className="primary-button" type="button" onClick={() => void choose()} disabled={frozen || busy || !item.file}><Check size={14} />确认文件身份</button>
       <p className={styles.separation}>这是对现有扫描文件做身份确认，不是选择下载或转存资源。</p>

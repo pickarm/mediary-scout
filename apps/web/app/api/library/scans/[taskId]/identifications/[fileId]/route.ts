@@ -22,8 +22,8 @@ export async function POST(request: NextRequest, context: RouteContext): Promise
     const storageId = requireString(body.storageId, "网盘");
     if (typeof body.tmdbId !== "number" || !Number.isSafeInteger(body.tmdbId) || body.tmdbId < 1) throw new LibraryApiError(400, "TMDB ID 无效。");
     if (body.mediaType !== "movie" && body.mediaType !== "tv" && body.mediaType !== "anime") throw new LibraryApiError(400, "媒体类型无效。");
-    if (body.seasonNumber !== undefined && (typeof body.seasonNumber !== "number" || !Number.isSafeInteger(body.seasonNumber))) throw new LibraryApiError(400, "季号无效。");
-    if (body.episodeNumbers !== undefined && (!Array.isArray(body.episodeNumbers) || body.episodeNumbers.length > 50 || body.episodeNumbers.some((n) => typeof n !== "number" || !Number.isSafeInteger(n)))) throw new LibraryApiError(400, "集号列表无效。");
+    if (body.seasonNumber !== undefined && (typeof body.seasonNumber !== "number" || !Number.isSafeInteger(body.seasonNumber) || body.seasonNumber < 0 || body.seasonNumber > 99)) throw new LibraryApiError(400, "季号无效。");
+    if (body.episodeNumbers !== undefined && (!Array.isArray(body.episodeNumbers) || body.episodeNumbers.length < 1 || body.episodeNumbers.length > 50 || body.episodeNumbers.some((n) => typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > 2000))) throw new LibraryApiError(400, "集号列表无效，须为 1 至 2000 之间的整数且单次最多 50 集。");
     if (body.allowExtendedEpisodes !== undefined && typeof body.allowExtendedEpisodes !== "boolean") throw new LibraryApiError(400, "允许超出集号选项无效。");
     const { taskId, fileId } = await context.params;
     const scope = { accountId, connectedStorageId: storageId };

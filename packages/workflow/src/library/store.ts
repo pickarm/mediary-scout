@@ -362,6 +362,7 @@ function validateImport(input: ImportExistingMediaInput): {
 
 function episodeStateForImport(
   input: ImportExistingMediaInput,
+  storedSeason: TrackedSeason,
   episodeCode: string,
   importedFileIds: readonly string[],
 ): EpisodeState {
@@ -373,12 +374,17 @@ function episodeStateForImport(
       verifiedFileIds: [...importedFileIds],
     };
   }
+  const epNoMatch = /^S\d{2}E(\d{2,})$/.exec(episodeCode);
+  const episodeNumber = epNoMatch ? Number(epNoMatch[1]) : 0;
+  const isObtainedExtended = input.title.type !== "movie"
+    && episodeNumber > storedSeason.totalEpisodes
+    && importedFileIds.length > 0;
   return {
-    trackedSeasonId: input.season.id,
+    trackedSeasonId: storedSeason.id,
     episodeCode,
     airDate: null,
     title: episodeCode,
-    airStatus: "unknown",
+    airStatus: isObtainedExtended ? "aired" : "unknown",
     obtained: importedFileIds.length > 0,
     metadataStatus: "storage_only",
     verifiedFileIds: [...importedFileIds],
@@ -743,7 +749,7 @@ export class PostgresLibraryStore implements LibraryStore {
       const episodeCodes = new Set<string>([...metadataByCode.keys(), ...filesByCode.keys()]);
       for (const episodeCode of [...episodeCodes].sort((left, right) => left.localeCompare(right))) {
         const fileIds = (filesByCode.get(episodeCode) ?? []).map((file) => file.fileId);
-        const episode = episodeStateForImport(input, episodeCode, fileIds);
+        const episode = episodeStateForImport(input, storedSeason, episodeCode, fileIds);
         await client.query(
           "INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload) " +
             "VALUES ($1, $2, $3, $4::jsonb) " +

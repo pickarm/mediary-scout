@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { MediaTitle } from "../src/domain.js";
-import { identifyScanFile, inspectFilenameForReuse, type IdentificationTmdbPort, type IdentityCandidate, type IdentificationTitleDetails, type ScanFileFactInput } from "../src/library/identification.js";
+import { createAiIdentitySuggester, createTmdbIdentificationAdapter, identifyScanFile, inspectFilenameForReuse, type IdentificationTmdbPort, type IdentityCandidate, type IdentificationTitleDetails, type ScanFileFactInput } from "../src/library/identification.js";
+import { IdentificationService } from "../src/library/identification-service.js";
+import type { Pool } from "pg";
 
 const film: IdentityCandidate = { tmdbId: 27205, mediaType: "movie", title: "盗梦空间", originalTitle: "Inception", year: 2010, reason: "TMDB" };
 const series: IdentityCandidate = { tmdbId: 42009, mediaType: "tv", title: "黑镜", originalTitle: "Black Mirror", year: 2011, reason: "TMDB" };
@@ -331,7 +333,7 @@ describe("library identification", () => {
     it("auto-confirms an AI suggestion only after real TMDB details and year agree, and records ai_confirmed", async () => {
       const tmdb = provider({ candidates: [], getTitle: (id) => { if (id !== 314) throw new Error("unknown"); return enterpriseDetail(); } });
       (tmdb.search as ReturnType<typeof vi.fn>).mockImplementation(async (query: string) => (query === "Star Trek: Enterprise" ? [enterprise] : []));
-      const suggester = vi.fn(async () => ({ title: "Star Trek: Enterprise", tmdbId: 314, year: 2001, mediaType: "tv" as const }));
+      const suggester = vi.fn(async () => ({ title: "Star Trek: Enterprise", tmdbId: 314, year: 2001, mediaType: "tv" as const, confidence: "high" as const }));
       const result = await identifyScanFile({ file: facts("mystery.S03E24.mp4", "Season 03"), parentDirectoryName: "Season 03", ancestorDirectoryNames: ["Season 03", "未知名字 (2001)"], mediaKind: "tv" }, { tmdb, suggester });
       expect(suggester).toHaveBeenCalledWith(expect.objectContaining({ path: expect.stringContaining("mystery.S03E24.mp4"), ancestorDirectoryNames: expect.arrayContaining(["未知名字 (2001)"]) }));
       expect(result.status).toBe("confirmed");
@@ -505,7 +507,12 @@ describe("library identification", () => {
       }, { tmdb });
       expect(s07.status, s07.reason).toBe("confirmed");
       expect(s07.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S07E25", "S07E26"]);
-      expect(s07.season?.totalEpisodes).toBe(26);
+      // tracked_seasons.totalEpisodes 保持 TMDB 真实值 24，不为超出集虚高拉升。
+      expect(s07.season?.totalEpisodes).toBe(24);
+      expect(s07.episodes.filter((ep) => ep.episodeCode === "S07E25" || ep.episodeCode === "S07E26")).toMatchObject([
+        { episodeCode: "S07E25", obtained: true, airStatus: "aired", metadataStatus: "storage_only" },
+        { episodeCode: "S07E26", obtained: true, airStatus: "aired", metadataStatus: "storage_only" },
+      ]);
       expect(s07.evidence.some((e) => e.kind === "extended_episode_range" && e.value.includes("TMDB 收录至第 24 集"))).toBe(true);
 
       const s05 = await identifyScanFile({
@@ -591,8 +598,9 @@ describe("library identification", () => {
         parentDirectoryName: "药屋少女的呢喃 (2023) {tmdb-220542}",
         mediaKind: "tv",
       }, { tmdb: tmdbApothecary });
-      expect(resAp.status, resAp.reason).toBe("confirmed");
-      expect(resAp.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S03E07"]);
+      // 剧集组无 TMDB 默认季映射且 TMDB 未列出 S03，严禁强造假季，应安全降级待确认。
+      expect(resAp.status, resAp.reason).toBe("pending");
+      expect(resAp.season).toBeUndefined();
     });
 
     it("resolves unmapped seasons via episode title matching and AI context with siblings and season summaries", async () => {
@@ -742,6 +750,417 @@ describe("library identification", () => {
       }, { tmdb });
       expect(conflict.status).toBe("pending");
       expect(conflict.reason).toMatch(/标记/);
+    });
+  });
+
+  describe("security & accuracy regression guards (#23)", () => {
+    it("does not create ghost missing episodes when a skipped extended episode (E26 without E25) is imported", async () => {
+      const voyager: IdentityCandidate = { tmdbId: 1855, mediaType: "tv", title: "星际迷航：重返地球", originalTitle: "Star Trek: Voyager", year: 1995, reason: "TMDB" };
+      const tmdb: IdentificationTmdbPort = {
+        search: vi.fn(async () => [voyager]),
+        getTitle: vi.fn(async () => detail(voyager, { seasons: [{ seasonNumber: 7, episodeCount: 24 }] })),
+        getSeason: vi.fn(async () => Array.from({ length: 24 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2001-05-23", title: `Episode ${idx + 1}` }))),
+        getTvEpisodeGroups: vi.fn(async () => []),
+        getTvEpisodeGroupDetail: vi.fn(async () => null),
+      };
+      const result = await identifyScanFile({
+        file: facts("Star.Trek.Voyager.S07E26.DVDRip.mkv", "Season 07"),
+        parentDirectoryName: "Season 07",
+        ancestorDirectoryNames: ["Season 07", "星际迷航：重返地球 (1995) {tmdb-1855}"],
+        mediaKind: "tv",
+      }, { tmdb });
+      expect(result.status, result.reason).toBe("confirmed");
+      expect(result.season?.totalEpisodes).toBe(24);
+      expect(result.episodes.find((ep) => ep.episodeCode === "S07E25")).toBeUndefined();
+      expect(result.episodes.find((ep) => ep.episodeCode === "S07E26")).toMatchObject({
+        obtained: true,
+        airStatus: "aired",
+        metadataStatus: "storage_only",
+      });
+    });
+
+    it("restricts type=2 absolute episode groups to S01, ignores specials subgroups, and rejects blind index or Part N guesses", async () => {
+      const anime: IdentityCandidate = { tmdbId: 90100, mediaType: "anime", title: "绝对集测试", originalTitle: "Abs Test", year: 2022, reason: "TMDB" };
+      const tmdbAbs: IdentificationTmdbPort = {
+        search: vi.fn(async () => [anime]),
+        getTitle: vi.fn(async () => detail(anime, { genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 0, episodeCount: 2 }, { seasonNumber: 1, episodeCount: 12 }, { seasonNumber: 2, episodeCount: 12 }] })),
+        getSeason: vi.fn(async () => Array.from({ length: 12 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2022-01-01", title: `Ep ${idx + 1}` }))),
+        getTvEpisodeGroups: vi.fn(async () => [{ id: "abs-1", name: "Absolute", type: 2, episodeCount: 24, groupCount: 2 }]),
+        getTvEpisodeGroupDetail: vi.fn(async () => ({
+          id: "abs-1",
+          name: "Absolute",
+          type: 2,
+          groups: [
+            { name: "Specials", order: 0, episodes: [{ order: 0, seasonNumber: 0, episodeNumber: 1 }] },
+            { name: "Episodes", order: 1, episodes: Array.from({ length: 24 }, (_, idx) => ({ order: idx, seasonNumber: idx < 12 ? 1 : 2, episodeNumber: (idx % 12) + 1 })) },
+          ],
+        })),
+      };
+      // S03E01 绝不能错映为 S01E01
+      const s03 = await identifyScanFile({ file: facts("绝对集测试 S03E01.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbAbs });
+      expect(s03.status).toBe("pending");
+      // S00E05 绝不能错映为正片 S01E05
+      const s00 = await identifyScanFile({ file: facts("绝对集测试 S00E05.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbAbs });
+      expect(s00.status).toBe("pending");
+      // S01E13 正确过滤前置 Specials 后映到 S02E01
+      const s01e13 = await identifyScanFile({ file: facts("绝对集测试 S01E13.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbAbs });
+      expect(s01e13.status, s01e13.reason).toBe("confirmed");
+      expect(s01e13.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S02E01"]);
+
+      // Part 2 和无 Season 名分组绝不能盲猜为 Season 2；跨默认季双集保持 pending
+      const tmdbGroup: IdentificationTmdbPort = {
+        ...tmdbAbs,
+        getTvEpisodeGroups: vi.fn(async () => [{ id: "g-part", name: "Split", type: 1, groupCount: 2 }]),
+        getTvEpisodeGroupDetail: vi.fn(async () => ({
+          id: "g-part",
+          name: "Split",
+          type: 1,
+          groups: [
+            { name: "Arc One", order: 1, episodes: [{ order: 0, seasonNumber: 1, episodeNumber: 1 }] },
+            { name: "Part 2", order: 2, episodes: [{ order: 0, seasonNumber: 1, episodeNumber: 12 }] },
+            { name: "Season 1", order: 3, episodes: [{ order: 0, seasonNumber: 1, episodeNumber: 12 }, { order: 1, seasonNumber: 2, episodeNumber: 1 }] },
+          ],
+        })),
+      };
+      const part2 = await identifyScanFile({ file: facts("绝对集测试 S02E01.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbGroup });
+      expect(part2.status).toBe("confirmed"); // 正常 S02E01 命中默认季
+      const s03Part = await identifyScanFile({ file: facts("绝对集测试 S03E01.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbGroup });
+      expect(s03Part.status).toBe("pending");
+      const crossDual = await identifyScanFile({ file: facts("绝对集测试 S01E12E13.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbGroup });
+      expect(crossDual.status).toBe("pending");
+      const groupCrossDual = await identifyScanFile({ file: facts("绝对集测试 S01E01E02.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbGroup });
+      expect(groupCrossDual.status).toBe("confirmed"); // 正常回退默认季 S01E01E02
+      const tmdbCrossGroupOnly: IdentificationTmdbPort = {
+        ...tmdbGroup,
+        getTitle: vi.fn(async () => detail(anime, { genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 1, episodeCount: 1 }, { seasonNumber: 2, episodeCount: 1 }] })),
+      };
+      const crossDualPending = await identifyScanFile({ file: facts("绝对集测试 S01E01E02.mkv", "绝对集测试 (2022) {tmdb-90100}"), parentDirectoryName: "绝对集测试 (2022) {tmdb-90100}", mediaKind: "tv" }, { tmdb: tmdbCrossGroupOnly });
+      expect(crossDualPending.status).toBe("pending");
+    });
+
+    it("maps S01E13-E24 continuously to S02 before tail extension and rejects bare BluRay/BDRip overflow", async () => {
+      const twoSeason: IdentityCandidate = { tmdbId: 90200, mediaType: "anime", title: "双季连番", originalTitle: "Two Season", year: 2023, reason: "TMDB" };
+      const tmdb: IdentificationTmdbPort = {
+        search: vi.fn(async () => [twoSeason]),
+        getTitle: vi.fn(async () => detail(twoSeason, { genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 1, episodeCount: 12 }, { seasonNumber: 2, episodeCount: 12 }] })),
+        getSeason: vi.fn(async () => Array.from({ length: 12 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2023-01-01", title: `Ep ${idx + 1}` }))),
+        getTvEpisodeGroups: vi.fn(async () => []),
+        getTvEpisodeGroupDetail: vi.fn(async () => null),
+      };
+      for (let epNo = 13; epNo <= 24; epNo += 1) {
+        const res = await identifyScanFile({
+          file: facts(`双季连番.S01E${epNo}.BDRip.mkv`, "双季连番 (2023) {tmdb-90200}"),
+          parentDirectoryName: "双季连番 (2023) {tmdb-90200}",
+          mediaKind: "tv",
+        }, { tmdb });
+        expect(res.status, `S01E${epNo}: ${res.reason}`).toBe("confirmed");
+        expect(res.existingMediaFiles.map((f) => f.episodeCode), `S01E${epNo}`).toEqual([`S02E${String(epNo - 12).padStart(2, "0")}`]);
+      }
+
+      // 单季无 DVD 标记的 BluRay 越界不应盲目扩展
+      const oneSeason: IdentityCandidate = { ...twoSeason, tmdbId: 90201 };
+      const tmdbOne: IdentificationTmdbPort = {
+        ...tmdb,
+        search: vi.fn(async () => [oneSeason]),
+        getTitle: vi.fn(async () => detail(oneSeason, { seasons: [{ seasonNumber: 1, episodeCount: 12 }] })),
+      };
+      const blurayOverflow = await identifyScanFile({
+        file: facts("双季连番.S01E13.BluRay.mkv", "双季连番 (2023)"),
+        parentDirectoryName: "双季连番 (2023)",
+        mediaKind: "tv",
+      }, { tmdb: tmdbOne });
+      expect(blurayOverflow.status).toBe("pending");
+    });
+
+    it("enforces confidence=high for AI auto-confirmation, blocks AI tail extension, and sanitizes prompt text", async () => {
+      const enterprise: IdentityCandidate = { tmdbId: 314, mediaType: "tv", title: "星际迷航：进取号", originalTitle: "Star Trek: Enterprise", year: 2001, reason: "TMDB" };
+      const tmdb: IdentificationTmdbPort = {
+        search: vi.fn(async (q: string) => (q === "Star Trek: Enterprise" ? [enterprise] : [])),
+        getTitle: vi.fn(async () => detail(enterprise, { seasons: [{ seasonNumber: 3, episodeCount: 24 }] })),
+        getSeason: vi.fn(async () => Array.from({ length: 24 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2004-01-01", title: `Ep ${idx + 1}` }))),
+        getTvEpisodeGroups: vi.fn(async () => []),
+        getTvEpisodeGroupDetail: vi.fn(async () => null),
+      };
+      const lowConfIdentity = await identifyScanFile({
+        file: facts("mystery.S03E24.mp4", "Season 03"),
+        parentDirectoryName: "Season 03",
+        ancestorDirectoryNames: ["Season 03", "未知名字 (2001)"],
+        mediaKind: "tv",
+      }, {
+        tmdb,
+        suggester: async () => ({ title: "Star Trek: Enterprise", tmdbId: 314, year: 2001, mediaType: "tv", confidence: "low" }),
+      });
+      expect(lowConfIdentity.status).toBe("pending");
+      expect(lowConfIdentity.candidates[0]?.tmdbId).toBe(314);
+
+      const lowConfEp = await identifyScanFile({
+        file: facts("enterprise_unknown.mkv", "星际迷航：进取号 (2001) {tmdb-314}"),
+        parentDirectoryName: "星际迷航：进取号 (2001) {tmdb-314}",
+        mediaKind: "tv",
+      }, {
+        tmdb,
+        suggester: async () => ({ title: "Star Trek: Enterprise", tmdbId: 314, year: 2001, seasonNumber: 3, episodeNumbers: [5], confidence: "low" }),
+      });
+      expect(lowConfEp.status).toBe("pending");
+
+      // AI 高置信度返回的超范围集号绝不能进入 allowExtendedTail()
+      const aiTail = await identifyScanFile({
+        file: facts("enterprise_unknown.DVDRip.mkv", "星际迷航：进取号 (2001) {tmdb-314}"),
+        parentDirectoryName: "星际迷航：进取号 (2001) {tmdb-314}",
+        mediaKind: "tv",
+      }, {
+        tmdb,
+        suggester: async () => ({ title: "Star Trek: Enterprise", tmdbId: 314, year: 2001, seasonNumber: 3, episodeNumbers: [25], confidence: "high" }),
+      });
+      expect(aiTail.status).toBe("pending");
+
+      let capturedPrompt = "";
+      const model = {
+        specificationVersion: "v2",
+        provider: "mock",
+        modelId: "mock",
+        supportedUrls: {},
+        doGenerate: async (opts: { prompt: Array<{ role: string; content: Array<{ type: string; text?: string }> }> }) => {
+          capturedPrompt = JSON.stringify(opts.prompt);
+          return {
+            content: [{ type: "text", text: "{\"title\":\"Test\",\"confidence\":\"low\"}" }],
+            finishReason: "stop",
+            usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            warnings: [],
+          };
+        },
+        doStream: async () => { throw new Error("unused"); },
+      };
+      const suggester = createAiIdentitySuggester(model as unknown as Parameters<typeof createAiIdentitySuggester>[0]);
+      await suggester({
+        filename: "bad\nname\u0000" + "x".repeat(600),
+        directoryName: "dir\r\nline",
+        siblingVideoFilenames: ["sib\n1.mkv"],
+        mediaKind: "movie",
+      });
+      expect(capturedPrompt).not.toContain("bad\\nname");
+      expect(capturedPrompt).not.toContain("x".repeat(520));
+    });
+
+    it("blocks stopword bypass, ancestor-folder exemption, and search failure under marker conflict check", async () => {
+      const lotr: IdentityCandidate = { tmdbId: 120, mediaType: "movie", title: "指环王", originalTitle: "The Lord of the Rings", year: 2001, reason: "TMDB" };
+      const matrix: IdentityCandidate = { tmdbId: 603, mediaType: "movie", title: "黑客帝国", originalTitle: "The Matrix", year: 1999, reason: "TMDB" };
+      const tmdbStopword: IdentificationTmdbPort = {
+        search: vi.fn(async () => [matrix]),
+        getTitle: vi.fn(async (id: number) => (id === 120 ? detail(lotr) : detail(matrix))),
+        getSeason: vi.fn(async () => []),
+      };
+      const matrixOnLotr = await identifyScanFile({
+        file: facts("The Matrix (1999) {tmdb-120}.mkv", "Movies"),
+        parentDirectoryName: "Movies",
+        mediaKind: "movie",
+      }, { tmdb: tmdbStopword });
+      expect(matrixOnLotr.status).toBe("pending");
+
+      // 父目录为盗梦空间，但文件明确写源代码（且 TMDB 有源代码候选）时不得豁免
+      const sourceCode: IdentityCandidate = { tmdbId: 45612, mediaType: "movie", title: "源代码", originalTitle: "Source Code", year: 2011, reason: "TMDB" };
+      const tmdbMisplaced: IdentificationTmdbPort = {
+        search: vi.fn(async () => [sourceCode]),
+        getTitle: vi.fn(async (id: number) => (id === 27205 ? detail(film) : detail(sourceCode))),
+        getSeason: vi.fn(async () => []),
+      };
+      const misplaced = await identifyScanFile({
+        file: facts("源代码 (2011).mkv", "盗梦空间 (2010) {tmdb-27205}"),
+        parentDirectoryName: "盗梦空间 (2010) {tmdb-27205}",
+        mediaKind: "movie",
+      }, { tmdb: tmdbMisplaced });
+      expect(misplaced.status).toBe("pending");
+
+      // 搜索抛出异常且文件标题与标记无实质重合时保守降级待确认
+      const tmdbSearchFail: IdentificationTmdbPort = {
+        search: vi.fn(async () => { throw new Error("timeout"); }),
+        getTitle: vi.fn(async () => detail(lotr)),
+        getSeason: vi.fn(async () => []),
+      };
+      const failConflict = await identifyScanFile({
+        file: facts("The Matrix (2001) {tmdb-120}.mkv", "Movies"),
+        parentDirectoryName: "Movies",
+        mediaKind: "movie",
+      }, { tmdb: tmdbSearchFail });
+      expect(failConflict.status).toBe("pending");
+    });
+
+    it("protects numeric-leading titles from leadingSpaceEps, enforces 200 cap on 0-prefixed numbers, and preserves movie reuse", async () => {
+      const reasons: IdentityCandidate = { tmdbId: 66788, mediaType: "tv", title: "十三个原因", originalTitle: "13 Reasons Why", year: 2017, reason: "TMDB" };
+      const tmdbReasons: IdentificationTmdbPort = {
+        search: vi.fn(async () => [reasons]),
+        getTitle: vi.fn(async () => detail(reasons, { seasons: [{ seasonNumber: 1, episodeCount: 13 }] })),
+        getSeason: vi.fn(async () => Array.from({ length: 13 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2017-03-31", title: `Tape ${idx + 1}` }))),
+      };
+      const res13 = await identifyScanFile({
+        file: facts("13 Reasons Why Season 1.mkv", "Season 1"),
+        parentDirectoryName: "Season 1",
+        ancestorDirectoryNames: ["Season 1", "13 Reasons Why (2017) {tmdb-66788}"],
+        mediaKind: "tv",
+      }, { tmdb: tmdbReasons });
+      expect(res13.status).toBe("pending");
+      expect(res13.existingMediaFiles).toEqual([]);
+
+      // 即使目录名是中文，TMDB originalTitle 命中数字片名也禁用 leadingSpaceEps
+      const res13Cn = await identifyScanFile({
+        file: facts("13 Reasons Why.mkv", "Season 1"),
+        parentDirectoryName: "Season 1",
+        ancestorDirectoryNames: ["Season 1", "十三个原因 (2017) {tmdb-66788}"],
+        mediaKind: "tv",
+      }, { tmdb: tmdbReasons });
+      expect(res13Cn.status).toBe("pending");
+
+      // ^0\d 不能绕过 start > 200 上限
+      const longShow: IdentityCandidate = { tmdbId: 66799, mediaType: "tv", title: "长番", originalTitle: "Long Show", year: 2010, reason: "TMDB" };
+      const res0500 = await identifyScanFile({
+        file: facts("0500 episode title.mkv", "Season 1"),
+        parentDirectoryName: "Season 1",
+        ancestorDirectoryNames: ["Season 1", "长番 (2010) {tmdb-66799}"],
+        mediaKind: "tv",
+      }, { tmdb: provider({ candidates: [longShow], details: detail(longShow, { seasons: [{ seasonNumber: 1, episodeCount: 600 }] }) }) });
+      expect(res0500.status).toBe("pending");
+
+      // 误带 S01 目录或数字开头片名不破坏既有电影复用
+      expect(inspectFilenameForReuse({
+        file: facts("007 Skyfall (2012).mkv", "Season 01"),
+        parentDirectoryName: "Season 01",
+        mediaKind: "mixed",
+        candidate: { mediaType: "movie", tmdbId: 37724, seasonNumber: 1, episodeCodes: ["S01E01"] },
+      })).toEqual({ action: "reuse" });
+    });
+
+    it("handles 4-digit episodes, invalid ranges, bracket years, parent BDMV, lazy siblings, and marker type/dedupe invariants", async () => {
+      const onePiece: IdentityCandidate = { tmdbId: 37854, mediaType: "anime", title: "海贼王", originalTitle: "One Piece", year: 1999, reason: "TMDB" };
+      const tmdbOp: IdentificationTmdbPort = {
+        search: vi.fn(async () => [{ ...onePiece, year: 1998 }]), // 搜索返回旧年份，不得覆盖直查详情
+        getTitle: vi.fn(async () => detail(onePiece, { mediaType: "anime", genreIds: [16], originCountries: ["JP"], seasons: [{ seasonNumber: 1, episodeCount: 1100 }] })),
+        getSeason: vi.fn(async () => []),
+      };
+      const ep1050 = await identifyScanFile({
+        file: facts("One.Piece.S01E1050.mkv", "海贼王 (1999) {tmdb-37854}"),
+        parentDirectoryName: "海贼王 (1999) {tmdb-37854}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbOp });
+      expect(ep1050.status, ep1050.reason).toBe("confirmed");
+      expect(ep1050.existingMediaFiles.map((f) => f.episodeCode)).toEqual(["S01E1050"]);
+
+      // 超长范围、跨季范围、E00 均降级 pending，不丢中间集、不产 E00
+      for (const badName of ["One.Piece.S01E01-E12.mkv", "One.Piece.S01E10-S02E01.mkv", "One.Piece.S01E00.mkv"]) {
+        const res = await identifyScanFile({ file: facts(badName, "海贼王 (1999) {tmdb-37854}"), parentDirectoryName: "海贼王 (1999) {tmdb-37854}", mediaKind: "tv" }, { tmdb: tmdbOp });
+        expect(res.status, badName).toBe("pending");
+        expect(res.existingMediaFiles, badName).toEqual([]);
+      }
+
+      // 优先保留首个圆括号片年，不被后续方括号年份覆盖
+      const blade: IdentityCandidate = { tmdbId: 78, mediaType: "movie", title: "银翼杀手", originalTitle: "Blade Runner", year: 1982, reason: "TMDB" };
+      const bladeRes = await identifyScanFile({
+        file: facts("Blade Runner (1982) [2017].mkv"),
+        mediaKind: "movie",
+      }, { tmdb: provider({ candidates: [blade], details: detail(blade) }) });
+      expect(bladeRes.status, bladeRes.reason).toBe("confirmed");
+
+      // 仅传 parentDirectoryName=BDMV 时也应忽略
+      const bdmvParent = await identifyScanFile({
+        file: { fileId: "m2ts-2", parentDirectoryId: "d-bdmv", name: "00001.m2ts", path: "00001.m2ts", sizeBytes: 1000, modifiedAt: null, isDirectory: false },
+        parentDirectoryName: "BDMV",
+        mediaKind: "movie",
+      }, { tmdb: provider() });
+      expect(bdmvParent.status).toBe("ignored");
+
+      // 规则直命时不调用惰性兄弟回调
+      const loadSiblings = vi.fn(async () => ["a.mkv"]);
+      const directHit = await identifyScanFile({
+        file: facts("盗梦空间 (2010).mkv"),
+        mediaKind: "movie",
+        loadSiblingVideoFilenames: loadSiblings,
+      }, { tmdb: provider() });
+      expect(directHit.status).toBe("confirmed");
+      expect(loadSiblings).not.toHaveBeenCalled();
+
+      // 超过 8 季截断时不判单集标题唯一；S00 不回退正片季
+      const manySeasonShow: IdentityCandidate = { tmdbId: 90300, mediaType: "tv", title: "长寿剧", originalTitle: "Long TV", year: 2010, reason: "TMDB" };
+      const tmdbMany: IdentificationTmdbPort = {
+        search: vi.fn(async () => [manySeasonShow]),
+        getTitle: vi.fn(async () => detail(manySeasonShow, { seasons: Array.from({ length: 10 }, (_, idx) => ({ seasonNumber: idx + 1, episodeCount: 2 })) })),
+        getSeason: vi.fn(async (_id, s) => (s === 2 ? [{ episodeNumber: 1, airDate: "2011-01-01", title: "Unique Episode Title" }] : [])),
+        getTvEpisodeGroups: vi.fn(async () => []),
+        getTvEpisodeGroupDetail: vi.fn(async () => null),
+      };
+      const trunc = await identifyScanFile({
+        file: facts("长寿剧 「Unique Episode Title」.mkv", "长寿剧 (2010) {tmdb-90300}"),
+        parentDirectoryName: "长寿剧 (2010) {tmdb-90300}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbMany });
+      expect(trunc.status).toBe("pending");
+
+      const s00Title = await identifyScanFile({
+        file: facts("长寿剧 S00E09 「Unique Episode Title」.mkv", "长寿剧 (2010) {tmdb-90300}"),
+        parentDirectoryName: "长寿剧 (2010) {tmdb-90300}",
+        mediaKind: "tv",
+      }, { tmdb: tmdbMany });
+      expect(s00Title.status).toBe("pending");
+
+      // mixed + specialFromKeywordOnly 通用标记同时试 tv 与 movie 择优（避免撞号 TV 拦截电影）
+      const clashTv: IdentityCandidate = { tmdbId: 5555, mediaType: "tv", title: "无关电视", originalTitle: "Unrelated TV", year: 2008, reason: "TMDB" };
+      const targetMovie: IdentityCandidate = { tmdbId: 5555, mediaType: "movie", title: "目标剧场版", originalTitle: "Target OVA Movie", year: 2020, reason: "TMDB" };
+      const tmdbClash: IdentificationTmdbPort = {
+        search: vi.fn(async () => [clashTv, targetMovie]),
+        getTitle: vi.fn(async (id: number, type: "movie" | "tv") => (type === "movie" ? detail(targetMovie) : detail(clashTv, { seasons: [{ seasonNumber: 1, episodeCount: 12 }] }))),
+        getSeason: vi.fn(async () => []),
+      };
+      const clashRes = await identifyScanFile({
+        file: facts("目标剧场版 [OVA] (2020) {tmdb-5555}.mkv", "动漫电影"),
+        parentDirectoryName: "动漫电影",
+        mediaKind: "mixed",
+      }, { tmdb: tmdbClash });
+      expect(clashRes.status, clashRes.reason).toBe("confirmed");
+      expect(clashRes.title?.type).toBe("movie");
+    });
+
+    it("enforces manual confirmFile episode limits, safe opt-in default, no ghost gaps, and Season 0 parity", async () => {
+      let capturedEpisodes: Array<{ episodeCode: string; obtained: boolean; airStatus: string; metadataStatus: string }> = [];
+      let capturedSeasonTotal = 0;
+      const scope = { accountId: "acct-1", connectedStorageId: "st-1" };
+      const fakePool = { query: vi.fn(async () => ({ rows: [] })) } as unknown as Pool;
+      const fakeService = new IdentificationService({
+        pool: fakePool,
+        scanStore: { getTask: vi.fn(async () => ({ taskId: "t1", status: "completed" })) } as never,
+        identificationStore: {
+          listUnidentifiedFiles: vi.fn(async () => [{ fileId: "f1", parentDirectoryId: "d1", name: "ep.mkv", isDirectory: false, sizeBytes: 100 }]),
+          listAncestors: vi.fn(async () => []),
+          saveManualResultInTransaction: vi.fn(async () => undefined),
+        } as never,
+        libraryStore: {
+          importExistingMediaWithTransactionHooks: vi.fn(async (payload: { season: { totalEpisodes: number }; episodes: typeof capturedEpisodes }) => {
+            capturedSeasonTotal = payload.season.totalEpisodes;
+            capturedEpisodes = payload.episodes;
+          }),
+        } as never,
+        tmdb: {
+          search: vi.fn(async () => []),
+          getTitle: vi.fn(async () => detail(series, { seasons: [{ seasonNumber: 7, episodeCount: 24 }] })),
+          getSeason: vi.fn(async (_id, s) => (s === 7 ? Array.from({ length: 24 }, (_, idx) => ({ episodeNumber: idx + 1, airDate: "2001-05-23", title: `Ep ${idx + 1}` })) : [{ episodeNumber: 1, airDate: "2001-06-01", title: "Special 1" }])),
+        },
+        now: () => "2026-01-01T00:00:00.000Z",
+      });
+
+      // 极大集号与年份误填一律拒绝（即使 allowExtendedEpisodes: true）
+      await expect(fakeService.confirmFile({ scope, taskId: "t1", fileId: "f1", tmdbId: 42009, mediaType: "tv", seasonNumber: 7, episodeNumbers: [100_000_000], allowExtendedEpisodes: true })).rejects.toThrow(/2000/);
+      await expect(fakeService.confirmFile({ scope, taskId: "t1", fileId: "f1", tmdbId: 42009, mediaType: "tv", seasonNumber: 7, episodeNumbers: [2024], allowExtendedEpisodes: true })).rejects.toThrow(/2000/);
+      // 超出动态扩展上限（24 + max(12, ceil(12)) = 36）拒绝
+      await expect(fakeService.confirmFile({ scope, taskId: "t1", fileId: "f1", tmdbId: 42009, mediaType: "tv", seasonNumber: 7, episodeNumbers: [37], allowExtendedEpisodes: true })).rejects.toThrow(/安全扩展上限/);
+      // 缺省未传 allowExtendedEpisodes 不放行超范围集号
+      await expect(fakeService.confirmFile({ scope, taskId: "t1", fileId: "f1", tmdbId: 42009, mediaType: "tv", seasonNumber: 7, episodeNumbers: [26] })).rejects.toThrow(/不在 TMDB 季集资料中/);
+
+      // 显式放行跳号 E26：totalEpisodes 保持 24，不生成 E25 幽灵缺集
+      await fakeService.confirmFile({ scope, taskId: "t1", fileId: "f1", tmdbId: 42009, mediaType: "tv", seasonNumber: 7, episodeNumbers: [26], allowExtendedEpisodes: true });
+      expect(capturedSeasonTotal).toBe(24);
+      expect(capturedEpisodes.find((e) => e.episodeCode === "S07E25")).toBeUndefined();
+      expect(capturedEpisodes.find((e) => e.episodeCode === "S07E26")).toMatchObject({ obtained: true, airStatus: "aired", metadataStatus: "storage_only" });
+
+      // Season 0 未列在 details.seasons 但 getSeason 有资料时允许手动确认
+      await fakeService.confirmFile({ scope, taskId: "t1", fileId: "f1", tmdbId: 42009, mediaType: "tv", seasonNumber: 0, episodeNumbers: [1] });
+      expect(capturedEpisodes.find((e) => e.episodeCode === "S00E01")).toBeDefined();
     });
   });
 });

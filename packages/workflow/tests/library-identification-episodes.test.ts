@@ -192,6 +192,7 @@ describe("quark anime episode parsing and AI fallback", () => {
           tmdbId: 65648,
           seasonNumber: 1,
           episodeNumbers: [99],
+          confidence: "high",
         }),
       },
     );

@@ -133,9 +133,12 @@ export interface ConfirmIdentityInput {
   allowExtendedEpisodes?: boolean;
 }
 
+const MAX_MANUAL_EPISODE_NUMBER = 2000;
+
 /** 判断待确认原因是否属于集号超出 TMDB 默认收录范围，用于界面展示放宽入库选项。 */
 export function isExtendedEpisodeReason(reason: string): boolean {
-  return /超出.*TMDB|不在 TMDB 季集|TMDB.*收录集数|季集范围/i.test(reason);
+  if (/未提供可验证的季集范围|未提供.*季集资料/.test(reason)) return false;
+  return /超出.*TMDB|不在 TMDB 季集|TMDB.*收录集数|超出.*季集范围|超出安全扩展上限/i.test(reason);
 }
 
 export function validateEpisodeNumbers(value: string): { numbers?: number[]; error?: string } {
@@ -147,10 +150,12 @@ export function validateEpisodeNumbers(value: string): { numbers?: number[]; err
     if (range) {
       const first = Number(range[1]); const last = Number(range[2]);
       if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last - first > 49) return { error: "集号范围无效；请输入正整数，且单次最多 50 集。" };
+      if (first > MAX_MANUAL_EPISODE_NUMBER || last > MAX_MANUAL_EPISODE_NUMBER) return { error: `集号须为 1 至 ${MAX_MANUAL_EPISODE_NUMBER} 之间的正整数。` };
       for (let number = first; number <= last; number += 1) numbers.add(number);
     } else {
       const number = Number(token);
       if (!/^\d+$/.test(token) || !Number.isSafeInteger(number) || number < 1) return { error: "集号请使用正整数，可用逗号或范围表示。" };
+      if (number > MAX_MANUAL_EPISODE_NUMBER) return { error: `集号须为 1 至 ${MAX_MANUAL_EPISODE_NUMBER} 之间的正整数。` };
       numbers.add(number);
     }
     if (numbers.size > 50) return { error: "单次最多确认 50 集。" };

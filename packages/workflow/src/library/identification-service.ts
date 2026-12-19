@@ -8,8 +8,10 @@ import { PostgresScanStore } from "./scan-store.js";
 import { PostgresOrganizedIndexStore } from "./organized-index-store.js";
 import { emitLibraryTaskLog, updateLibraryLiveActivity } from "./task-execution-log.js";
 import {
+  buildSeasonEpisodesWithExtensions,
   identifyScanFile,
   inspectFilenameForReuse,
+  MAX_MANUAL_EPISODE_NUMBER,
   type IdentityEvidence,
   type IdentitySuggester,
   type IdentificationResult,
@@ -25,7 +27,7 @@ import {
 
 const IDENTIFICATION_BATCH_SIZE = 20;
 const JOB_LEASE_MS = 10 * 60_000;
-const MAX_CACHED_PROMISES = 256;
+const MAX_CACHED_PROMISES = 1024;
 const CACHE_JOBS = 10;
 const NETWORK_CONCURRENCY = boundedEnv("MEDIA_TRACK_IDENTIFICATION_CONCURRENCY", 5, 1, 20);
 const AI_CONCURRENCY = boundedEnv("MEDIA_TRACK_IDENTIFICATION_AI_CONCURRENCY", 2, 1, 10);
@@ -231,14 +233,13 @@ export class IdentificationService {
               return { result: reusedResult, ancestors: orderedAncestors };
             }
           }
-          const siblingVideoFilenames = this.suggester
-            ? await this.listSiblingVideoFilenames(scope, taskId, file.parentDirectoryId, file.name)
-            : [];
           const result = await identifyScanFile({
             file: scanFile,
             ...(parentDirectoryName === undefined ? {} : { parentDirectoryName }),
             ancestorDirectoryNames,
-            ...(siblingVideoFilenames.length > 0 ? { siblingVideoFilenames } : {}),
+            ...(this.suggester
+              ? { loadSiblingVideoFilenames: () => this.listSiblingVideoFilenames(scope, taskId, file.parentDirectoryId, file.name) }
+              : {}),
             mediaKind: config.mediaKind,
           }, { tmdb: this.cachedTmdb(scope, taskId), ...(this.suggester ? { suggester: this.suggester } : {}) });
           return { result, ancestors: orderedAncestors };
@@ -384,28 +385,64 @@ export class IdentificationService {
     } else {
       if (input.seasonNumber === undefined || !Number.isSafeInteger(input.seasonNumber) || input.seasonNumber < 0 || input.seasonNumber > 99) throw new IdentificationInputError("剧集确认需要有效季号");
       const seasonInfo = details.seasons.find((entry) => entry.seasonNumber === input.seasonNumber);
-      if (!seasonInfo) throw new IdentificationInputError("TMDB 未列出所选季");
-      const seasonMetadata = await this.cachedTmdb(input.scope, input.taskId).getSeason(details.id, input.seasonNumber);
+      if (!seasonInfo && input.seasonNumber !== 0) throw new IdentificationInputError("TMDB 未列出所选季");
+      let seasonMetadata: Array<{ episodeNumber: number; airDate: string | null; title: string }> = [];
+      try {
+        seasonMetadata = await this.cachedTmdb(input.scope, input.taskId).getSeason(details.id, input.seasonNumber);
+      } catch {
+        // 仅当 Season 0 或已知季数时允许继续做安全核验
+      }
       if (!Array.isArray(input.episodeNumbers) || input.episodeNumbers.length < 1 || input.episodeNumbers.length > 50) throw new IdentificationInputError("剧集确认需要 1 到 50 个集号");
       const numbers = [...new Set(input.episodeNumbers)];
-      if (numbers.length !== input.episodeNumbers.length || numbers.some((n) => !Number.isSafeInteger(n) || n < 1)) throw new IdentificationInputError("剧集确认需要使用不重复的正整数集号");
-      const hasExtendedEpisode = numbers.some((n) => !seasonMetadata.some((episode) => episode.episodeNumber === n));
-      const allowExtended = input.allowExtendedEpisodes !== false;
-      if (hasExtendedEpisode && !allowExtended) throw new IdentificationInputError("所选集号不在 TMDB 季集资料中");
+      if (numbers.length !== input.episodeNumbers.length || numbers.some((n) => !Number.isSafeInteger(n) || n < 1 || n > MAX_MANUAL_EPISODE_NUMBER)) {
+        throw new IdentificationInputError(`剧集确认需要使用 1 至 ${MAX_MANUAL_EPISODE_NUMBER} 之间的不重复正整数集号`);
+      }
+      const allowExtended = input.allowExtendedEpisodes === true;
       const baseTotal = Math.max(seasonInfo?.episodeCount ?? 0, ...seasonMetadata.map((episode) => episode.episodeNumber));
-      const total = hasExtendedEpisode ? Math.max(baseTotal, ...numbers) : baseTotal;
+      const hasExtendedEpisode = seasonMetadata.length > 0
+        ? numbers.some((n) => n > baseTotal || !seasonMetadata.some((episode) => episode.episodeNumber === n))
+        : (baseTotal === 0 || numbers.some((n) => n > baseTotal));
+      if (!seasonInfo && seasonMetadata.length === 0 && !allowExtended) {
+        throw new IdentificationInputError("TMDB 未提供所选季的季集资料");
+      }
+      if (hasExtendedEpisode && !allowExtended) {
+        throw new IdentificationInputError(
+          baseTotal === 0
+            ? "TMDB 未提供可验证的季集范围，请勾选允许超出集号后再确认"
+            : "所选集号不在 TMDB 季集资料中",
+        );
+      }
+      const maxAllowedOverflow = Math.min(50, Math.max(12, Math.ceil(baseTotal * 0.5)));
+      const maxAllowedEpisode = Math.min(MAX_MANUAL_EPISODE_NUMBER, baseTotal + maxAllowedOverflow);
+      if (hasExtendedEpisode && numbers.some((n) => n > maxAllowedEpisode)) {
+        throw new IdentificationInputError(
+          `所选集号超出安全扩展上限（TMDB 收录至第 ${baseTotal} 集，手动最多扩展至第 ${maxAllowedEpisode} 集）`,
+        );
+      }
       const aired = seasonMetadata.filter((episode) => !episode.airDate || episode.airDate <= this.now().slice(0, 10)).map((episode) => episode.episodeNumber);
-      const baseLatestAired = Math.max(0, ...aired);
-      const latestAiredEpisode = hasExtendedEpisode && (seasonMetadata.length === 0 || baseLatestAired >= baseTotal)
-        ? total
-        : baseLatestAired;
+      const baseLatestAired = seasonMetadata.length > 0 ? Math.max(0, ...aired) : baseTotal;
       const seasonNo = input.seasonNumber;
-      season = { id: titleId + "_s" + seasonNo, mediaTitleId: titleId, seasonNumber: seasonNo, status: "active", qualityPreference: "", storageDirectoryId: file.parentDirectoryId,
-        totalEpisodes: total, latestAiredEpisode, latestAiredSource: "metadata", autoAcquire: false };
-      episodes = createEpisodeStates({ trackedSeasonId: season.id, seasonNumber: seasonNo, totalEpisodes: total, latestAiredEpisode: season.latestAiredEpisode }).map((state) => {
-        const number = Number(state.episodeCode.match(/E(\d+)$/)?.[1]);
-        const metadata = seasonMetadata.find((episode) => episode.episodeNumber === number);
-        return metadata ? { ...state, airDate: metadata.airDate, title: metadata.title || state.title } : state;
+      // 保持 tracked_seasons.totalEpisodes 为 TMDB 真实收录集数，不为扩展集虚高拉升，也不为跳号空洞生成幽灵缺集。
+      season = {
+        id: titleId + "_s" + seasonNo,
+        mediaTitleId: titleId,
+        seasonNumber: seasonNo,
+        status: "active",
+        qualityPreference: "",
+        storageDirectoryId: file.parentDirectoryId,
+        totalEpisodes: baseTotal,
+        latestAiredEpisode: baseLatestAired,
+        latestAiredSource: seasonMetadata.length > 0 ? "metadata" : "unknown",
+        autoAcquire: false,
+      };
+      episodes = buildSeasonEpisodesWithExtensions({
+        trackedSeasonId: season.id,
+        seasonNumber: seasonNo,
+        baseTotal,
+        latestAiredEpisode: baseLatestAired,
+        seasonMetadata,
+        extendedEpisodeNumbers: hasExtendedEpisode ? numbers.filter((n) => n > baseTotal) : [],
+        fileId: file.fileId,
       });
       episodeCodes = numbers.map((number) => episodeCode(season.seasonNumber, number));
       if (hasExtendedEpisode) {
@@ -527,32 +564,32 @@ export class IdentificationService {
     const cacheKey = `${scope.accountId}\0${scope.connectedStorageId}\0${taskId}\0${parentDirectoryId}`;
     let pending = this.siblingCaches.get(cacheKey);
     if (!pending) {
+      const extensions = [...VIDEO_EXTENSIONS_WITHOUT_DOT];
       pending = this.pool
         .query<{ name: string }>(
           "SELECT name FROM library_scan_task_files " +
             "WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3 AND parent_directory_id=$4 AND is_directory=false " +
-            "ORDER BY name LIMIT 80",
-          [scope.accountId, scope.connectedStorageId, taskId, parentDirectoryId],
+            "AND LOWER(SUBSTRING(name FROM '\\.([^.]+)$')) = ANY($5::text[]) " +
+            "ORDER BY name LIMIT 400",
+          [scope.accountId, scope.connectedStorageId, taskId, parentDirectoryId, extensions],
         )
-        .then((res) =>
-          res.rows
-            .map((row) => row.name)
-            .filter((name) => {
-              const ext = name.split(".").at(-1)?.toLowerCase() ?? "";
-              return VIDEO_EXTENSIONS_WITHOUT_DOT.has(ext);
-            }),
-        )
+        .then((res) => res.rows.map((row) => row.name))
         .catch(() => {
           this.siblingCaches.delete(cacheKey);
           return [];
         });
       this.siblingCaches.set(cacheKey, pending);
-      if (this.siblingCaches.size > 64) {
+      if (this.siblingCaches.size > 256) {
         this.siblingCaches.delete(this.siblingCaches.keys().next().value!);
       }
     }
     const all = await pending;
-    return all.filter((name) => name !== excludeFileName).slice(0, 20);
+    const pivot = all.indexOf(excludeFileName);
+    if (pivot < 0) return all.slice(0, 20);
+    const start = Math.max(0, pivot - 10);
+    const end = Math.min(all.length, start + 21);
+    const adjustedStart = Math.max(0, end - 21);
+    return all.slice(adjustedStart, end).filter((name) => name !== excludeFileName).slice(0, 20);
   }
 
   private kickDrain(scope: ScanScope): void {

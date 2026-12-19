@@ -391,14 +391,17 @@ export class TmdbMetadataProvider {
     );
   }
 
-  /** 安全读取剧集组详情：404 或异常时返回 null，不阻断识别主流程。 */
+  /** 安全读取剧集组详情：仅 404 时返回 null，瞬时错误向上抛出以便外层缓存失效重试。 */
   async getTvEpisodeGroupDetail(groupId: string): Promise<TmdbEpisodeGroupDetails | null> {
     const normalized = groupId.trim();
     if (!normalized) return null;
     try {
       return await this.getTvEpisodeGroup(normalized);
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof TmdbNotFoundError || (error instanceof TmdbHttpError && error.status === 404)) {
+        return null;
+      }
+      throw error;
     }
   }
 

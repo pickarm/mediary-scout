@@ -2072,4 +2072,17 @@ describe("TmdbMetadataProvider.findByImdbId", () => {
     // 非 404 错误（500）透传抛出
     await expect(provider.findByImdbId("tt5000500")).rejects.toThrow(/500/);
   });
+
+  it("getTvEpisodeGroupDetail returns null only on 404 and rethrows transient errors", async () => {
+    const provider = new TmdbMetadataProvider({
+      readToken: "token-1",
+      baseURL: "https://tmdb.example",
+      fetchJson: async (url) => {
+        if (url.includes("/missing")) throw new TmdbNotFoundError("not found");
+        throw new Error("HTTP 500 internal error");
+      },
+    });
+    expect(await provider.getTvEpisodeGroupDetail("missing")).toBeNull();
+    await expect(provider.getTvEpisodeGroupDetail("transient")).rejects.toThrow(/500/);
+  });
 });
