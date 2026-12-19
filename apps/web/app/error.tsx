@@ -1,6 +1,8 @@
 "use client";
 
+import { useEffect } from "react";
 import { TriangleAlert } from "lucide-react";
+import { reportClientSystemLog } from "../components/system-log-client-reporter";
 
 /** Root error boundary. Before this existed, any server-render crash (e.g. every
  *  TMDB access unreachable on a GFW-blocked deployment, issue #134) fell through
@@ -14,6 +16,18 @@ export default function AppError({
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  useEffect(() => {
+    reportClientSystemLog({
+      level: "error",
+      category: "client",
+      action: "页面渲染崩溃",
+      message: error.message || "页面渲染失败",
+      ...(error.name ? { errorName: error.name } : {}),
+      ...(error.digest ? { errorDigest: error.digest } : {}),
+      ...(error.stack ? { stack: error.stack } : {}),
+    });
+  }, [error]);
+
   return (
     <div className="quiet-state" role="alert">
       <TriangleAlert size={28} aria-hidden />

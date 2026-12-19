@@ -1,6 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isAccountAuthEnabled, resolveSafeNextPath } from "./lib/auth-mode";
 import { evaluateProxyAuth, isCookieSecure } from "./lib/proxy-auth";
+import { describeOperationFromRequest } from "./lib/system-log-redact";
+import { recordSystemLog } from "./lib/system-log-store";
 
 /**
  * §7 P1 + 巡影 Fork 默认强制登录门禁（Next 16 "proxy" 约定，运行于 Node.js 运行时）。
@@ -24,14 +26,39 @@ const HANDLER_GUARDED_API_PREFIXES = [
   "/api/update/hold",
 ];
 
+function auditWriteRequest(request: NextRequest): void {
+  try {
+    const method = request.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return;
+    const pathname = request.nextUrl.pathname;
+    if (pathname.startsWith("/api/system/logs")) return;
+    const isServerAction = request.headers.has("next-action");
+    const described = describeOperationFromRequest(method, pathname, isServerAction);
+    recordSystemLog({
+      level: "info",
+      category: described.category,
+      source: "proxy",
+      action: described.action,
+      message: `${method} ${pathname}`,
+      method,
+      path: `${pathname}${request.nextUrl.search ?? ""}`,
+      ...(isServerAction ? { context: { serverAction: true } } : {}),
+    });
+  } catch {
+    // 审计记录失败绝不得阻断正常业务请求
+  }
+}
+
 export async function proxy(request: NextRequest): Promise<NextResponse> {
   if (process.env.MEDIA_TRACK_DEMO_MODE === "1") {
     return NextResponse.next();
   }
   if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
+    auditWriteRequest(request);
     return NextResponse.next();
   }
   if (process.env.MEDIA_TRACK_DESKTOP === "1" && process.env.MEDIA_TRACK_MULTI_USER !== "1") {
+    auditWriteRequest(request);
     return NextResponse.next();
   }
 
@@ -41,10 +68,25 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
     accountAuthEnabled: isAccountAuthEnabled(),
   });
   if (decision.allow) {
+    auditWriteRequest(request);
     return NextResponse.next();
   }
 
   const { pathname, search } = request.nextUrl;
+  try {
+    recordSystemLog({
+      level: "warn",
+      category: "auth",
+      source: "proxy",
+      action: "拦截未登录访问",
+      message: `未授权访问 ${pathname}，已跳转登录页。`,
+      method: request.method,
+      path: `${pathname}${search ?? ""}`,
+      statusCode: 307,
+    });
+  } catch {
+    // 忽略日志记录异常
+  }
   const url = request.nextUrl.clone();
   url.pathname = "/login";
   url.search = "";

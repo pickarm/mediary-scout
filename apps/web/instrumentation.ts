@@ -1,3 +1,5 @@
+import type { Instrumentation } from "next";
+
 /**
  * Next.js instrumentation: runs once when the server process starts. We use it
  * to start the in-process queue worker so that a browser "获取" click actually
@@ -8,6 +10,10 @@ export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") {
     return;
   }
+  const { installSystemLogCapture } = await import("./lib/system-log-capture");
+  installSystemLogCapture();
+  const { recordSystemLog } = await import("./lib/system-log-store");
+
   // Opt-in outbound proxy: Node's built-in fetch (undici) ignores HTTP_PROXY /
   // HTTPS_PROXY on its own, so a self-hoster behind the GFW who sets them in
   // docker-compose still couldn't reach api.themoviedb.org directly (#68).
@@ -42,4 +48,58 @@ export async function register(): Promise<void> {
   startMessagingWorker();
   const { startDoubanSyncWorker } = await import("./lib/douban-sync-worker");
   startDoubanSyncWorker();
+
+  recordSystemLog({
+    level: "info",
+    category: "system",
+    source: "server",
+    action: "系统服务启动完成",
+    message: proxy.enabled
+      ? `已完成启动迁移并拉起全部后台工作线程（已启用出站代理：${proxy.proxyDisplay}）。`
+      : "已完成启动迁移并拉起全部后台工作线程。",
+  });
 }
+
+export const onRequestError: Instrumentation.onRequestError = async (
+  error,
+  request,
+  context,
+): Promise<void> => {
+  if (process.env.NEXT_RUNTIME !== "nodejs") {
+    return;
+  }
+  try {
+    const { recordSystemLog } = await import("./lib/system-log-store");
+    const { describeOperationFromRequest } = await import("./lib/system-log-redact");
+    const err = error instanceof Error ? error : null;
+    const digest =
+      error && typeof error === "object" && "digest" in error && typeof error.digest === "string"
+        ? error.digest
+        : undefined;
+    const described = describeOperationFromRequest(
+      request.method,
+      request.path,
+      context.routeType === "action",
+    );
+    recordSystemLog({
+      level: "error",
+      category: described.category,
+      source: "request-error",
+      action: `${described.action}出错`,
+      message: err?.message || String(error ?? "服务端请求异常"),
+      method: request.method,
+      path: request.path,
+      ...(err?.name ? { errorName: err.name } : {}),
+      ...(digest ? { errorDigest: digest } : {}),
+      ...(err?.stack ? { stack: err.stack } : {}),
+      context: {
+        routerKind: context.routerKind,
+        routePath: context.routePath,
+        routeType: context.routeType,
+        ...(context.renderSource ? { renderSource: context.renderSource } : {}),
+      },
+    });
+  } catch {
+    // 错误记录自身失败不得干扰 Next.js 默认错误处理
+  }
+};

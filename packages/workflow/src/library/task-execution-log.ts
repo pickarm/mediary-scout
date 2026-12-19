@@ -62,9 +62,12 @@ interface ScopeBucket {
   lastTouchedAt: number;
 }
 
+export type LibraryTaskLogSink = (entry: LibraryTaskLogEntry) => void;
+
 interface LibraryTaskLogHub {
   seq: number;
   buckets: Map<string, ScopeBucket>;
+  sinks?: Set<LibraryTaskLogSink>;
 }
 
 const MAX_LOGS_PER_SCOPE = 300;
@@ -74,7 +77,10 @@ const GLOBAL_KEY = "__mediaryLibraryTaskLogHub_v1" as const;
 function getHub(): LibraryTaskLogHub {
   const host = globalThis as typeof globalThis & { [GLOBAL_KEY]?: LibraryTaskLogHub };
   if (!host[GLOBAL_KEY]) {
-    host[GLOBAL_KEY] = { seq: 0, buckets: new Map<string, ScopeBucket>() };
+    host[GLOBAL_KEY] = { seq: 0, buckets: new Map<string, ScopeBucket>(), sinks: new Set<LibraryTaskLogSink>() };
+  }
+  if (!host[GLOBAL_KEY]!.sinks) {
+    host[GLOBAL_KEY]!.sinks = new Set<LibraryTaskLogSink>();
   }
   return host[GLOBAL_KEY]!;
 }
@@ -172,6 +178,15 @@ export function emitLibraryTaskLog(input: EmitLibraryTaskLogInput): LibraryTaskL
   }
 
   broadcast(bucket, { type: "log", entry });
+  if (hub.sinks && hub.sinks.size > 0) {
+    for (const sink of [...hub.sinks]) {
+      try {
+        sink(entry);
+      } catch {
+        // 全局日志汇入失败不得中断业务任务执行
+      }
+    }
+  }
   return entry;
 }
 
@@ -233,8 +248,17 @@ export function subscribeLibraryTaskEvents(
   };
 }
 
+export function registerLibraryTaskLogSink(sink: LibraryTaskLogSink): () => void {
+  const hub = getHub();
+  hub.sinks!.add(sink);
+  return () => {
+    hub.sinks?.delete(sink);
+  };
+}
+
 export function resetLibraryTaskLogHubForTest(): void {
   const hub = getHub();
   hub.seq = 0;
   hub.buckets.clear();
+  hub.sinks?.clear();
 }

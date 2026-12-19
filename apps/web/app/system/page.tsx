@@ -5,6 +5,7 @@ import { globalNavHref } from "@media-track/workflow";
 import { AppSidebar } from "../../components/app-sidebar";
 import { GitHubNameplate } from "../../components/github-nameplate";
 import { SystemInfoPanel } from "../../components/system-info-panel";
+import { SystemLogsPanel } from "../../components/system-logs-panel";
 import { isDemoMode } from "../../lib/demo-mode";
 import { resolveCurrentIsOwner } from "../../lib/settings-attention-server";
 import { collectSystemInfo } from "../../lib/system-info-server";
@@ -66,7 +67,7 @@ async function SystemSurface({ searchParams }: { searchParams: Promise<{ w?: str
         <div className="section-heading library-heading">
           <div>
             <h1>系统信息</h1>
-            <p>查看数据库连接、Redis 缓存、系统版本、持续运行时间与入库影片统计</p>
+            <p>查看数据库连接、Redis 缓存、系统版本、运行时间、入库统计与系统操作/错误日志</p>
           </div>
         </div>
         <SystemInfoPanel
@@ -74,6 +75,14 @@ async function SystemSurface({ searchParams }: { searchParams: Promise<{ w?: str
           libraryHref={libraryHref}
           settingsUpdateHref={settingsUpdateHref}
         />
+        {canViewInfraDetails ? (
+          <SystemLogsPanel />
+        ) : !isDemoMode() ? (
+          <section className="panel" style={{ marginTop: 20, maxWidth: "none" }}>
+            <h2 className="panel-title">系统操作与错误日志</h2>
+            <p className="panel-note">系统操作与错误日志仅限站主查看与下载。</p>
+          </section>
+        ) : null}
         <GitHubNameplate />
       </main>
     </div>

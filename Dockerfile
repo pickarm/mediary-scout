@@ -107,5 +107,7 @@ COPY --from=builder /app/scripts/reset-password.mjs ./scripts/reset-password.mjs
 # compares the two and fails loudly on mismatch, so a silent rollback can't slip through.
 COPY --from=builder /app/BUILD_COMMIT ./BUILD_COMMIT
 COPY --from=builder /app/BUILD_VERSION ./BUILD_VERSION
+ENV MEDIA_TRACK_LOG_DIR=/app/logs
+RUN mkdir -p /app/logs
 EXPOSE 3000
 CMD ["node", "apps/web/server.js"]
