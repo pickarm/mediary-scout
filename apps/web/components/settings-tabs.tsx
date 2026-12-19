@@ -18,7 +18,7 @@ function isObserved(tab: SettingsTabId): tab is ObservedSettingsTabId {
 }
 
 /**
- * 设置页 tab 壳：六个 slot 常挂载（Suspense 流式照旧），按当前 tab 显隐。
+ * 设置页 tab 壳：七个 slot 常挂载（Suspense 流式照旧），按当前 tab 显隐。
  * - tab 状态 = ?tab=（router.replace 软导航，保留 ?w）。
  * - 「账号」「更新」的可见性不读服务端 flag（cacheComponents 会把
  *   build 时的 env 值烤进静态壳，docker 镜像 build/run 环境不同——
@@ -30,6 +30,7 @@ export function SettingsTabs(props: {
   services: ReactNode;
   preferences: ReactNode;
   patrol: ReactNode;
+  messaging: ReactNode;
   update: ReactNode;
   account: ReactNode;
 }) {
@@ -90,6 +91,7 @@ export function SettingsTabs(props: {
     { id: "services", content: props.services },
     { id: "preferences", content: props.preferences },
     { id: "patrol", content: props.patrol },
+    { id: "messaging", content: props.messaging },
     { id: "update", content: props.update },
     { id: "account", content: props.account },
   ];

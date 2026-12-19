@@ -1,6 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { querySystemLogs, resetSystemLogStoreForTest } from "../system-log-store";
 import { sendMessagingNotifications } from "./proactive-notify";
 import type { MessagingConnection, MessageReply } from "./types";
+import {
+  WeixinApiError,
+  WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT,
+  isWeixinContextTokenExpiredError,
+} from "./weixin";
 
 function makeConn(platform: MessagingConnection["platform"], overrides: Partial<MessagingConnection> = {}): MessagingConnection {
   return {
@@ -55,6 +61,10 @@ describe("proactive IM notifications", () => {
     });
   });
 
+  beforeEach(() => {
+    resetSystemLogStoreForTest({ logDir: null });
+  });
+
   it("skips Weixin gracefully without error when no owner inbound context token exists, and isolates transport errors", async () => {
     const warn = vi.spyOn(console, "log").mockImplementation(() => undefined);
     const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -73,7 +83,114 @@ describe("proactive IM notifications", () => {
     );
     expect(result.skipped).toEqual(["weixin"]);
     expect(result.failures).toEqual([{ platform: "telegram", error: "tg unreachable" }]);
+    const logs = await querySystemLogs({ scope: "errors", category: "messaging" });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]?.action).toBe("Telegram主动推送失败");
     warn.mockRestore();
     err.mockRestore();
+  });
+
+  it("records clear Chinese diagnosis to system error logs when Weixin returns ret=-2 / prepare failed", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const result = await sendMessagingNotifications(
+      { accountId: "acct_default", title: "通知标题", text: "通知内容" },
+      {
+        loadConnections: async () => [makeConn("weixin")],
+        loadLatestOwnerConversation: async () => ({
+          conversationId: "wx_user_1",
+          replyToken: "secret_ctx_tok_never_log",
+        }),
+        transportFor: () => ({
+          start: async () => undefined,
+          send: async () => {
+            throw new WeixinApiError("sendmessage", -2, undefined, "prepare failed");
+          },
+        }),
+      },
+    );
+
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0]?.platform).toBe("weixin");
+    const failureText = result.failures[0]?.error ?? "";
+    expect(failureText).toContain(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT);
+    expect(failureText.split(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT)).toHaveLength(2);
+    expect(failureText).toContain("ret=-2");
+    expect(failureText).toContain("prepare failed");
+    expect(failureText).not.toContain("secret_ctx_tok_never_log");
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT));
+
+    const logs = await querySystemLogs({ scope: "errors", category: "messaging" });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatchObject({
+      level: "error",
+      category: "messaging",
+      source: "worker",
+      action: "微信主动推送会话凭证失效",
+      accountId: "acct_default",
+      context: {
+        platform: "weixin",
+        connectionId: "conn_weixin",
+        reason: "context_token_expired",
+        ret: -2,
+        api: "sendmessage",
+      },
+    });
+    expect(logs[0]?.message).toContain(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT);
+    expect(JSON.stringify(logs[0])).not.toContain("secret_ctx_tok_never_log");
+    errSpy.mockRestore();
+  });
+
+  it("diagnoses plain Error containing prepare failed or ret=-2 without misclassifying ret=-20 or getupdates", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    expect(isWeixinContextTokenExpiredError(new WeixinApiError("sendmessage", -20, undefined, "other"))).toBe(false);
+    expect(isWeixinContextTokenExpiredError(new WeixinApiError("getupdates", -2, undefined, "bad cursor"))).toBe(false);
+    expect(isWeixinContextTokenExpiredError(new Error("rpc error: ret=-20"))).toBe(false);
+    expect(isWeixinContextTokenExpiredError(new Error("prepare failed"))).toBe(true);
+    expect(isWeixinContextTokenExpiredError(new Error("sendmessage 失败：ret=-2"))).toBe(true);
+
+    const result = await sendMessagingNotifications(
+      { accountId: "acct_default", title: "测试", text: "内容" },
+      {
+        loadConnections: async () => [makeConn("weixin")],
+        loadLatestOwnerConversation: async () => ({
+          conversationId: "wx_user_1",
+          replyToken: "ctx_tok_123",
+        }),
+        transportFor: () => ({
+          start: async () => undefined,
+          send: async () => {
+            throw new Error("sendmessage failed: prepare failed");
+          },
+        }),
+      },
+    );
+    expect(result.failures[0]?.error).toContain(WEIXIN_CONTEXT_TOKEN_EXPIRED_HINT);
+
+    await sendMessagingNotifications(
+      { accountId: "acct_default", title: "测试", text: "内容" },
+      {
+        loadConnections: async () => [makeConn("weixin", { id: "conn_wx_2" })],
+        loadLatestOwnerConversation: async () => ({
+          conversationId: "wx_user_1",
+          replyToken: "ctx_tok_456",
+        }),
+        transportFor: () => ({
+          start: async () => undefined,
+          send: async () => {
+            throw new WeixinApiError("sendmessage", -20, undefined, "other error");
+          },
+        }),
+      },
+    );
+
+    const logs = await querySystemLogs({ scope: "errors", category: "messaging" });
+    expect(logs).toHaveLength(2);
+    expect(logs.find((entry) => entry.context?.connectionId === "conn_weixin")?.action).toBe(
+      "微信主动推送会话凭证失效",
+    );
+    expect(logs.find((entry) => entry.context?.connectionId === "conn_wx_2")?.action).toBe(
+      "微信主动推送失败",
+    );
+    errSpy.mockRestore();
   });
 });

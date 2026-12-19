@@ -10,6 +10,7 @@ import {
 describe("resolveSettingsTab", () => {
   it("已知 tab 原样返回", () => {
     expect(resolveSettingsTab("patrol", false)).toBe("patrol");
+    expect(resolveSettingsTab("messaging", false)).toBe("messaging");
     expect(resolveSettingsTab("services", false)).toBe("services");
   });
 
@@ -54,10 +55,20 @@ describe("settingsTabQuery", () => {
   });
 });
 
-describe("update tab", () => {
-  it("is listed after 巡检与通知", () => {
+describe("messaging tab", () => {
+  it("排在巡检与通知之后、更新之前，并支持 URL 参数直达", () => {
     const ids = SETTINGS_TABS.map((tab) => tab.id);
-    expect(ids.indexOf("update")).toBe(ids.indexOf("patrol") + 1);
+    expect(ids.indexOf("messaging")).toBe(ids.indexOf("patrol") + 1);
+    expect(ids.indexOf("update")).toBe(ids.indexOf("messaging") + 1);
+    expect(resolveSettingsTab("messaging", {})).toBe("messaging");
+    expect(settingsTabQuery(new URLSearchParams("w=abc"), "messaging")).toBe("tab=messaging&w=abc");
+  });
+});
+
+describe("update tab", () => {
+  it("is listed after 消息机器人", () => {
+    const ids = SETTINGS_TABS.map((tab) => tab.id);
+    expect(ids.indexOf("update")).toBe(ids.indexOf("messaging") + 1);
   });
   it("is observed: a deep link falls back to drives until its slot renders", () => {
     expect(resolveSettingsTab("update", {})).toBe("drives");
@@ -66,12 +77,13 @@ describe("update tab", () => {
 });
 
 describe("SETTINGS_TABS", () => {
-  it("六个 tab、顺序与标签固定", () => {
+  it("七个 tab、顺序与标签固定", () => {
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual([
       "drives",
       "services",
       "preferences",
       "patrol",
+      "messaging",
       "update",
       "account",
     ]);
@@ -80,6 +92,7 @@ describe("SETTINGS_TABS", () => {
       "资源与服务",
       "获取偏好",
       "巡检与通知",
+      "消息机器人",
       "更新",
       "账号",
     ]);

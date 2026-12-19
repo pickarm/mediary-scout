@@ -1,11 +1,12 @@
 import { getLibraryPool } from "../library-runtime";
+import { recordSystemLog, type RecordSystemLogInput } from "../system-log-store";
 import { getWorkflowRepository } from "../workflow-runtime";
 import { readMessagingConnections, type MessagingConfigRepository } from "./config";
 import { createFeishuTransport } from "./feishu";
 import { PostgresMessagingStore } from "./store";
 import { createTelegramTransport } from "./telegram";
 import type { MessagingConnection, MessagingPlatform, MessagingTransport } from "./types";
-import { createWeixinTransport } from "./weixin";
+import { createWeixinTransport, formatWeixinPushError, WeixinApiError } from "./weixin";
 
 export interface ProactiveMessagingInput {
   accountId: string;
@@ -28,6 +29,7 @@ export interface ProactiveMessagingDeps {
     requireReplyToken: boolean,
   ) => Promise<{ conversationId: string; replyToken: string | null } | null>;
   transportFor?: (platform: MessagingPlatform) => MessagingTransport;
+  recordLog?: ((input: RecordSystemLogInput) => unknown) | undefined;
 }
 
 /** 向账号下所有已启用的 IM 消息机器人（飞书 / Telegram / 微信）主动发送通知，单渠道异常不影响其他渠道与主流程。 */
@@ -97,9 +99,58 @@ export async function sendMessagingNotifications(
           result.sent.push("weixin");
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const weixinDiag =
+          connection.platform === "weixin"
+            ? formatWeixinPushError(error)
+            : null;
+        const message = weixinDiag ? weixinDiag.message : rawMessage;
+        const contextTokenExpired = weixinDiag?.contextTokenExpired ?? false;
         result.failures.push({ platform: connection.platform, error: message });
-        console.error(`[messaging-notify] 推送 ${connection.platform} 失败: ${message}`);
+        if (contextTokenExpired) {
+          console.error(
+            `[messaging-notify] 推送 weixin 失败（会话凭证已失效）: ${message}`,
+          );
+        } else {
+          console.error(`[messaging-notify] 推送 ${connection.platform} 失败: ${message}`);
+        }
+        try {
+          const recordLog = deps.recordLog ?? recordSystemLog;
+          const platformLabel =
+            connection.platform === "weixin"
+              ? "微信"
+              : connection.platform === "feishu"
+                ? "飞书"
+                : "Telegram";
+          const errorName = error instanceof Error && error.name ? error.name : undefined;
+          const apiCodeContext: Record<string, unknown> =
+            error instanceof WeixinApiError
+              ? {
+                  ...(error.ret !== undefined ? { ret: error.ret } : {}),
+                  ...(error.errcode !== undefined ? { errcode: error.errcode } : {}),
+                  ...(error.api ? { api: error.api } : {}),
+                }
+              : {};
+          recordLog({
+            level: "error",
+            category: "messaging",
+            source: "worker",
+            action: contextTokenExpired
+              ? "微信主动推送会话凭证失效"
+              : `${platformLabel}主动推送失败`,
+            message: contextTokenExpired ? message : `${platformLabel}主动推送失败：${message}`,
+            accountId: input.accountId,
+            ...(errorName ? { errorName } : {}),
+            context: {
+              platform: connection.platform,
+              connectionId: connection.id,
+              ...(contextTokenExpired ? { reason: "context_token_expired" } : {}),
+              ...apiCodeContext,
+            },
+          });
+        } catch {
+          // 系统日志写入失败不得影响其他渠道与主流程
+        }
       }
     }),
   );

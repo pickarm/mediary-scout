@@ -5,6 +5,7 @@ export const SETTINGS_TABS = [
   { id: "services", label: "资源与服务" },
   { id: "preferences", label: "获取偏好" },
   { id: "patrol", label: "巡检与通知" },
+  { id: "messaging", label: "消息机器人" },
   { id: "update", label: "更新" },
   { id: "account", label: "账号" },
 ] as const;

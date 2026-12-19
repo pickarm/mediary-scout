@@ -186,12 +186,14 @@ export default function SettingsPage({
                     <PushNotificationSection />
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <MessagingSection />
-                  </Suspense>
-                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <DoubanWishSection />
                   </Suspense>
                 </>
+              }
+              messaging={
+                <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                  <MessagingSection />
+                </Suspense>
               }
               update={
                 <Suspense fallback={null}>
