@@ -4,6 +4,7 @@ import {
   extractLandedMediaEvents,
   refreshConfiguredMediaServers,
   refreshEmbyOrJellyfin,
+  refreshEmbyOrJellyfinTargeted,
   refreshPlexLibrary,
   validateMediaServerUrl,
   type MediaServerFetch,
@@ -370,6 +371,187 @@ describe("media-server-refresh", () => {
       expect(out.refreshed).toEqual([]);
       expect(out.failures).toHaveLength(1);
       expect(out.failures[0]?.error).not.toContain("secret_key_leak");
+    });
+  });
+
+  describe("Emby / Jellyfin targeted tiered refresh", () => {
+    it("prefers POST /Library/Media/Updated with exact Updates payload when embyPaths are supplied", async () => {
+      const calls: Array<{ url: string; method: string; body?: string; headers?: Record<string, string> }> = [];
+      const fakeFetch: MediaServerFetch = async (url, init) => {
+        calls.push({
+          url,
+          method: init.method,
+          ...(init.body !== undefined ? { body: init.body } : {}),
+          ...(init.headers !== undefined ? { headers: init.headers } : {}),
+        });
+        return { ok: true, status: 204, text: async () => "" };
+      };
+
+      const res = await refreshEmbyOrJellyfinTargeted({
+        kind: "emby",
+        baseUrl: "http://192.168.100.1:8096/",
+        apiKey: "emby_key",
+        embyPaths: ["/emby/movies/沙丘2 (2024)/沙丘2.strm", "/emby/movies/沙丘2 (2024)/沙丘2.strm"],
+        fetchImpl: fakeFetch,
+      });
+
+      expect(res).toEqual({
+        mode: "path_updated",
+        refreshedPaths: ["/emby/movies/沙丘2 (2024)/沙丘2.strm"],
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.url).toBe("http://192.168.100.1:8096/Library/Media/Updated");
+      expect(calls[0]?.method).toBe("POST");
+      expect(calls[0]?.headers?.["X-Emby-Token"]).toBe("emby_key");
+      expect(JSON.parse(calls[0]!.body!)).toEqual({
+        Updates: [{ Path: "/emby/movies/沙丘2 (2024)/沙丘2.strm", UpdateType: "Modified" }],
+      });
+    });
+
+    it("falls back to GET /Library/VirtualFolders + POST /Items/{id}/Refresh when /Library/Media/Updated fails", async () => {
+      const hitUrls: string[] = [];
+      const fakeFetch: MediaServerFetch = async (url) => {
+        hitUrls.push(url);
+        if (url.endsWith("/Library/Media/Updated")) {
+          return { ok: false, status: 404, text: async () => "Not Found" };
+        }
+        if (url.endsWith("/Library/VirtualFolders")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify([
+                { Name: "All", ItemId: "lib_all", Locations: ["/emby"] },
+                { Name: "Movies", ItemId: "lib_movies", Locations: ["/emby/movies"] },
+                { Name: "TV", ItemId: "lib_tv", Locations: ["/emby/tv"] },
+              ]),
+          };
+        }
+        return { ok: true, status: 204, text: async () => "" };
+      };
+
+      const res = await refreshEmbyOrJellyfinTargeted({
+        kind: "jellyfin",
+        baseUrl: "http://192.168.100.1:8097",
+        apiKey: "jkey",
+        embyPaths: ["/emby/movies/Dune/Dune.strm"],
+        fetchImpl: fakeFetch,
+      });
+
+      expect(res).toEqual({
+        mode: "virtual_folder_refresh",
+        refreshedFolderIds: ["lib_movies"],
+      });
+      expect(hitUrls).toEqual([
+        "http://192.168.100.1:8097/Library/Media/Updated",
+        "http://192.168.100.1:8097/Library/VirtualFolders",
+        "http://192.168.100.1:8097/Items/lib_movies/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default",
+      ]);
+    });
+
+    it("seamlessly falls back to full POST /Library/Refresh when targeted endpoints fail or no paths match", async () => {
+      const hitUrls: string[] = [];
+      const fakeFetch: MediaServerFetch = async (url) => {
+        hitUrls.push(url);
+        if (url.endsWith("/Library/Media/Updated")) {
+          return { ok: false, status: 500, text: async () => "error" };
+        }
+        if (url.endsWith("/Library/VirtualFolders")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify([{ Name: "Other", ItemId: "lib_other", Locations: ["/other"] }]),
+          };
+        }
+        return { ok: true, status: 204, text: async () => "" };
+      };
+
+      const res = await refreshEmbyOrJellyfinTargeted({
+        kind: "emby",
+        baseUrl: "http://192.168.100.1:8096",
+        apiKey: "ekey",
+        embyPaths: ["/emby/movies/Dune/Dune.strm"],
+        fetchImpl: fakeFetch,
+      });
+
+      expect(res).toEqual({ mode: "full_refresh" });
+      expect(hitUrls).toEqual([
+        "http://192.168.100.1:8096/Library/Media/Updated",
+        "http://192.168.100.1:8096/Library/VirtualFolders",
+        "http://192.168.100.1:8096/Library/Refresh",
+      ]);
+    });
+
+    it("automatically uses targeted refresh inside refreshConfiguredMediaServers when items include embyPaths", async () => {
+      const hitUrls: string[] = [];
+      const fakeFetch: MediaServerFetch = async (url) => {
+        hitUrls.push(url);
+        return { ok: true, status: 204, text: async () => "" };
+      };
+
+      const settingsMap = new Map<string, string>([
+        ["media_server_emby_url", "http://192.168.100.1:8096"],
+        ["media_server_emby_api_key", "ekey"],
+      ]);
+
+      const out = await refreshConfiguredMediaServers({
+        repository: { getSetting: async (k) => settingsMap.get(k) ?? null },
+        items: [
+          {
+            titleName: "沙丘2",
+            mediaType: "movie",
+            tmdbId: 693134,
+            embyPaths: ["/emby/movies/沙丘2 (2024)/沙丘2.strm"],
+          },
+        ],
+        delayMs: 0,
+        fetchImpl: fakeFetch,
+      });
+
+      expect(out).toEqual({ refreshed: ["Emby"], failures: [] });
+      expect(hitUrls).toEqual(["http://192.168.100.1:8096/Library/Media/Updated"]);
+    });
+
+    it("matches Windows paths case-insensitively and falls back to full refresh on partial virtual folder failure", async () => {
+      const hitUrls: string[] = [];
+      const fakeFetch: MediaServerFetch = async (url) => {
+        hitUrls.push(url);
+        if (url.endsWith("/Library/Media/Updated")) {
+          return { ok: false, status: 405, text: async () => "" };
+        }
+        if (url.endsWith("/Library/VirtualFolders")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () =>
+              JSON.stringify([
+                { Name: "Movies", ItemId: "win_movies", Locations: ["D:\\Media\\Movies"] },
+                { Name: "TV", ItemId: "win_tv", Locations: ["D:\\Media\\TV"] },
+              ]),
+          };
+        }
+        if (url.includes("/Items/win_tv/Refresh")) {
+          return { ok: false, status: 500, text: async () => "boom" };
+        }
+        return { ok: true, status: 204, text: async () => "" };
+      };
+
+      const res = await refreshEmbyOrJellyfinTargeted({
+        kind: "emby",
+        baseUrl: "http://192.168.100.1:8096",
+        apiKey: "ekey",
+        embyPaths: ["d:/media/movies/Dune.strm", "d:/media/tv/Show/S01E01.strm"],
+        fetchImpl: fakeFetch,
+      });
+
+      expect(res).toEqual({ mode: "full_refresh" });
+      expect(hitUrls).toEqual([
+        "http://192.168.100.1:8096/Library/Media/Updated",
+        "http://192.168.100.1:8096/Library/VirtualFolders",
+        "http://192.168.100.1:8096/Items/win_movies/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default",
+        "http://192.168.100.1:8096/Items/win_tv/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default",
+        "http://192.168.100.1:8096/Library/Refresh",
+      ]);
     });
   });
 });

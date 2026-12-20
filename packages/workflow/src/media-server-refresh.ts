@@ -45,6 +45,10 @@ export interface LandedMediaItem {
   newlyObtained?: string[];
   landingDir?: string;
   driveLabels?: string[];
+  /** 可选 Emby 容器内路径列表，传入后优先走精准局部刷新并在失败时无缝回退全库刷新。 */
+  embyPaths?: string[];
+  /** 可选 Jellyfin 独立容器内路径列表；未单配且未同时启用 Emby 时自动兼容沿用 `embyPaths`。 */
+  jellyfinPaths?: string[];
 }
 
 export interface MediaServerFetchResponse {
@@ -169,6 +173,180 @@ export async function refreshEmbyOrJellyfin(input: {
   if (!res.ok) {
     throw new Error(`${label} 返回 HTTP ${res.status}`);
   }
+}
+
+export interface TargetedEmbyRefreshResult {
+  mode: "path_updated" | "virtual_folder_refresh" | "full_refresh";
+  refreshedPaths?: string[];
+  refreshedFolderIds?: string[];
+}
+
+function normalizeMediaServerPath(raw: string): string {
+  const unified = raw.trim().replace(/\\/g, "/");
+  if (unified === "/") return "/";
+  return unified.replace(/\/+$/, "");
+}
+
+function pathMatchesLibraryLocation(itemPath: string, locationPath: string): boolean {
+  const normItem = normalizeMediaServerPath(itemPath);
+  const normLoc = normalizeMediaServerPath(locationPath);
+  if (!normItem || !normLoc) return false;
+  const caseInsensitive =
+    process.platform === "win32" || /^[a-zA-Z]:\//.test(normItem) || /^[a-zA-Z]:\//.test(normLoc);
+  const a = caseInsensitive ? normItem.toLowerCase() : normItem;
+  const b = caseInsensitive ? normLoc.toLowerCase() : normLoc;
+  if (b === "/") return a.startsWith("/");
+  return a === b || a.startsWith(`${b}/`);
+}
+
+function parseEmbyVirtualFolderIds(body: string, paths: readonly string[]): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+
+  interface FolderCandidate {
+    id: string;
+    locations: string[];
+  }
+  const folders: FolderCandidate[] = [];
+  for (const raw of parsed) {
+    if (!raw || typeof raw !== "object") continue;
+    const obj = raw as Record<string, unknown>;
+    const idRaw = obj["ItemId"] ?? obj["Id"];
+    const id = typeof idRaw === "string" ? idRaw.trim() : typeof idRaw === "number" ? String(idRaw) : "";
+    if (!id) continue;
+    const locsRaw = obj["Locations"];
+    const locations = Array.isArray(locsRaw)
+      ? locsRaw.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+      : [];
+    if (locations.length > 0) {
+      folders.push({ id, locations });
+    }
+  }
+
+  const matchedIds = new Set<string>();
+  for (const targetPath of paths) {
+    let bestFolderId: string | null = null;
+    let bestPrefixLen = -1;
+    for (const folder of folders) {
+      for (const loc of folder.locations) {
+        if (!pathMatchesLibraryLocation(targetPath, loc)) continue;
+        const locLen = normalizeMediaServerPath(loc).length;
+        if (locLen > bestPrefixLen) {
+          bestPrefixLen = locLen;
+          bestFolderId = folder.id;
+        }
+      }
+    }
+    if (bestFolderId) {
+      matchedIds.add(bestFolderId);
+    }
+  }
+  return [...matchedIds];
+}
+
+/**
+ * Emby / Jellyfin 分级精准刷新：
+ * 1. 若提供了 `embyPaths`，优先发送 `POST /Library/Media/Updated` 按路径精准刷新；
+ * 2. 若不支持或失败，查询 `GET /Library/VirtualFolders` 匹配所属媒体库 ID 并调用 `POST /Items/{id}/Refresh`；
+ * 3. 若未提供路径或上述精准刷新均不可用，无缝回退既有的 `POST /Library/Refresh` 全库刷新。
+ */
+export async function refreshEmbyOrJellyfinTargeted(input: {
+  kind: "emby" | "jellyfin";
+  baseUrl: string;
+  apiKey: string;
+  embyPaths?: readonly string[];
+  fetchImpl?: MediaServerFetch;
+}): Promise<TargetedEmbyRefreshResult> {
+  const valid = validateMediaServerUrl(input.baseUrl);
+  if (!valid.ok) throw new Error(valid.message);
+
+  const fetchImpl = input.fetchImpl ?? defaultMediaServerFetch;
+  const token = input.apiKey.trim();
+  const normalizedPaths = [
+    ...new Set(
+      (input.embyPaths ?? [])
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0),
+    ),
+  ];
+
+  if (normalizedPaths.length === 0) {
+    await refreshEmbyOrJellyfin({
+      kind: input.kind,
+      baseUrl: valid.url,
+      apiKey: token,
+      fetchImpl,
+    });
+    return { mode: "full_refresh" };
+  }
+
+  // 第一级：按路径精准通知 POST /Library/Media/Updated
+  try {
+    const updatedRes = await fetchImpl(`${valid.url}/Library/Media/Updated`, {
+      method: "POST",
+      headers: {
+        "X-Emby-Token": token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        Updates: normalizedPaths.map((p) => ({ Path: p, UpdateType: "Modified" })),
+      }),
+    });
+    if (updatedRes.ok) {
+      return { mode: "path_updated", refreshedPaths: normalizedPaths };
+    }
+  } catch {
+    // 精准接口网络异常或代理拒绝时继续降级尝试第二级
+  }
+
+  // 第二级：查 /Library/VirtualFolders 定位所属媒体库 ID 局部刷新
+  try {
+    const foldersRes = await fetchImpl(`${valid.url}/Library/VirtualFolders`, {
+      method: "GET",
+      headers: {
+        "X-Emby-Token": token,
+        Accept: "application/json",
+      },
+    });
+    if (foldersRes.ok) {
+      const folderIds = parseEmbyVirtualFolderIds(await foldersRes.text(), normalizedPaths);
+      if (folderIds.length > 0) {
+        let allSucceeded = true;
+        for (const folderId of folderIds) {
+          const itemRes = await fetchImpl(
+            `${valid.url}/Items/${encodeURIComponent(folderId)}/Refresh?Recursive=true&MetadataRefreshMode=Default&ImageRefreshMode=Default`,
+            {
+              method: "POST",
+              headers: { "X-Emby-Token": token },
+            },
+          );
+          if (!itemRes.ok) {
+            allSucceeded = false;
+            break;
+          }
+        }
+        if (allSucceeded) {
+          return { mode: "virtual_folder_refresh", refreshedFolderIds: folderIds };
+        }
+      }
+    }
+  } catch {
+    // 继续降级至全库刷新
+  }
+
+  // 第三级：无缝回退既有全库刷新 POST /Library/Refresh
+  await refreshEmbyOrJellyfin({
+    kind: input.kind,
+    baseUrl: valid.url,
+    apiKey: token,
+    fetchImpl,
+  });
+  return { mode: "full_refresh" };
 }
 
 function parsePlexSectionKeys(body: string): string[] {
@@ -394,20 +572,51 @@ export async function refreshConfiguredMediaServers(input: {
   };
 
   const shared = input.fetchImpl ? { fetchImpl: input.fetchImpl } : {};
+  const collectPaths = (picker: (item: LandedMediaItem) => string[] | undefined): string[] =>
+    input.test
+      ? []
+      : [
+          ...new Set(
+            input.items.flatMap((item) => {
+              const list = picker(item);
+              return Array.isArray(list)
+                ? list.map((p) => p.trim()).filter((p) => p.length > 0)
+                : [];
+            }),
+          ),
+        ];
+
+  const embyPaths = collectPaths((item) => item.embyPaths);
+  const explicitJellyfinPaths = collectPaths((item) => item.jellyfinPaths);
+  // 同时配了 Emby 与 Jellyfin 时，避免把 Emby 挂载路径误发给挂载目录不同的 Jellyfin
+  const jellyfinPaths =
+    explicitJellyfinPaths.length > 0 ? explicitJellyfinPaths : cfg.emby ? [] : embyPaths;
 
   // Independent HTTP targets: run them concurrently so one dead server does not
   // stack its 15 s timeout in front of the others (refresh runs inline after a run).
   // `runTarget` isolates each failure, and the pushes stay in a fixed label order.
   const results = await Promise.all([
     cfg.emby
-      ? runTarget("Emby", () =>
-          refreshEmbyOrJellyfin({ kind: "emby", baseUrl: cfg.emby!.url, apiKey: cfg.emby!.apiKey, ...shared }),
-        )
+      ? runTarget("Emby", async () => {
+          await refreshEmbyOrJellyfinTargeted({
+            kind: "emby",
+            baseUrl: cfg.emby!.url,
+            apiKey: cfg.emby!.apiKey,
+            ...(embyPaths.length > 0 ? { embyPaths } : {}),
+            ...shared,
+          });
+        })
       : null,
     cfg.jellyfin
-      ? runTarget("Jellyfin", () =>
-          refreshEmbyOrJellyfin({ kind: "jellyfin", baseUrl: cfg.jellyfin!.url, apiKey: cfg.jellyfin!.apiKey, ...shared }),
-        )
+      ? runTarget("Jellyfin", async () => {
+          await refreshEmbyOrJellyfinTargeted({
+            kind: "jellyfin",
+            baseUrl: cfg.jellyfin!.url,
+            apiKey: cfg.jellyfin!.apiKey,
+            ...(jellyfinPaths.length > 0 ? { embyPaths: jellyfinPaths } : {}),
+            ...shared,
+          });
+        })
       : null,
     cfg.plex
       ? runTarget("Plex", async () => {
