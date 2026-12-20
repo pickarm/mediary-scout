@@ -398,10 +398,17 @@ const SCHEMA = `
     role text NOT NULL,
     content text NOT NULL,
     tool_calls jsonb,
+    archived boolean NOT NULL DEFAULT false,
     created_at text NOT NULL
   );
+  ALTER TABLE agent_chat_messages
+    ADD COLUMN IF NOT EXISTS archived boolean NOT NULL DEFAULT false;
   CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_session_created
     ON agent_chat_messages (session_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_account_created
+    ON agent_chat_messages (account_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_session_archived_created
+    ON agent_chat_messages (session_id, archived, created_at ASC);
 `;
 
 /**

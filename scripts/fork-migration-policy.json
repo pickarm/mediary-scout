@@ -142,7 +142,7 @@
     {
       "id": "user_messages",
       "table": "user_messages",
-      "columns": ["id", "account_id", "drive", "title_key", "body", "episode_tags", "status", "urgent", "run_id", "reply", "created_at", "updated_at", "processed_at"],
+      "columns": ["id", "account_id", "drive", "title_key", "body", "episode_tags", "status", "urgent", "run_id", "reply", "created_at", "updated_at", "processed_at", "delete_old_on_success"],
       "group": "tasks",
       "required": true
     },
@@ -361,7 +361,7 @@
     {
       "id": "agent_chat_messages",
       "table": "agent_chat_messages",
-      "columns": ["id", "session_id", "account_id", "role", "content", "tool_calls", "created_at"],
+      "columns": ["id", "session_id", "account_id", "role", "content", "tool_calls", "created_at", "archived"],
       "group": "assistant",
       "required": false
     },
