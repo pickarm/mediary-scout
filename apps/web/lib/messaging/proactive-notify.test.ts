@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { installSystemLogCapture } from "../system-log-capture";
 import { querySystemLogs, resetSystemLogStoreForTest } from "../system-log-store";
-import { sendMessagingNotifications } from "./proactive-notify";
+import { _resetExpiredWeixinTokenCacheForTest, sendMessagingNotifications } from "./proactive-notify";
 import type { MessagingConnection, MessageReply } from "./types";
 import {
   WeixinApiError,
@@ -64,6 +64,7 @@ describe("proactive IM notifications", () => {
 
   beforeEach(() => {
     resetSystemLogStoreForTest({ logDir: null });
+    _resetExpiredWeixinTokenCacheForTest();
   });
 
   it("skips Weixin gracefully without error when no owner inbound context token exists, and isolates transport errors", async () => {
@@ -254,5 +255,58 @@ describe("proactive IM notifications", () => {
       else process.env.VITEST = prevVitest;
       (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
     }
+  });
+
+  it("circuit-breaks repeated Weixin pushes with the same expired token hash and recovers on a new token", async () => {
+    const persisted = new Map<string, string>();
+    let currentToken = "expired_ctx_tok_v1";
+    let sendCalls = 0;
+
+    const deps = {
+      loadConnections: async () => [makeConn("weixin")],
+      loadLatestOwnerConversation: async () => ({
+        conversationId: "wx_user_1",
+        replyToken: currentToken,
+      }),
+      getExpiredWeixinTokenHash: async (accountId: string, connId: string) =>
+        persisted.get(`${accountId}:${connId}`) ?? null,
+      setExpiredWeixinTokenHash: async (accountId: string, connId: string, tokenHash: string | null) => {
+        if (tokenHash) persisted.set(`${accountId}:${connId}`, tokenHash);
+        else persisted.delete(`${accountId}:${connId}`);
+      },
+      transportFor: () => ({
+        start: async () => undefined,
+        send: async (_conn: MessagingConnection, reply: MessageReply) => {
+          sendCalls += 1;
+          if (reply.replyToken === "expired_ctx_tok_v1") {
+            throw new WeixinApiError("sendmessage", -2, undefined, "prepare failed");
+          }
+        },
+      }),
+    };
+
+    const first = await sendMessagingNotifications({ accountId: "acct_default", title: "1", text: "a" }, deps);
+    const second = await sendMessagingNotifications({ accountId: "acct_default", title: "2", text: "b" }, deps);
+    const third = await sendMessagingNotifications({ accountId: "acct_default", title: "3", text: "c" }, deps);
+
+    expect(first.failures).toHaveLength(1);
+    expect(second.skipped).toEqual(["weixin"]);
+    expect(second.failures).toEqual([]);
+    expect(third.skipped).toEqual(["weixin"]);
+    expect(third.failures).toEqual([]);
+    expect(sendCalls).toBe(1);
+    expect(persisted.get("acct_default:conn_weixin")).toBeTruthy();
+    expect(persisted.get("acct_default:conn_weixin")).not.toContain("expired_ctx_tok_v1");
+
+    const errorLogs = await querySystemLogs({ scope: "errors", category: "messaging" });
+    expect(errorLogs).toHaveLength(1);
+    expect(errorLogs[0]?.action).toBe("微信主动推送会话凭证失效");
+
+    currentToken = "fresh_ctx_tok_v2";
+    const recovered = await sendMessagingNotifications({ accountId: "acct_default", title: "4", text: "d" }, deps);
+    expect(recovered.sent).toEqual(["weixin"]);
+    expect(recovered.failures).toEqual([]);
+    expect(sendCalls).toBe(2);
+    expect(persisted.has("acct_default:conn_weixin")).toBe(false);
   });
 });

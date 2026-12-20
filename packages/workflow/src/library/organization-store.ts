@@ -23,6 +23,7 @@ const REGISTERED_STORAGE_PROVIDERS = STORAGE_BRANDS.map(({ provider }) => provid
 export type OrganizationHistoryStatusFilter = "all" | "active" | "planned" | "running" | "verified" | "failed";
 
 export interface OrganizationHistoryItem {
+  source?: "organization" | "acquisition";
   taskId: string;
   operationKey: string;
   operationId: string;
@@ -626,15 +627,34 @@ export class PostgresOrganizationStore implements OrganizationStore {
     const statusClause = status === "all"
       ? ""
       : status === "active"
-        ? " AND o.status IN ('planned','running')"
-        : status === "running"
-          ? " AND o.status = $3 AND p.status = 'running'"
-          : status === "planned"
-            ? " AND (o.status = $3 OR (o.status = 'running' AND p.status <> 'running'))"
-            : " AND o.status = $3";
+        ? " WHERE c.status IN ('planned','running')"
+        : " WHERE c.status = $3";
     const client = await this.pool.connect();
     try {
       await this.assertStorage(client, scope);
+      const tableFlagsResult = await client.query<{
+        has_acq: boolean;
+        has_acq_dir: boolean;
+        has_titles: boolean;
+      }>(
+        `SELECT to_regclass('library_acquisition_naming_files') IS NOT NULL AS has_acq,
+                to_regclass('library_acquisition_naming_directories') IS NOT NULL AS has_acq_dir,
+                to_regclass('media_titles') IS NOT NULL AS has_titles`,
+      );
+      const hasAcq = Boolean(tableFlagsResult.rows[0]?.has_acq);
+      const hasAcqDir = hasAcq && Boolean(tableFlagsResult.rows[0]?.has_acq_dir);
+      const hasTitles = hasAcq && Boolean(tableFlagsResult.rows[0]?.has_titles);
+
+      const countAcqUnionSql = hasAcq
+        ? `
+          UNION ALL
+          SELECT f.status
+            FROM library_acquisition_naming_files f
+           WHERE f.account_id=$1
+             AND f.connected_storage_id=$2
+             AND f.kind='video'
+             AND f.status IN ('verified','failed')`
+        : "";
       const countsResult = await client.query<{
         all_count: string;
         running_count: string;
@@ -642,18 +662,22 @@ export class PostgresOrganizationStore implements OrganizationStore {
         verified_count: string;
         failed_count: string;
       }>(
-        `SELECT COUNT(*)::text AS all_count,
-                COUNT(*) FILTER (WHERE o.status='running' AND p.status='running')::text AS running_count,
-                COUNT(*) FILTER (WHERE o.status='planned' OR (o.status='running' AND p.status<>'running'))::text AS planned_count,
-                COUNT(*) FILTER (WHERE o.status='verified')::text AS verified_count,
-                COUNT(*) FILTER (WHERE o.status='failed')::text AS failed_count
-           FROM library_organization_operations o
-           JOIN library_organization_plans p
-             ON p.account_id=o.account_id
-            AND p.connected_storage_id=o.connected_storage_id
-            AND p.task_id=o.task_id
-            AND p.operation_key=o.operation_key
-          WHERE o.account_id=$1 AND o.connected_storage_id=$2`,
+        `WITH all_statuses AS (
+           SELECT CASE WHEN o.status='running' AND p.status<>'running' THEN 'planned' ELSE o.status END AS status
+             FROM library_organization_operations o
+             JOIN library_organization_plans p
+               ON p.account_id=o.account_id
+              AND p.connected_storage_id=o.connected_storage_id
+              AND p.task_id=o.task_id
+              AND p.operation_key=o.operation_key
+            WHERE o.account_id=$1 AND o.connected_storage_id=$2${countAcqUnionSql}
+         )
+         SELECT COUNT(*)::text AS all_count,
+                COUNT(*) FILTER (WHERE status='running')::text AS running_count,
+                COUNT(*) FILTER (WHERE status='planned')::text AS planned_count,
+                COUNT(*) FILTER (WHERE status='verified')::text AS verified_count,
+                COUNT(*) FILTER (WHERE status='failed')::text AS failed_count
+           FROM all_statuses`,
         [scope.accountId, scope.connectedStorageId],
       );
       const countRow = countsResult.rows[0];
@@ -676,25 +700,119 @@ export class PostgresOrganizationStore implements OrganizationStore {
         : [scope.accountId, scope.connectedStorageId, status, input.pageSize, offset];
       const limitPlaceholder = status === "all" || status === "active" ? "$3" : "$4";
       const offsetPlaceholder = status === "all" || status === "active" ? "$4" : "$5";
-      const rows = await client.query<OperationRow & { task_id: string; operation_key: string; updated_at: Date }>(
-        `SELECT o.task_id,o.operation_key,o.operation_id,o.file_id,o.original_parent_id,o.original_name,
-                o.target_root_id,o.target_relative_path,o.target_parent_id,o.target_name,o.identity,
-                o.paired_file_id,o.paired_video_target_path,
-                CASE WHEN o.status='running' AND p.status<>'running' THEN 'planned' ELSE o.status END AS status,
-                o.error,o.updated_at
-           FROM library_organization_operations o
-           JOIN library_organization_plans p
-             ON p.account_id=o.account_id
-            AND p.connected_storage_id=o.connected_storage_id
-            AND p.task_id=o.task_id
-            AND p.operation_key=o.operation_key
-          WHERE o.account_id=$1 AND o.connected_storage_id=$2${statusClause}
-          ORDER BY o.updated_at DESC, o.operation_id DESC
+
+      const acqDirJoin = hasAcqDir
+        ? `LEFT JOIN LATERAL (
+             SELECT d.root_directory_id, d.relative_path
+               FROM library_acquisition_naming_directories d
+              WHERE d.account_id=f.account_id
+                AND d.connected_storage_id=f.connected_storage_id
+                AND d.media_type=f.media_type
+                AND d.tmdb_id=f.tmdb_id
+                AND d.directory_id=f.target_directory_id
+              ORDER BY d.updated_at DESC
+              LIMIT 1
+           ) d ON true`
+        : "";
+      const acqTargetRootExpr = hasAcqDir ? "COALESCE(d.root_directory_id, '')" : "''";
+      const acqTargetRelExpr = hasAcqDir
+        ? "CASE WHEN d.relative_path IS NOT NULL AND d.relative_path <> '' THEN d.relative_path || '/' || f.target_name ELSE f.target_name END"
+        : "f.target_name";
+      const acqTitlesJoin = hasTitles
+        ? `LEFT JOIN media_titles mt
+             ON mt.id = ('tmdb_' || CASE WHEN f.media_type = 'movie' THEN 'movie' ELSE 'tv' END || '_' || f.tmdb_id::text)`
+        : "";
+      const acqTitlePayloadExpr = hasTitles ? "mt.payload" : "NULL::jsonb";
+
+      const acqUnionSql = hasAcq
+        ? `
+          UNION ALL
+          SELECT 'acquisition'::text AS source,
+                 f.workflow_run_id AS task_id,
+                 'acq_naming'::text AS operation_key,
+                 (f.media_type || ':' || f.tmdb_id::text || ':' || f.attempt_id || ':' || f.file_id) AS operation_id,
+                 f.file_id,
+                 f.original_directory_id AS original_parent_id,
+                 f.original_name,
+                 ${acqTargetRootExpr} AS target_root_id,
+                 ${acqTargetRelExpr} AS target_relative_path,
+                 f.target_directory_id AS target_parent_id,
+                 f.target_name,
+                 NULL::jsonb AS identity,
+                 f.file_id AS paired_file_id,
+                 ${acqTargetRelExpr} AS paired_video_target_path,
+                 f.status,
+                 f.reason AS error,
+                 f.updated_at,
+                 f.media_type AS acq_media_type,
+                 f.tmdb_id AS acq_tmdb_id,
+                 f.episode_codes AS acq_episode_codes,
+                 ${acqTitlePayloadExpr} AS acq_title_payload
+            FROM library_acquisition_naming_files f
+            ${acqDirJoin}
+            ${acqTitlesJoin}
+           WHERE f.account_id=$1
+             AND f.connected_storage_id=$2
+             AND f.kind='video'
+             AND f.status IN ('verified','failed')`
+        : "";
+
+      const combinedCte = `
+        WITH combined AS (
+          SELECT 'organization'::text AS source,
+                 o.task_id,
+                 o.operation_key,
+                 o.operation_id,
+                 o.file_id,
+                 o.original_parent_id,
+                 o.original_name,
+                 o.target_root_id,
+                 o.target_relative_path,
+                 o.target_parent_id,
+                 o.target_name,
+                 o.identity,
+                 o.paired_file_id,
+                 o.paired_video_target_path,
+                 CASE WHEN o.status='running' AND p.status<>'running' THEN 'planned' ELSE o.status END AS status,
+                 o.error,
+                 o.updated_at,
+                 NULL::text AS acq_media_type,
+                 NULL::integer AS acq_tmdb_id,
+                 NULL::jsonb AS acq_episode_codes,
+                 NULL::jsonb AS acq_title_payload
+            FROM library_organization_operations o
+            JOIN library_organization_plans p
+              ON p.account_id=o.account_id
+             AND p.connected_storage_id=o.connected_storage_id
+             AND p.task_id=o.task_id
+             AND p.operation_key=o.operation_key
+           WHERE o.account_id=$1 AND o.connected_storage_id=$2${acqUnionSql}
+        )`;
+      const rows = await client.query<
+        OperationRow & {
+          source: "organization" | "acquisition";
+          task_id: string;
+          operation_key: string;
+          updated_at: Date;
+          acq_media_type: string | null;
+          acq_tmdb_id: number | null;
+          acq_episode_codes: unknown;
+          acq_title_payload: unknown;
+        }
+      >(
+        `${combinedCte}
+         SELECT c.source,c.task_id,c.operation_key,c.operation_id,c.file_id,c.original_parent_id,c.original_name,
+                c.target_root_id,c.target_relative_path,c.target_parent_id,c.target_name,c.identity,
+                c.paired_file_id,c.paired_video_target_path,c.status,c.error,c.updated_at,
+                c.acq_media_type,c.acq_tmdb_id,c.acq_episode_codes,c.acq_title_payload
+           FROM combined c${statusClause}
+          ORDER BY c.updated_at DESC, c.source DESC, c.task_id DESC, c.operation_key DESC, c.operation_id DESC
           LIMIT ${limitPlaceholder} OFFSET ${offsetPlaceholder}`,
         queryParams,
       );
       return {
         items: rows.rows.map((row) => ({
+          source: row.source,
           taskId: row.task_id,
           operationKey: row.operation_key,
           operationId: row.operation_id,
@@ -705,7 +823,15 @@ export class PostgresOrganizationStore implements OrganizationStore {
           targetRelativePath: row.target_relative_path,
           targetParentId: row.target_parent_id,
           targetName: row.target_name,
-          identity: safeIdentityOrNull(row.identity),
+          identity: row.source === "acquisition"
+            ? buildAcquisitionHistoryIdentity({
+                mediaType: row.acq_media_type,
+                tmdbId: row.acq_tmdb_id,
+                targetName: row.target_name,
+                episodeCodes: row.acq_episode_codes,
+                titlePayload: row.acq_title_payload,
+              })
+            : safeIdentityOrNull(row.identity),
           pairedFileId: row.paired_file_id,
           pairedVideoTargetPath: row.paired_video_target_path,
           status: row.status,
@@ -1097,6 +1223,47 @@ function asIdentity(value: unknown): OrganizationIdentity {
 }
 function safeIdentityOrNull(value: unknown): OrganizationIdentity | null {
   try { return asIdentity(value); } catch { return null; }
+}
+function buildAcquisitionHistoryIdentity(input: {
+  mediaType: string | null;
+  tmdbId: number | null;
+  targetName: string;
+  episodeCodes: unknown;
+  titlePayload: unknown;
+}): OrganizationIdentity | null {
+  if ((input.mediaType !== "movie" && input.mediaType !== "tv" && input.mediaType !== "anime") || typeof input.tmdbId !== "number" || !Number.isSafeInteger(input.tmdbId)) {
+    return null;
+  }
+  const payload = asRecord(input.titlePayload);
+  const fallbackTitle = input.targetName.replace(/\.[^.]+$/u, "").trim() || input.targetName;
+  const title = asNonEmptyString(payload.title) || fallbackTitle;
+  const originalTitle = asNonEmptyString(payload.originalTitle) || title;
+  const rawYear = Number(payload.year);
+  const year = Number.isSafeInteger(rawYear) && rawYear > 0 ? rawYear : 0;
+  const namespace = input.mediaType === "movie" ? "movie" : "tv";
+  const mediaTitleId = asNonEmptyString(payload.id) || `tmdb_${namespace}_${input.tmdbId}`;
+  const codes = Array.isArray(input.episodeCodes)
+    ? input.episodeCodes.filter((item): item is string => typeof item === "string" && item.trim().length > 0 && item.trim().toUpperCase() !== "MOVIE")
+    : [];
+  const firstCode = codes[0]?.trim();
+  const epMatch = firstCode ? /^S(\d{1,2})E(\d{1,4})/iu.exec(firstCode) : null;
+  const season = epMatch ? Number(epMatch[1]) : (input.mediaType === "movie" ? 0 : 1);
+  const episode = epMatch ? Number(epMatch[2]) : undefined;
+  const episodeCode = codes.length > 1
+    ? `${codes[0]}-${codes.at(-1)}`
+    : firstCode;
+  return {
+    mediaTitleId,
+    trackedSeasonId: `${mediaTitleId}_s${season}`,
+    mediaType: input.mediaType,
+    tmdbId: input.tmdbId,
+    title,
+    originalTitle,
+    year,
+    ...(input.mediaType !== "movie" ? { season } : {}),
+    ...(episode !== undefined && Number.isSafeInteger(episode) ? { episode } : {}),
+    ...(episodeCode ? { episodeCode } : {}),
+  };
 }
 function asNonEmptyString(value: unknown): string { return typeof value === "string" ? value.trim() : ""; }
 function pathLeaf(value: string): string { return value.replace(/\\/g,"/").split("/").filter(Boolean).at(-1) ?? ""; }

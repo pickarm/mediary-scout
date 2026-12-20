@@ -258,4 +258,26 @@ describe("proxy gate — single-user opt-out mode (MEDIA_TRACK_MULTI_USER=0)", (
     },
     CRYPTO_TIMEOUT_MS,
   );
+
+  it(
+    "records unauthenticated redirect logs at info level instead of error/warn alerts",
+    async () => {
+      const { proxy } = await boot();
+      const logStore = await import("./lib/system-log-store");
+      logStore.resetSystemLogStoreForTest({ logDir: null });
+
+      try {
+        const res = await proxy(makeRequest({ path: "/" }));
+        expect(res.status).toBe(307);
+
+        const errorLogs = await logStore.querySystemLogs({ scope: "errors", category: "auth" });
+        expect(errorLogs).toEqual([]);
+        const allLogs = await logStore.querySystemLogs({ scope: "all", category: "auth" });
+        expect(allLogs.some((entry) => entry.action === "拦截未登录访问" && entry.level === "info")).toBe(true);
+      } finally {
+        logStore.resetSystemLogStoreForTest();
+      }
+    },
+    CRYPTO_TIMEOUT_MS,
+  );
 });

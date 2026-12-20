@@ -75,7 +75,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   const { pathname, search } = request.nextUrl;
   try {
     recordSystemLog({
-      level: "warn",
+      level: "info",
       category: "auth",
       source: "proxy",
       action: "拦截未登录访问",

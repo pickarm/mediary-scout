@@ -204,6 +204,42 @@ describe("system-log-store", () => {
     expect(metaInvalidSince.unreadCount).toBe(3);
   });
 
+  it("filters legacy warn-level unauthenticated redirect noise from error queries and unread meta", async () => {
+    const filePath = path.join(tmpDir, "errors-2026-12-20.jsonl");
+    const legacyNoise = {
+      id: "legacy-auth-307",
+      timestamp: "2026-12-20T01:00:00.000Z",
+      dateKey: "2026-12-20",
+      level: "warn",
+      category: "auth",
+      source: "proxy",
+      action: "拦截未登录访问",
+      message: "未授权访问 /，已跳转登录页。",
+      method: "GET",
+      path: "/",
+      statusCode: 307,
+    };
+    const realError = {
+      id: "real-err-1",
+      timestamp: "2026-12-20T01:05:00.000Z",
+      dateKey: "2026-12-20",
+      level: "error",
+      category: "drive",
+      source: "server",
+      action: "光鸭读取异常",
+      message: "HTTP 502",
+    };
+    await fs.writeFile(filePath, `${JSON.stringify(legacyNoise)}\n${JSON.stringify(realError)}\n`, "utf8");
+
+    const errorLogs = await querySystemLogs({ scope: "errors", date: "2026-12-20" });
+    expect(errorLogs.map((entry) => entry.id)).toEqual(["real-err-1"]);
+
+    const meta = await getSystemErrorMeta("2026-12-20T00:00:00.000Z");
+    expect(meta.unreadCount).toBe(1);
+    expect(meta.totalRecentErrors).toBe(1);
+    expect(meta.latestAt).toBe("2026-12-20T01:05:00.000Z");
+  });
+
   it("reads only the bounded tail of oversized error log files", async () => {
     const filePath = path.join(tmpDir, "errors-2026-12-19.jsonl");
     const lines: string[] = [];

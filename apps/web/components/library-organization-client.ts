@@ -170,6 +170,7 @@ export interface OrganizationHistoryIdentity {
 }
 
 export interface OrganizationHistoryItem {
+  source?: "organization" | "acquisition";
   taskId: string;
   operationKey: string;
   operationId: string;

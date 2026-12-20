@@ -466,6 +466,14 @@ export async function listSystemLogFiles(): Promise<SystemLogFileInfo[]> {
   return files;
 }
 
+function isSuppressedErrorEntry(entry: SystemLogEntry): boolean {
+  return (
+    entry.level === "warn" &&
+    entry.category === "auth" &&
+    entry.action === "拦截未登录访问"
+  );
+}
+
 export async function querySystemLogs(options: QuerySystemLogsOptions = {}): Promise<SystemLogEntry[]> {
   const scope = options.scope === "all" ? "all" : "errors";
   const limit = Math.max(1, Math.min(MAX_QUERY_LIMIT, Math.floor(options.limit ?? 100)));
@@ -503,7 +511,7 @@ export async function querySystemLogs(options: QuerySystemLogsOptions = {}): Pro
 
   const filtered: SystemLogEntry[] = [];
   for (const entry of byId.values()) {
-    if (scope === "errors" && !isErrorLike(entry.level)) continue;
+    if (scope === "errors" && (!isErrorLike(entry.level) || isSuppressedErrorEntry(entry))) continue;
     if (dateFilter && entry.dateKey !== dateFilter) continue;
     if (options.level && entry.level !== options.level) continue;
     if (options.category && entry.category !== options.category) continue;
@@ -591,7 +599,7 @@ export async function getSystemErrorMeta(
       const lines = await readTailLines(path.join(/*turbopackIgnore: true*/ logDir, file.fileName), maxTailBytes);
       for (const line of lines) {
         const entry = parseEntryLine(line);
-        if (entry && isErrorLike(entry.level)) {
+        if (entry && isErrorLike(entry.level) && !isSuppressedErrorEntry(entry)) {
           byId.set(entry.id, entry);
         }
       }
@@ -599,7 +607,7 @@ export async function getSystemErrorMeta(
   }
 
   for (const entry of state.errors) {
-    if (isErrorLike(entry.level)) {
+    if (isErrorLike(entry.level) && !isSuppressedErrorEntry(entry)) {
       byId.set(entry.id, entry);
     }
   }

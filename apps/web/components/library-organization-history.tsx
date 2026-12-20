@@ -167,7 +167,7 @@ export function LibraryOrganizationHistory({
             ? `已重新提交 ${result.retriedPlans} 个失败整理清单，后台正在实时重试…`
             : skipped > 0
               ? `检测到 ${skipped} 个历史失败清单已过时（原文件位置或识别记录已变更），已自动跳过；请点击「开始单次整理」重新扫描处理。`
-              : "未发现可重试的失败整理清单。",
+              : "未发现可重试的存量整理失败清单（新片入库历史失败请在媒体库或活动页重试）。",
       );
       setLiveRefresh(true);
       await fetchHistory(storageId, page, pageSize, status, false);
@@ -393,7 +393,7 @@ export function LibraryOrganizationHistory({
       ) : (
         <div className={styles.list}>
           {data.items.map((item) => (
-            <HistoryRow key={`${item.taskId}:${item.operationKey}:${item.operationId}`} item={item} />
+            <HistoryRow key={`${item.source ?? "organization"}:${item.taskId}:${item.operationKey}:${item.operationId}`} item={item} />
           ))}
         </div>
       )}
@@ -474,6 +474,7 @@ function HistoryRow({ item }: { item: OrganizationHistoryItem }) {
           <span className={`${styles.statusBadge} ${styles[`status_${item.status}`] ?? ""}`}>
             {statusLabel(item.status)}
           </span>
+          {item.source === "acquisition" && <span className={styles.acquisitionTag}>新片入库</span>}
           <strong>{identityLabel}</strong>
           {isSubtitle && <span className={styles.subtitleTag}>随行字幕</span>}
         </div>

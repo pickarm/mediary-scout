@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { getLibraryPool } from "../library-runtime";
 import { redactSensitiveString } from "../system-log-redact";
 import { recordSystemLog, type RecordSystemLogInput } from "../system-log-store";
@@ -31,6 +32,73 @@ export interface ProactiveMessagingDeps {
   ) => Promise<{ conversationId: string; replyToken: string | null } | null>;
   transportFor?: (platform: MessagingPlatform) => MessagingTransport;
   recordLog?: ((input: RecordSystemLogInput) => unknown) | undefined;
+  getExpiredWeixinTokenHash?: (accountId: string, connectionId: string) => Promise<string | null>;
+  setExpiredWeixinTokenHash?: (accountId: string, connectionId: string, tokenHash: string | null) => Promise<void>;
+}
+
+const WEIXIN_EXPIRED_TOKEN_CACHE_KEY = Symbol.for("media-track.weixin-expired-token-hashes.v1");
+type ExpiredTokenGlobal = typeof globalThis & {
+  [WEIXIN_EXPIRED_TOKEN_CACHE_KEY]?: Map<string, string>;
+};
+
+function getExpiredWeixinTokenCache(): Map<string, string> {
+  const host = globalThis as ExpiredTokenGlobal;
+  if (!host[WEIXIN_EXPIRED_TOKEN_CACHE_KEY]) {
+    host[WEIXIN_EXPIRED_TOKEN_CACHE_KEY] = new Map<string, string>();
+  }
+  return host[WEIXIN_EXPIRED_TOKEN_CACHE_KEY];
+}
+
+export function _resetExpiredWeixinTokenCacheForTest(): void {
+  getExpiredWeixinTokenCache().clear();
+}
+
+function weixinTokenFingerprint(replyToken: string): string {
+  return createHash("sha256").update(replyToken).digest("hex").slice(0, 16);
+}
+
+function weixinExpiredSettingKey(connectionId: string): string {
+  return `messaging_weixin_expired_token_hash_${connectionId}`;
+}
+
+async function defaultGetExpiredWeixinTokenHash(accountId: string, connectionId: string): Promise<string | null> {
+  const cacheKey = `${accountId}:${connectionId}`;
+  const cached = getExpiredWeixinTokenCache().get(cacheKey);
+  if (cached) return cached;
+  try {
+    const raw = await getWorkflowRepository().getAccountSetting(accountId, weixinExpiredSettingKey(connectionId));
+    const trimmed = raw?.trim() ?? "";
+    if (trimmed) {
+      getExpiredWeixinTokenCache().set(cacheKey, trimmed);
+      return trimmed;
+    }
+  } catch {
+    // 读取熔断持久化失败时优雅回退内存态，不阻塞通知发送
+  }
+  return null;
+}
+
+async function defaultSetExpiredWeixinTokenHash(
+  accountId: string,
+  connectionId: string,
+  tokenHash: string | null,
+): Promise<void> {
+  const cacheKey = `${accountId}:${connectionId}`;
+  const cache = getExpiredWeixinTokenCache();
+  if (tokenHash) {
+    cache.set(cacheKey, tokenHash);
+  } else {
+    cache.delete(cacheKey);
+  }
+  try {
+    await getWorkflowRepository().setAccountSetting(
+      accountId,
+      weixinExpiredSettingKey(connectionId),
+      tokenHash ?? "",
+    );
+  } catch {
+    // 写入熔断持久化失败时保留内存态即可，不得阻断主流程
+  }
 }
 
 /** 向账号下所有已启用的 IM 消息机器人（飞书 / Telegram / 微信）主动发送通知，单渠道异常不影响其他渠道与主流程。 */
@@ -42,6 +110,8 @@ export async function sendMessagingNotifications(
   const loadConnections = deps.loadConnections ?? defaultLoadConnections;
   const loadOwnerConversation = deps.loadLatestOwnerConversation ?? defaultLoadOwnerConversation;
   const transportFor = deps.transportFor ?? defaultTransportFor();
+  const readExpiredWeixinHash = deps.getExpiredWeixinTokenHash ?? defaultGetExpiredWeixinTokenHash;
+  const writeExpiredWeixinHash = deps.setExpiredWeixinTokenHash ?? defaultSetExpiredWeixinTokenHash;
 
   let connections: readonly MessagingConnection[];
   try {
@@ -71,6 +141,7 @@ export async function sendMessagingNotifications(
 
   await Promise.allSettled(
     connections.map(async (connection) => {
+      let preformattedWeixinDiag: ReturnType<typeof formatWeixinPushError> | null = null;
       try {
         if (connection.platform === "telegram") {
           const conversationId = connection.senderId.trim();
@@ -104,18 +175,35 @@ export async function sendMessagingNotifications(
             result.skipped.push("weixin");
             return;
           }
-          await transportFor("weixin").send(connection, {
-            conversationId: latest.conversationId,
-            replyToken: latest.replyToken,
-            text: fullText,
-          });
+          const tokenHash = weixinTokenFingerprint(latest.replyToken);
+          const knownExpiredHash = await readExpiredWeixinHash(input.accountId, connection.id).catch(() => null);
+          if (knownExpiredHash === tokenHash) {
+            result.skipped.push("weixin");
+            return;
+          }
+          try {
+            await transportFor("weixin").send(connection, {
+              conversationId: latest.conversationId,
+              replyToken: latest.replyToken,
+              text: fullText,
+            });
+          } catch (wxError) {
+            preformattedWeixinDiag = formatWeixinPushError(wxError);
+            if (preformattedWeixinDiag.contextTokenExpired) {
+              await writeExpiredWeixinHash(input.accountId, connection.id, tokenHash).catch(() => undefined);
+            }
+            throw wxError;
+          }
+          if (knownExpiredHash) {
+            await writeExpiredWeixinHash(input.accountId, connection.id, null).catch(() => undefined);
+          }
           result.sent.push("weixin");
         }
       } catch (error) {
         const rawMessage = error instanceof Error ? error.message : String(error);
         const weixinDiag =
           connection.platform === "weixin"
-            ? formatWeixinPushError(error)
+            ? (preformattedWeixinDiag ?? formatWeixinPushError(error))
             : null;
         const safeMessage = redactSensitiveString(weixinDiag ? weixinDiag.message : rawMessage);
         const contextTokenExpired = weixinDiag?.contextTokenExpired ?? false;
