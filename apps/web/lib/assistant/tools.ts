@@ -73,6 +73,8 @@ import {
 import type { MessagingConnection } from "../messaging/types";
 import { getMessagingConnectionHealthList } from "../messaging/worker";
 import { collectSystemInfo } from "../system-info-server";
+import { redactSensitiveString } from "../system-log-redact";
+import { recordSystemLog } from "../system-log-store";
 import {
   frozenDriveMessage,
   getAccountScopedSettings,
@@ -84,6 +86,13 @@ import {
   resolveQueueStorage,
   runScheduledType3,
 } from "../workflow-runtime";
+import {
+  cleanupTitleGhostIndexRows,
+  createAssistantPowerTools,
+  POWER_TOOL_NAMES,
+  untrackTitleAcrossScopes,
+  type AssistantPowerToolsDeps,
+} from "./power-tools";
 import type { AssistantChannel, AssistantToolReceipt } from "./session-store";
 
 export interface AssistantToolsDeps {
@@ -174,6 +183,7 @@ export interface AssistantToolsDeps {
   getDriveSpace?: typeof resolveCachedDriveSpace;
   getMessagingHealth?: typeof getMessagingConnectionHealthList;
   readMessagingConns?: typeof readMessagingConnections;
+  powerTools?: AssistantPowerToolsDeps;
 }
 
 export interface CreateAssistantToolsInput {
@@ -196,6 +206,7 @@ export const ASSISTANT_TOOL_NAMES = [
   "import_direct_link",
   "manage_memory",
   "system_overview",
+  ...POWER_TOOL_NAMES,
 ] as const;
 
 export type AssistantToolName = (typeof ASSISTANT_TOOL_NAMES)[number];
@@ -317,11 +328,12 @@ function sanitizeStoragesForTool(storages: readonly ConnectedStorage[]) {
 }
 
 function toSafeErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  const raw = error instanceof Error ? error.message : String(error);
+  return redactSensitiveString(raw, 280);
 }
 
 /**
- * 构建 12 个严格按 `accountId` 闭包隔离的领域工具。
+ * 构建 18 个严格按 `accountId` 闭包隔离的领域与高权限运维工具。
  * 任何工具的 Zod 入参均绝不暴露 `accountId`，且绝不暴露命令行工具或 Cookie 读取函数。
  */
 export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet {
@@ -603,16 +615,20 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
         }),
     }),
 
-    // 3. 发起电影获取/预定或剧集单季/全季获取（显式 accountId，严禁 Cookie 隐式鉴权）
+    // 3. 发起电影获取/预定或剧集单季/全季获取（显式 accountId，支持 forceReacquire 清理幽灵账本重下）
     acquire_media: tool({
       description:
-        "为用户获取电影、预定未上映电影，或发起剧集单季/全季获取与追更。写入前会自动校验网盘冻结状态与演练模式。",
+        "为用户获取电影、预定未上映电影，或发起剧集单季/全季获取与追更。写入前会自动校验网盘冻结状态与演练模式；若核实为幽灵假入库（already_tracked），可传 forceReacquire=true 先安全清理旧追踪记录再重新入队拉片。",
       inputSchema: z.object({
         tmdbId: z.number().int().positive(),
         mediaType: z.enum(["movie", "tv"]),
         mode: z.enum(["acquire", "reserve", "tv_season", "tv_series"]).optional(),
         seasonNumber: z.number().int().positive().optional(),
         connectedStorageId: z.string().trim().min(1).optional(),
+        forceReacquire: z
+          .boolean()
+          .optional()
+          .describe("当返回 already_tracked（如幽灵假记录）时设为 true，先安全取消旧追踪再重新入队获取，默认 false"),
       }),
       execute: async (args) =>
         executeWithReceipt("acquire_media", true, async () => {
@@ -625,6 +641,7 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
           }
 
           const repository = resolveRepo();
+          const pool = resolvePool();
           const resolveStorageFn = deps.resolveStorage ?? resolveQueueStorage;
           const storage = await resolveStorageFn(accountId, args.connectedStorageId);
           if (storage.unknown) {
@@ -649,10 +666,88 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
               error: frozenDriveMessage(storage.provider, actionLabel),
             };
           }
+          const resolvedStorageId = storage.id;
 
           const getMetadataProvider = () => {
             const scoped = getAccountScopedSettings(accountId, repository);
             return getTmdbAccesses(scoped).then((accesses) => createTmdbMetadataProvider(accesses));
+          };
+
+          const cleanupGhostForForceReacquire = async (
+            mediaType: "movie" | "tv",
+            seasonNumber?: number,
+          ): Promise<{ ok: true; removedSeasons: number } | { ok: false; error: string }> => {
+            // 仅清理当前已解析目标网盘的幽灵记录；用户显式指定网盘时严禁扩盘误伤其他网盘健康记录
+            let untrackRes = await untrackTitleAcrossScopes(repository, {
+              accountId,
+              tmdbId: args.tmdbId,
+              mediaType,
+              connectedStorageId: resolvedStorageId,
+              ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+            });
+            if (untrackRes.status === "not_found" && !args.connectedStorageId) {
+              // 仅当确认当前账号下该作品（及对应季）的全部追踪记录均无绑定网盘（connectedStorageId == null）时，
+              // 才允许执行 null 范围清理，严防因 untrackTitle(null) 通配而误删其他具名网盘的健康追踪记录。
+              const wantMovie = mediaType === "movie";
+              const allTracked = await repository
+                .listTrackedSeasonStates(accountId)
+                .catch(() => [] as TrackedSeasonState[]);
+              const matchedAll = allTracked.filter(
+                (s) =>
+                  s.title.tmdbId === args.tmdbId &&
+                  (s.title.type === "movie") === wantMovie &&
+                  (seasonNumber === undefined || s.season.seasonNumber === seasonNumber),
+              );
+              if (matchedAll.length > 0 && matchedAll.every((s) => s.connectedStorageId == null)) {
+                const unscopedRes = await repository.untrackTitle(
+                  args.tmdbId,
+                  { accountId, connectedStorageId: null },
+                  mediaType,
+                  seasonNumber,
+                );
+                untrackRes = {
+                  status: unscopedRes.status,
+                  removedSeasons: unscopedRes.removedSeasons,
+                  touchedStorageIds: unscopedRes.status === "untracked" ? [null] : [],
+                };
+              }
+            }
+            if (untrackRes.status === "in_flight") {
+              return {
+                ok: false,
+                error: "该作品当前存在正在运行或排队中的任务，无法强制清理重下，请等待结束或先取消任务。",
+              };
+            }
+            // 严格限定已解析的 resolvedStorageId 与单季 seasonNumber，杜绝跨盘/跨季误删索引
+            await cleanupTitleGhostIndexRows(pool, {
+              accountId,
+              tmdbId: args.tmdbId,
+              mediaType,
+              connectedStorageId: resolvedStorageId,
+              ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+            });
+            try {
+              (deps.powerTools?.recordLog ?? recordSystemLog)({
+                level: "info",
+                category: "acquire",
+                source: "server",
+                accountId,
+                action: "AI 助手：强制清理幽灵记录重下",
+                message: `acquire_media(forceReacquire=true) 清理 ${mediaType} TMDB:${args.tmdbId}${
+                  seasonNumber !== undefined ? ` 第${seasonNumber}季` : ""
+                } 旧追踪 ${untrackRes.removedSeasons} 季后重新入队`,
+                context: {
+                  tmdbId: args.tmdbId,
+                  mediaType,
+                  connectedStorageId: resolvedStorageId,
+                  ...(seasonNumber !== undefined ? { seasonNumber } : {}),
+                  removedSeasons: untrackRes.removedSeasons,
+                },
+              });
+            } catch {
+              // 审计日志失败不阻断重拉
+            }
+            return { ok: true, removedSeasons: untrackRes.removedSeasons };
           };
 
           if (args.mediaType === "movie") {
@@ -687,22 +782,47 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
               };
             }
 
-            const res = await (deps.queueMovie ?? queueMovieAcquisition)({
+            const queueMovieFn = deps.queueMovie ?? queueMovieAcquisition;
+            let res = await queueMovieFn({
               title: prepared.title,
               keyword: prepared.keyword,
               repository,
               accountId,
               connectedStorageId: storage.id,
             });
+            let forcedReacquire = false;
+            if (res.status === "already_tracked" && args.forceReacquire) {
+              const cleaned = await cleanupGhostForForceReacquire("movie");
+              if (!cleaned.ok) {
+                return {
+                  ok: false,
+                  action: "acquire_movie",
+                  status: "in_flight",
+                  title: prepared.title.title,
+                  tmdbId: prepared.title.tmdbId,
+                  summary: `电影《${prepared.title.title}》存在运行中任务，无法强制重下`,
+                  error: cleaned.error,
+                };
+              }
+              forcedReacquire = true;
+              res = await queueMovieFn({
+                title: prepared.title,
+                keyword: prepared.keyword,
+                repository,
+                accountId,
+                connectedStorageId: storage.id,
+              });
+            }
             return {
               ok: true,
               action: "acquire_movie",
               status: res.status,
+              forcedReacquire,
               title: prepared.title.title,
               tmdbId: prepared.title.tmdbId,
               connectedStorageId: storage.id,
               workflowRunId: res.workflowRunId,
-              summary: `电影《${prepared.title.title}》获取结果：${res.status}${
+              summary: `电影《${prepared.title.title}》${forcedReacquire ? "已清理旧幽灵追踪并重新" : ""}获取结果：${res.status}${
                 res.workflowRunId ? `（任务 ${res.workflowRunId}）` : ""
               }`,
             };
@@ -721,7 +841,8 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
                   qualityPreference: "4K",
                   metadataProvider: await getMetadataProvider(),
                 });
-            const res = await (deps.queueSeries ?? queueSeriesInitialization)({
+            const queueSeriesFn = deps.queueSeries ?? queueSeriesInitialization;
+            let res = await queueSeriesFn({
               title: target.title,
               seasons: target.seasons,
               keyword: target.keyword,
@@ -729,16 +850,41 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
               accountId,
               connectedStorageId: storage.id,
             });
+            let forcedReacquire = false;
+            if (res.status === "already_tracked" && args.forceReacquire) {
+              const cleaned = await cleanupGhostForForceReacquire("tv");
+              if (!cleaned.ok) {
+                return {
+                  ok: false,
+                  action: "acquire_tv_series",
+                  status: "in_flight",
+                  title: target.title.title,
+                  tmdbId: target.title.tmdbId,
+                  summary: `剧集《${target.title.title}》存在运行中任务，无法强制重下`,
+                  error: cleaned.error,
+                };
+              }
+              forcedReacquire = true;
+              res = await queueSeriesFn({
+                title: target.title,
+                seasons: target.seasons,
+                keyword: target.keyword,
+                repository,
+                accountId,
+                connectedStorageId: storage.id,
+              });
+            }
             return {
               ok: true,
               action: "acquire_tv_series",
               status: res.status,
+              forcedReacquire,
               title: target.title.title,
               tmdbId: target.title.tmdbId,
               seasonsCount: target.seasons.length,
               connectedStorageId: storage.id,
               workflowRunId: res.workflowRunId,
-              summary: `剧集《${target.title.title}》全季（${target.seasons.length} 季）获取结果：${res.status}${
+              summary: `剧集《${target.title.title}》全季（${target.seasons.length} 季）${forcedReacquire ? "已清理旧幽灵追踪并重新" : ""}获取结果：${res.status}${
                 res.workflowRunId ? `（任务 ${res.workflowRunId}）` : ""
               }`,
             };
@@ -755,7 +901,8 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
                 storageDirectoryId: "",
                 metadataProvider: await getMetadataProvider(),
               });
-          const res = await (deps.queueTracking ?? queueTrackingInitialization)({
+          const queueTrackingFn = deps.queueTracking ?? queueTrackingInitialization;
+          let res = await queueTrackingFn({
             title: target.title,
             season: target.season,
             keyword: target.keyword,
@@ -763,17 +910,43 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
             accountId,
             connectedStorageId: storage.id,
           });
+          let forcedReacquire = false;
+          if (res.status === "already_tracked" && args.forceReacquire) {
+            const cleaned = await cleanupGhostForForceReacquire("tv", seasonNumber);
+            if (!cleaned.ok) {
+              return {
+                ok: false,
+                action: "acquire_tv_season",
+                status: "in_flight",
+                title: target.title.title,
+                tmdbId: target.title.tmdbId,
+                seasonNumber,
+                summary: `剧集《${target.title.title}》第 ${seasonNumber} 季存在运行中任务，无法强制重下`,
+                error: cleaned.error,
+              };
+            }
+            forcedReacquire = true;
+            res = await queueTrackingFn({
+              title: target.title,
+              season: target.season,
+              keyword: target.keyword,
+              repository,
+              accountId,
+              connectedStorageId: storage.id,
+            });
+          }
           return {
             ok: true,
             action: "acquire_tv_season",
             status: res.status,
+            forcedReacquire,
             title: target.title.title,
             tmdbId: target.title.tmdbId,
             seasonNumber,
             trackedSeasonId: res.trackedSeasonId,
             connectedStorageId: storage.id,
             workflowRunId: res.workflowRunId,
-            summary: `剧集《${target.title.title}》第 ${seasonNumber} 季获取结果：${res.status}${
+            summary: `剧集《${target.title.title}》第 ${seasonNumber} 季${forcedReacquire ? "已清理旧幽灵追踪并重新" : ""}获取结果：${res.status}${
               res.workflowRunId ? `（任务 ${res.workflowRunId}）` : ""
             }`,
           };
@@ -1648,6 +1821,24 @@ export function createAssistantTools(input: CreateAssistantToolsInput): ToolSet 
             summary: `系统运行正常，活跃网盘 ${sysInfo.library.activeDrives}/${sysInfo.library.totalDrives} 个，已入库作品 ${sysInfo.library.landedTotal} 部`,
           };
         }),
+    }),
+
+    // 13–18. 对标 MoviePilot 的 6 个高权限 AI 运维工具
+    ...createAssistantPowerTools({
+      accountId,
+      resolveRepo,
+      resolvePool,
+      isRehearsal,
+      nowFn,
+      executeWithReceipt,
+      ...(deps.searchMedia ? { searchMediaFn: deps.searchMedia } : {}),
+      ...(deps.resolveStorage ? { resolveStorageFn: deps.resolveStorage } : {}),
+      ...(deps.prepareMovie ? { prepareMovieFn: deps.prepareMovie } : {}),
+      ...(deps.prepareTvSeries ? { prepareTvSeriesFn: deps.prepareTvSeries } : {}),
+      ...(deps.queueMovie ? { queueMovieFn: deps.queueMovie } : {}),
+      ...(deps.reserveMovieFn ? { reserveMovieFn: deps.reserveMovieFn } : {}),
+      ...(deps.queueSeries ? { queueSeriesFn: deps.queueSeries } : {}),
+      ...(deps.powerTools ? { deps: deps.powerTools } : {}),
     }),
   };
 }

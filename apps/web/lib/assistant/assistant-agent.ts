@@ -20,8 +20,8 @@ import {
 } from "./session-store";
 import { createAssistantTools, type AssistantToolsDeps } from "./tools";
 
-export const DEFAULT_ASSISTANT_TIMEOUT_MS = 45_000;
-export const DEFAULT_ASSISTANT_MAX_STEPS = 8;
+export const DEFAULT_ASSISTANT_TIMEOUT_MS = 90_000;
+export const DEFAULT_ASSISTANT_MAX_STEPS = 15;
 
 export interface RunAssistantTurnInput {
   accountId: string;
