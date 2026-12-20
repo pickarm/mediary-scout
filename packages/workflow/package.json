@@ -56,6 +56,14 @@
     "./douban": {
       "types": "./dist/douban/index.d.ts",
       "default": "./dist/douban/index.js"
+    },
+    "./strm": {
+      "types": "./dist/strm/index.d.ts",
+      "default": "./dist/strm/index.js"
+    },
+    "./scraper": {
+      "types": "./dist/scraper/index.d.ts",
+      "default": "./dist/scraper/index.js"
     }
   },
   "dependencies": {

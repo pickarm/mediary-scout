@@ -2434,21 +2434,36 @@ async function pushNotificationsSince(
       // 120 s) plus HTTP timeouts must never stall run finalization or the sweep.
       const landedItems = extractLandedMediaEvents(notifications);
       if (landedItems.length > 0) {
-        void refreshConfiguredMediaServers({ repository: settings, items: landedItems })
-          .then((refreshSummary) => {
-            if (refreshSummary.refreshed.length > 0) {
-              console.log(
-                `[media-server] refreshed ${refreshSummary.refreshed.join(", ")} for ${landedItems.length} landed item(s)`,
+        const dispatchFallbackRefresh = () =>
+          refreshConfiguredMediaServers({ repository: settings, items: landedItems })
+            .then((refreshSummary) => {
+              if (refreshSummary.refreshed.length > 0) {
+                console.log(
+                  `[media-server] refreshed ${refreshSummary.refreshed.join(", ")} for ${landedItems.length} landed item(s)`,
+                );
+              }
+              for (const fail of refreshSummary.failures) {
+                console.error(`[media-server] refresh ${fail.server} failed: ${fail.error}`);
+              }
+            })
+            .catch((error: unknown) => {
+              console.error(
+                `[media-server] refresh dispatch failed: ${error instanceof Error ? error.message : String(error)}`,
               );
-            }
-            for (const fail of refreshSummary.failures) {
-              console.error(`[media-server] refresh ${fail.server} failed: ${fail.error}`);
+            });
+
+        void import("./strm-runtime")
+          .then(({ onMediaLandedForStrm }) => onMediaLandedForStrm(accountId, landedItems))
+          .then((strmOutcome) => {
+            if (!strmOutcome.handled) {
+              return dispatchFallbackRefresh();
             }
           })
           .catch((error: unknown) => {
-            console.error(
-              `[media-server] refresh dispatch failed: ${error instanceof Error ? error.message : String(error)}`,
+            console.warn(
+              `[strm-runtime] 入库增量 STRM 处理异常，已回退默认媒体服务器刷新: ${error instanceof Error ? error.message : String(error)}`,
             );
+            return dispatchFallbackRefresh();
           });
       }
     }

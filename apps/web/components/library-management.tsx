@@ -8,6 +8,7 @@ import { LibraryQualityDuplicates } from "./library-quality-duplicates";
 import { LibraryOrganizationHistory } from "./library-organization-history";
 import { LibraryOrganizedDriftPanel } from "./library-organized-drift-panel";
 import { LibraryTaskExecutionPanel } from "./library-task-execution-panel";
+import { LibraryStrmPanel } from "./library-strm-panel";
 import type { SafeLibraryStorage } from "./library-scan-client";
 import type { NamingTemplateKind } from "@media-track/workflow/library";
 import styles from "./library-management.module.css";
@@ -20,6 +21,7 @@ const WORKSPACE_TABS: readonly { id: LibraryWorkspaceTab; label: string }[] = [
   { id: "confirm", label: "待手动确认" },
   { id: "missing", label: "剧集补缺" },
   { id: "duplicates", label: "画质去重" },
+  { id: "strm", label: "STRM 与刮削" },
 ];
 
 export function LibraryManagement({ storages, defaultTemplates, settingsHref }: {
@@ -40,6 +42,14 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
   const [executionFocusTrigger, setExecutionFocusTrigger] = useState(0);
   const [pendingConfirmCount, setPendingConfirmCount] = useState(0);
   const [duplicateCount, setDuplicateCount] = useState(0);
+  const [strmBadgeCount, setStrmBadgeCount] = useState(0);
+
+  const handleStrmBadgeChange = useCallback(
+    (counts: { pendingConflicts: number; pendingDeletes: number }) => {
+      setStrmBadgeCount(counts.pendingConflicts + counts.pendingDeletes);
+    },
+    [],
+  );
 
   const changeStorage = useCallback((id: string) => {
     setSelectedStorageId((current) => {
@@ -141,13 +151,16 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
                 {tab.id === "duplicates" && duplicateCount > 0 && (
                   <span className={styles.tabBadge} data-testid="tab-duplicates-badge">{duplicateCount}</span>
                 )}
+                {tab.id === "strm" && strmBadgeCount > 0 && (
+                  <span className={styles.tabBadge} data-testid="tab-strm-badge">{strmBadgeCount}</span>
+                )}
               </button>
             ))}
           </nav>
         </header>
       )}
 
-      {storages.length > 0 && (activeTab === "organize" || activeTab === "confirm" || executionActive) && (
+      {storages.length > 0 && activeTab !== "strm" && (activeTab === "organize" || activeTab === "confirm" || executionActive) && (
         <LibraryTaskExecutionPanel
           storageId={activeStorageId}
           frozen={frozen}
@@ -221,6 +234,13 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
           refreshTrigger={duplicatesRefreshTrigger}
           onDeleted={onScanStarted}
           onCountsChange={setDuplicateCount}
+        />
+      )}
+
+      {activeTab === "strm" && (
+        <LibraryStrmPanel
+          storages={storages}
+          onBadgeChange={handleStrmBadgeChange}
         />
       )}
     </div>

@@ -1,4 +1,12 @@
-export type LibraryTaskStage = "scan" | "identify" | "organize" | "system";
+export type LibraryTaskStage =
+  | "scan"
+  | "identify"
+  | "organize"
+  | "system"
+  | "strm"
+  | "scrape"
+  | "sync"
+  | "delete";
 export type LibraryTaskLogLevel = "info" | "success" | "warn" | "error";
 
 export interface LibraryTaskProgressCount {

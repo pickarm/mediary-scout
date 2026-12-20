@@ -236,6 +236,13 @@ export class OrganizationRuntimeService {
 
   private async recordVerifiedIndexEntries(plan: OrganizationPlan, templateFingerprint: string): Promise<void> {
     const now = new Date().toISOString();
+    const verifiedForStrm: Array<{
+      fileId: string;
+      targetRootId: string;
+      organizedName: string;
+      organizedRelativePath: string;
+      identity: OrganizationPlan["operations"][number]["identity"];
+    }> = [];
     for (const op of plan.operations) {
       if (op.status !== "verified" || op.fileId !== op.pairedFileId || !op.targetParentId) continue;
       await this.organizedIndexStore.upsertOrganized({
@@ -250,6 +257,20 @@ export class OrganizationRuntimeService {
         identity: op.identity,
         now,
       });
+      verifiedForStrm.push({
+        fileId: op.fileId,
+        targetRootId: op.targetRootId,
+        organizedName: op.targetName,
+        organizedRelativePath: op.targetRelativePath,
+        identity: op.identity,
+      });
+    }
+    if (verifiedForStrm.length > 0 && this.pool === getLibraryPool()) {
+      void import("./strm-runtime")
+        .then(({ onOrganizationVerifiedForStrm }) =>
+          onOrganizationVerifiedForStrm(this.scope, verifiedForStrm),
+        )
+        .catch(() => undefined);
     }
   }
 
@@ -385,6 +406,13 @@ export class OrganizationRuntimeService {
         [this.scope.accountId, this.scope.connectedStorageId, replacedFileId],
       );
       await client.query("COMMIT");
+      if (this.pool === getLibraryPool()) {
+        void import("./strm-runtime")
+          .then(({ onOrganizationFileReplacedForStrm }) =>
+            onOrganizationFileReplacedForStrm(this.scope, replacedFileId),
+          )
+          .catch(() => undefined);
+      }
     } catch (error) {
       await client.query("ROLLBACK").catch(() => undefined);
       throw error;

@@ -48,6 +48,8 @@ export async function register(): Promise<void> {
   startMessagingWorker();
   const { startDoubanSyncWorker } = await import("./lib/douban-sync-worker");
   startDoubanSyncWorker();
+  const { startStrmWorker } = await import("./lib/strm-worker");
+  startStrmWorker();
 
   recordSystemLog({
     level: "info",

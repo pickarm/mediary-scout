@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { isAccountAuthEnabled, resolveSafeNextPath } from "./lib/auth-mode";
 import { evaluateProxyAuth, isCookieSecure } from "./lib/proxy-auth";
-import { describeOperationFromRequest } from "./lib/system-log-redact";
+import { describeOperationFromRequest, sanitizePathForLog } from "./lib/system-log-redact";
 import { recordSystemLog } from "./lib/system-log-store";
 
 /**
@@ -25,6 +25,7 @@ const HANDLER_GUARDED_API_PREFIXES = [
   "/api/update/busy",
   "/api/update/hold",
 ];
+const HANDLER_GUARDED_EXACT_API_PATHS = new Set(["/api/strm/emby-webhook"]);
 
 function auditWriteRequest(request: NextRequest): void {
   try {
@@ -41,7 +42,7 @@ function auditWriteRequest(request: NextRequest): void {
       action: described.action,
       message: `${method} ${pathname}`,
       method,
-      path: `${pathname}${request.nextUrl.search ?? ""}`,
+      path: sanitizePathForLog(`${pathname}${request.nextUrl.search ?? ""}`),
       ...(isServerAction ? { context: { serverAction: true } } : {}),
     });
   } catch {
@@ -53,7 +54,11 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   if (process.env.MEDIA_TRACK_DEMO_MODE === "1") {
     return NextResponse.next();
   }
-  if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
+  const normalizedPathname = request.nextUrl.pathname.replace(/\/+$/, "") || "/";
+  if (
+    HANDLER_GUARDED_EXACT_API_PATHS.has(normalizedPathname) ||
+    HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))
+  ) {
     auditWriteRequest(request);
     return NextResponse.next();
   }
@@ -81,7 +86,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
       action: "拦截未登录访问",
       message: `未授权访问 ${pathname}，已跳转登录页。`,
       method: request.method,
-      path: `${pathname}${search ?? ""}`,
+      path: sanitizePathForLog(`${pathname}${search ?? ""}`),
       statusCode: 307,
     });
   } catch {

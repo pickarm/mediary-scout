@@ -38,20 +38,20 @@ export interface LibraryStrmConflictsProps {
 }
 
 const CONFLICT_STATUS_META: Record<StrmConflictStatus, { label: string; className: string }> = {
-  pending: { label: "待裁决", className: styles.tagWarn },
-  kept_existing: { label: "已保留已有版本", className: styles.tagAccent },
-  kept_incoming: { label: "已换用新版本", className: styles.tagInfo },
-  kept_both: { label: "已保留双版本共存", className: styles.tagAccent },
+  pending: { label: "待裁决", className: styles.tagWarn ?? "" },
+  kept_existing: { label: "已保留已有版本", className: styles.tagAccent ?? "" },
+  kept_incoming: { label: "已换用新版本", className: styles.tagInfo ?? "" },
+  kept_both: { label: "已保留双版本共存", className: styles.tagAccent ?? "" },
   ignored: { label: "已忽略", className: "" },
 };
 
 const DELETE_STATUS_META: Record<StrmDeleteEventStatus, { label: string; className: string }> = {
-  observing: { label: "观察复核中", className: styles.tagInfo },
-  pending_approval: { label: "待人工审批", className: styles.tagDanger },
-  deleted_cloud: { label: "已删云端原文件", className: styles.tagWarn },
-  rejected_restored: { label: "已驳回并恢复本地", className: styles.tagAccent },
-  tripped: { label: "已触发防误删熔断", className: styles.tagDanger },
-  failed: { label: "执行失败", className: styles.tagDanger },
+  observing: { label: "观察复核中", className: styles.tagInfo ?? "" },
+  pending_approval: { label: "待人工审批", className: styles.tagDanger ?? "" },
+  deleted_cloud: { label: "已删云端原文件", className: styles.tagWarn ?? "" },
+  rejected_restored: { label: "已驳回并恢复本地", className: styles.tagAccent ?? "" },
+  tripped: { label: "已触发防误删熔断", className: styles.tagDanger ?? "" },
+  failed: { label: "执行失败", className: styles.tagDanger ?? "" },
 };
 
 function formatMediaTitle(record: StrmConflictRecord): string {

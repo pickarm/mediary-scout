@@ -199,6 +199,9 @@ export function describeOperationFromRequest(
   if (path.startsWith("/api/library/pending-identifications")) {
     return { category: "library", action: "待确认文件处理" };
   }
+  if (path.startsWith("/api/strm/emby-webhook")) return { category: "library", action: "Emby 删片回调" };
+  if (path.startsWith("/api/strm/")) return { category: "library", action: "STRM 与刮削操作" };
+
   if (path.startsWith("/api/library/")) return { category: "library", action: "媒体库管理操作" };
 
   if (path.startsWith("/api/agent/acquire")) return { category: "acquire", action: "资源获取入队" };
