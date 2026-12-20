@@ -3,6 +3,7 @@ import type { Pool, PoolClient, QueryResultRow } from "pg";
 import { getLibraryDatabasePool } from "../library-database";
 
 export type AssistantChannel = "web" | "weixin" | "feishu" | "telegram";
+export type AssistantChannelFilter = AssistantChannel | "all";
 
 export interface AssistantToolReceipt {
   toolName: string;
@@ -41,6 +42,47 @@ export interface AssistantSessionKey {
   conversationId: string;
 }
 
+export interface AssistantSessionSummary {
+  id: string;
+  channel: AssistantChannel;
+  conversationId: string;
+  summary: string | null;
+  messageCount: number;
+  activeMessageCount: number;
+  lastMessagePreview: string | null;
+  lastRole: "user" | "assistant" | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ListAccountSessionsOptions {
+  channel?: AssistantChannelFilter;
+  limit?: number;
+}
+
+export interface AssistantArchiveMessageView extends AssistantMessageView {
+  sessionId: string;
+  channel: AssistantChannel;
+  conversationId: string;
+  archived: boolean;
+}
+
+export interface ListArchiveMessagesOptions {
+  channel?: AssistantChannelFilter;
+  sessionId?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface AssistantArchivePage {
+  items: AssistantArchiveMessageView[];
+  total: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+}
+
 export interface AppendTurnMessagesInput extends AssistantSessionKey {
   userContent: string;
   assistantContent: string;
@@ -59,8 +101,22 @@ export const MAX_WINDOW_MESSAGES = 16;
 /** 会话压缩摘要字符上限 */
 export const MAX_SUMMARY_CHARS = 2000;
 
-/** 与全仓已有咨询锁键错开的独立 DDL 锁号（4_011_989_141..152 已占用） */
-export const ASSISTANT_SCHEMA_ADVISORY_LOCK_KEY = 4_011_989_153;
+/** 单会话永久归档消息上限（超出时仅温和淘汰最早的已归档记录） */
+export const MAX_ARCHIVE_MESSAGES_PER_SESSION = 5000;
+
+/** 会话列表查询默认与最大条数 */
+export const DEFAULT_SESSIONS_LIMIT = 50;
+export const MAX_SESSIONS_LIMIT = 200;
+
+/** 存档分页查询默认与最大每页条数 */
+export const DEFAULT_ARCHIVE_PAGE_SIZE = 30;
+export const MAX_ARCHIVE_PAGE_SIZE = 100;
+
+const MAX_PREVIEW_CHARS = 120;
+const MAX_SEARCH_CHARS = 100;
+
+/** 与全仓已有咨询锁键错开的独立 DDL 锁号（4_011_989_141..153 已占用，其中 153 为 STRM 表锁） */
+export const ASSISTANT_SCHEMA_ADVISORY_LOCK_KEY = 4_011_989_154;
 
 export const AGENT_CHAT_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS agent_chat_sessions (
@@ -80,10 +136,17 @@ export const AGENT_CHAT_SCHEMA_SQL = `
     role text NOT NULL,
     content text NOT NULL,
     tool_calls jsonb,
+    archived boolean NOT NULL DEFAULT false,
     created_at text NOT NULL
   );
+  ALTER TABLE agent_chat_messages
+    ADD COLUMN IF NOT EXISTS archived boolean NOT NULL DEFAULT false;
   CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_session_created
     ON agent_chat_messages (session_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_account_created
+    ON agent_chat_messages (account_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_session_archived_created
+    ON agent_chat_messages (session_id, archived, created_at ASC);
 `;
 
 export interface AssistantSessionPersistence {
@@ -101,10 +164,19 @@ export interface AssistantSessionPersistence {
     }>;
     now: string;
     maxWindow: number;
+    maxArchivePerSession?: number;
     compressSummary: (prevSummary: string | null, overflow: AssistantMessageView[]) => string;
   }): Promise<AssistantSessionRecord>;
   listMessages(sessionId: string): Promise<AssistantMessageView[]>;
-  clearSession(key: AssistantSessionKey): Promise<void>;
+  clearSession(key: AssistantSessionKey, maxArchivePerSession?: number): Promise<void>;
+  listAccountSessions(
+    accountId: string,
+    opts?: ListAccountSessionsOptions,
+  ): Promise<AssistantSessionSummary[]>;
+  listArchiveMessages(
+    accountId: string,
+    opts?: ListArchiveMessagesOptions,
+  ): Promise<AssistantArchivePage>;
 }
 
 /** 构建单会话串行排队键 */
@@ -160,6 +232,19 @@ interface SessionRow extends QueryResultRow {
   updated_at: string;
 }
 
+interface SessionSummaryRow extends QueryResultRow {
+  id: string;
+  channel: string;
+  conversation_id: string;
+  summary: string | null;
+  created_at: string;
+  updated_at: string;
+  message_count: number | string;
+  active_message_count: number | string;
+  last_content: string | null;
+  last_role: string | null;
+}
+
 interface MessageRow extends QueryResultRow {
   id: string;
   session_id: string;
@@ -167,7 +252,14 @@ interface MessageRow extends QueryResultRow {
   role: string;
   content: string;
   tool_calls: unknown;
+  archived?: boolean;
   created_at: string;
+}
+
+interface ArchiveMessageRow extends MessageRow {
+  channel: string;
+  conversation_id: string;
+  archived: boolean;
 }
 
 function parseChannel(raw: string): AssistantChannel {
@@ -175,6 +267,83 @@ function parseChannel(raw: string): AssistantChannel {
     return raw;
   }
   return "web";
+}
+
+function resolveChannelFilter(channel?: AssistantChannelFilter): AssistantChannel | null {
+  if (!channel || channel === "all") return null;
+  if (channel === "web" || channel === "weixin" || channel === "feishu" || channel === "telegram") {
+    return channel;
+  }
+  return null;
+}
+
+function clampPositiveInt(value: number | undefined, fallback: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  const int = Math.trunc(value);
+  if (int < 1) return fallback;
+  return Math.min(int, max);
+}
+
+function normalizePositiveLimit(
+  value: number | undefined,
+  fallback: number,
+  minValue = 1,
+): number {
+  const safeFallback = Math.max(minValue, Math.trunc(fallback));
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return safeFallback;
+  }
+  const int = Math.trunc(value);
+  if (int < 1) {
+    return safeFallback;
+  }
+  return Math.max(minValue, int);
+}
+
+const VALID_CHANNEL_FILTERS = new Set<AssistantChannelFilter>([
+  "all",
+  "web",
+  "weixin",
+  "feishu",
+  "telegram",
+]);
+
+/** 解析并校验渠道筛选查询参数，不合法时返回 null */
+export function parseAssistantChannelFilter(raw: string | null): AssistantChannelFilter | null {
+  if (raw === null || raw.trim() === "") return "all";
+  const normalized = raw.trim().toLowerCase() as AssistantChannelFilter;
+  return VALID_CHANNEL_FILTERS.has(normalized) ? normalized : null;
+}
+
+/** 脱敏 AI 助手接口异常日志中的密钥、令牌与数据库连接串 */
+export function sanitizeAssistantApiError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [redacted]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, "sk-[redacted]")
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/giu, "postgres://[redacted]")
+    .replace(
+      /(["']?)([A-Za-z0-9_-]*?(?:api_?key|token|secret|password|cookie|authorization|credential))\1(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"&()[\]{}]+)/giu,
+      "$1$2$1$3[redacted]",
+    );
+}
+
+function buildMessagePreview(content: string | null | undefined): string | null {
+  if (typeof content !== "string") return null;
+  const normalized = content.replace(/\s+/gu, " ").trim();
+  if (!normalized) return null;
+  if (normalized.length <= MAX_PREVIEW_CHARS) return normalized;
+  return `${normalized.slice(0, MAX_PREVIEW_CHARS)}…`;
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/gu, (ch) => `\\${ch}`);
+}
+
+function normalizeSearchTerm(raw?: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().slice(0, MAX_SEARCH_CHARS);
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function normalizeToolCalls(raw: unknown): AssistantToolReceipt[] | undefined {
@@ -219,7 +388,37 @@ function mapMessageRow(row: MessageRow): AssistantMessageView {
   };
 }
 
-/** PostgreSQL 持久化实现（复用共享 pool，独立咨询锁建表） */
+function mapArchiveMessageRow(row: ArchiveMessageRow): AssistantArchiveMessageView {
+  const base = mapMessageRow(row);
+  return {
+    ...base,
+    sessionId: row.session_id,
+    channel: parseChannel(row.channel),
+    conversationId: row.conversation_id,
+    archived: Boolean(row.archived),
+  };
+}
+
+function mapSessionSummaryRow(row: SessionSummaryRow): AssistantSessionSummary {
+  const messageCount = Number(row.message_count ?? 0);
+  const activeMessageCount = Number(row.active_message_count ?? 0);
+  const lastRole =
+    row.last_role === "assistant" ? "assistant" : row.last_role === "user" ? "user" : null;
+  return {
+    id: row.id,
+    channel: parseChannel(row.channel),
+    conversationId: row.conversation_id,
+    summary: row.summary ?? null,
+    messageCount: Number.isFinite(messageCount) ? messageCount : 0,
+    activeMessageCount: Number.isFinite(activeMessageCount) ? activeMessageCount : 0,
+    lastMessagePreview: buildMessagePreview(row.last_content),
+    lastRole,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/** PostgreSQL 持久化实现（复用共享 pool，独立咨询锁建表，软归档永久保留历史） */
 export class PostgresAssistantSessionPersistence implements AssistantSessionPersistence {
   private schemaPromise: Promise<void> | null = null;
   private readonly resolvePool: () => Pool;
@@ -302,6 +501,37 @@ export class PostgresAssistantSessionPersistence implements AssistantSessionPers
     return mapSessionRow(row);
   }
 
+  /** 仅当单会话已归档消息超出上限时，温和淘汰最早的归档记录（绝不删活跃窗口消息） */
+  private async pruneExcessArchivedMessages(
+    client: PoolClient,
+    sessionId: string,
+    maxArchivePerSession: number,
+  ): Promise<void> {
+    const countRes = await client.query<{ archived_count: number | string }>(
+      `SELECT COUNT(*)::int AS archived_count
+         FROM agent_chat_messages
+        WHERE session_id = $1 AND archived = true`,
+      [sessionId],
+    );
+    const archivedCount = Number(countRes.rows[0]?.archived_count ?? 0);
+    if (!Number.isFinite(archivedCount) || archivedCount <= maxArchivePerSession) {
+      return;
+    }
+    const excess = archivedCount - maxArchivePerSession;
+    await client.query(
+      `DELETE FROM agent_chat_messages
+        WHERE session_id = $1
+          AND id IN (
+            SELECT id
+              FROM agent_chat_messages
+             WHERE session_id = $1 AND archived = true
+             ORDER BY created_at ASC, id ASC
+             LIMIT $2
+          )`,
+      [sessionId, excess],
+    );
+  }
+
   async appendAndTrimMessages(input: {
     key: AssistantSessionKey;
     messages: Array<{
@@ -313,15 +543,22 @@ export class PostgresAssistantSessionPersistence implements AssistantSessionPers
     }>;
     now: string;
     maxWindow: number;
+    maxArchivePerSession?: number;
     compressSummary: (prevSummary: string | null, overflow: AssistantMessageView[]) => string;
   }): Promise<AssistantSessionRecord> {
     await this.ensureSchema();
     const pool = this.resolvePool();
     const client = await pool.connect();
+    const maxWindow = normalizePositiveLimit(input.maxWindow, MAX_WINDOW_MESSAGES, 1);
+    const maxArchive = normalizePositiveLimit(
+      input.maxArchivePerSession,
+      MAX_ARCHIVE_MESSAGES_PER_SESSION,
+      1,
+    );
     try {
       await client.query("BEGIN");
       const session = await this.getOrCreateSessionWithClient(client, input.key, input.now);
-      // 锁住当前会话行，确保窗口读取、归档裁剪与摘要写入在同一事务中原子完成
+      // 锁住当前会话行，确保窗口读取、软归档与摘要写入在同一事务中原子完成
       const lockedRes = await client.query<SessionRow>(
         `SELECT id, account_id, channel, conversation_id, summary, created_at, updated_at
            FROM agent_chat_sessions
@@ -333,8 +570,8 @@ export class PostgresAssistantSessionPersistence implements AssistantSessionPers
 
       for (const msg of input.messages) {
         await client.query(
-          `INSERT INTO agent_chat_messages (id, session_id, account_id, role, content, tool_calls, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+          `INSERT INTO agent_chat_messages (id, session_id, account_id, role, content, tool_calls, archived, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6::jsonb, false, $7)`,
           [
             msg.id,
             lockedSession.id,
@@ -347,25 +584,28 @@ export class PostgresAssistantSessionPersistence implements AssistantSessionPers
         );
       }
 
-      const allRows = await client.query<MessageRow>(
+      const activeRows = await client.query<MessageRow>(
         `SELECT id, session_id, account_id, role, content, tool_calls, created_at
            FROM agent_chat_messages
-          WHERE session_id = $1
+          WHERE session_id = $1 AND archived = false
           ORDER BY created_at ASC, id ASC`,
         [lockedSession.id],
       );
 
       let nextSummary = lockedSession.summary;
-      if (allRows.rows.length > input.maxWindow) {
-        const overflowCount = allRows.rows.length - input.maxWindow;
-        const overflowRows = allRows.rows.slice(0, overflowCount);
+      if (activeRows.rows.length > maxWindow) {
+        const overflowCount = activeRows.rows.length - maxWindow;
+        const overflowRows = activeRows.rows.slice(0, overflowCount);
         const overflowViews = overflowRows.map(mapMessageRow);
         nextSummary = input.compressSummary(lockedSession.summary, overflowViews);
         const overflowIds = overflowRows.map((row) => row.id);
         await client.query(
-          `DELETE FROM agent_chat_messages WHERE session_id = $1 AND id = ANY($2::text[])`,
+          `UPDATE agent_chat_messages
+              SET archived = true
+            WHERE session_id = $1 AND id = ANY($2::text[])`,
           [lockedSession.id, overflowIds],
         );
+        await this.pruneExcessArchivedMessages(client, lockedSession.id, maxArchive);
       }
 
       const updatedRes = await client.query<SessionRow>(
@@ -378,7 +618,9 @@ export class PostgresAssistantSessionPersistence implements AssistantSessionPers
       );
 
       await client.query("COMMIT");
-      return updatedRes.rows[0] ? mapSessionRow(updatedRes.rows[0]) : { ...lockedSession, summary: nextSummary, updatedAt: input.now };
+      return updatedRes.rows[0]
+        ? mapSessionRow(updatedRes.rows[0])
+        : { ...lockedSession, summary: nextSummary, updatedAt: input.now };
     } catch (error) {
       try {
         await client.query("ROLLBACK");
@@ -391,36 +633,57 @@ export class PostgresAssistantSessionPersistence implements AssistantSessionPers
     }
   }
 
+  /** 返回当前未归档的热窗口消息，供大模型上下文使用 */
   async listMessages(sessionId: string): Promise<AssistantMessageView[]> {
     await this.ensureSchema();
     const pool = this.resolvePool();
     const result = await pool.query<MessageRow>(
       `SELECT id, session_id, account_id, role, content, tool_calls, created_at
          FROM agent_chat_messages
-        WHERE session_id = $1
+        WHERE session_id = $1 AND archived = false
         ORDER BY created_at ASC, id ASC`,
       [sessionId],
     );
     return result.rows.map(mapMessageRow);
   }
 
-  async clearSession(key: AssistantSessionKey): Promise<void> {
+  /** 软归档活跃窗口消息并置空摘要，绝不物理删除会话与历史聊天存档 */
+  async clearSession(
+    key: AssistantSessionKey,
+    maxArchivePerSession: number = MAX_ARCHIVE_MESSAGES_PER_SESSION,
+  ): Promise<void> {
     await this.ensureSchema();
     const pool = this.resolvePool();
     const client = await pool.connect();
+    const maxArchive = normalizePositiveLimit(
+      maxArchivePerSession,
+      MAX_ARCHIVE_MESSAGES_PER_SESSION,
+      1,
+    );
     try {
       await client.query("BEGIN");
       const existing = await client.query<{ id: string }>(
         `SELECT id
            FROM agent_chat_sessions
           WHERE account_id = $1 AND channel = $2 AND conversation_id = $3
-          LIMIT 1`,
+          FOR UPDATE`,
         [key.accountId, key.channel, key.conversationId],
       );
       const sessionId = existing.rows[0]?.id;
       if (sessionId) {
-        await client.query(`DELETE FROM agent_chat_messages WHERE session_id = $1`, [sessionId]);
-        await client.query(`DELETE FROM agent_chat_sessions WHERE id = $1`, [sessionId]);
+        await client.query(
+          `UPDATE agent_chat_messages
+              SET archived = true
+            WHERE session_id = $1 AND archived = false`,
+          [sessionId],
+        );
+        await client.query(
+          `UPDATE agent_chat_sessions
+              SET summary = NULL
+            WHERE id = $1`,
+          [sessionId],
+        );
+        await this.pruneExcessArchivedMessages(client, sessionId, maxArchive);
       }
       await client.query("COMMIT");
     } catch (error) {
@@ -434,12 +697,170 @@ export class PostgresAssistantSessionPersistence implements AssistantSessionPers
       client.release();
     }
   }
+
+  async listAccountSessions(
+    accountId: string,
+    opts: ListAccountSessionsOptions = {},
+  ): Promise<AssistantSessionSummary[]> {
+    await this.ensureSchema();
+    const pool = this.resolvePool();
+    const channel = resolveChannelFilter(opts.channel);
+    const limit = clampPositiveInt(opts.limit, DEFAULT_SESSIONS_LIMIT, MAX_SESSIONS_LIMIT);
+
+    const conditions = ["s.account_id = $1"];
+    const params: unknown[] = [accountId];
+    if (channel) {
+      params.push(channel);
+      conditions.push(`s.channel = $${params.length}`);
+    }
+    params.push(limit);
+    const limitParam = `$${params.length}`;
+
+    const result = await pool.query<SessionSummaryRow>(
+      `SELECT s.id,
+              s.channel,
+              s.conversation_id,
+              s.summary,
+              s.created_at,
+              s.updated_at,
+              COALESCE(stats.message_count, 0)::int AS message_count,
+              COALESCE(stats.active_message_count, 0)::int AS active_message_count,
+              last_msg.content AS last_content,
+              last_msg.role AS last_role
+         FROM agent_chat_sessions s
+         LEFT JOIN LATERAL (
+           SELECT COUNT(*)::int AS message_count,
+                  COUNT(*) FILTER (WHERE m.archived = false)::int AS active_message_count
+             FROM agent_chat_messages m
+            WHERE m.session_id = s.id AND m.account_id = s.account_id
+         ) stats ON true
+         LEFT JOIN LATERAL (
+           SELECT m.content, m.role
+             FROM agent_chat_messages m
+            WHERE m.session_id = s.id AND m.account_id = s.account_id
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT 1
+         ) last_msg ON true
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY s.updated_at DESC, s.id DESC
+        LIMIT ${limitParam}`,
+      params,
+    );
+
+    return result.rows.map(mapSessionSummaryRow);
+  }
+
+  async listArchiveMessages(
+    accountId: string,
+    opts: ListArchiveMessagesOptions = {},
+  ): Promise<AssistantArchivePage> {
+    await this.ensureSchema();
+    const pool = this.resolvePool();
+    const channel = resolveChannelFilter(opts.channel);
+    const sessionId = opts.sessionId?.trim() || null;
+    const search = normalizeSearchTerm(opts.search);
+    const page = clampPositiveInt(opts.page, 1, 10_000);
+    const pageSize = clampPositiveInt(
+      opts.pageSize,
+      DEFAULT_ARCHIVE_PAGE_SIZE,
+      MAX_ARCHIVE_PAGE_SIZE,
+    );
+    const offset = (page - 1) * pageSize;
+
+    const conditions = ["m.account_id = $1", "s.account_id = $1"];
+    const params: unknown[] = [accountId];
+
+    if (channel) {
+      params.push(channel);
+      conditions.push(`s.channel = $${params.length}`);
+    }
+    if (sessionId) {
+      params.push(sessionId);
+      conditions.push(`m.session_id = $${params.length}`);
+    }
+    if (search) {
+      params.push(`%${escapeLikePattern(search)}%`);
+      const patternParam = `$${params.length}`;
+      conditions.push(
+        `(m.content ILIKE ${patternParam} ESCAPE '\\' OR EXISTS (
+          SELECT 1
+            FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(m.tool_calls) = 'array' THEN m.tool_calls ELSE '[]'::jsonb END
+            ) AS tc
+           WHERE COALESCE(tc->>'summary', '') ILIKE ${patternParam} ESCAPE '\\'
+              OR COALESCE(tc->>'toolName', '') ILIKE ${patternParam} ESCAPE '\\'
+        ))`,
+      );
+    }
+
+    const whereClause = conditions.join(" AND ");
+
+    const countRes = await pool.query<{ total: number | string }>(
+      `SELECT COUNT(*)::int AS total
+         FROM agent_chat_messages m
+         JOIN agent_chat_sessions s ON s.id = m.session_id
+        WHERE ${whereClause}`,
+      params,
+    );
+    const total = Number(countRes.rows[0]?.total ?? 0);
+
+    const dataParams = [...params, pageSize, offset];
+    const limitParam = `$${dataParams.length - 1}`;
+    const offsetParam = `$${dataParams.length}`;
+
+    const rowsRes = await pool.query<ArchiveMessageRow>(
+      `SELECT m.id,
+              m.session_id,
+              m.account_id,
+              m.role,
+              m.content,
+              m.tool_calls,
+              m.archived,
+              m.created_at,
+              s.channel,
+              s.conversation_id
+         FROM agent_chat_messages m
+         JOIN agent_chat_sessions s ON s.id = m.session_id
+        WHERE ${whereClause}
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT ${limitParam}
+       OFFSET ${offsetParam}`,
+      dataParams,
+    );
+
+    const items = rowsRes.rows.map(mapArchiveMessageRow);
+    const rawTotal = Number.isFinite(total) ? Math.max(0, Math.trunc(total)) : items.length;
+    const safeTotal = items.length > 0 ? Math.max(rawTotal, offset + items.length) : rawTotal;
+    return {
+      items,
+      total: safeTotal,
+      page,
+      pageSize,
+      hasMore: offset + items.length < safeTotal,
+    };
+  }
 }
 
-/** 轻量内存持久化适配器（供单元测试脱离外部数据库完整验证窗口裁剪、摘要归档与隔离语义） */
+interface StoredMemoryMessage extends AssistantMessageView {
+  sessionId: string;
+  accountId: string;
+  archived: boolean;
+}
+
+function cloneMessageView(item: StoredMemoryMessage): AssistantMessageView {
+  return {
+    id: item.id,
+    role: item.role,
+    content: item.content,
+    ...(item.toolCalls ? { toolCalls: item.toolCalls.map((t) => ({ ...t })) } : {}),
+    createdAt: item.createdAt,
+  };
+}
+
+/** 轻量内存持久化适配器（供单元测试脱离外部数据库完整验证软归档、摘要压缩、分页检索与隔离语义） */
 export class InMemoryAssistantSessionPersistence implements AssistantSessionPersistence {
   private readonly sessions = new Map<string, AssistantSessionRecord>();
-  private readonly messagesBySession = new Map<string, AssistantMessageView[]>();
+  private readonly messagesBySession = new Map<string, StoredMemoryMessage[]>();
 
   async ensureSchema(): Promise<void> {
     // 内存适配器无需 DDL
@@ -447,6 +868,20 @@ export class InMemoryAssistantSessionPersistence implements AssistantSessionPers
 
   private compositeKey(key: AssistantSessionKey): string {
     return buildSessionQueueKey(key);
+  }
+
+  private pruneExcessArchivedInMemory(
+    list: StoredMemoryMessage[],
+    maxArchivePerSession: number,
+  ): StoredMemoryMessage[] {
+    const archived = list
+      .filter((m) => m.archived)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    if (archived.length <= maxArchivePerSession) {
+      return list;
+    }
+    const dropIds = new Set(archived.slice(0, archived.length - maxArchivePerSession).map((m) => m.id));
+    return list.filter((m) => !dropIds.has(m.id));
   }
 
   async getSession(key: AssistantSessionKey): Promise<AssistantSessionRecord | null> {
@@ -483,29 +918,49 @@ export class InMemoryAssistantSessionPersistence implements AssistantSessionPers
     }>;
     now: string;
     maxWindow: number;
+    maxArchivePerSession?: number;
     compressSummary: (prevSummary: string | null, overflow: AssistantMessageView[]) => string;
   }): Promise<AssistantSessionRecord> {
     const ck = this.compositeKey(input.key);
     const session = await this.getOrCreateSession(input.key, input.now);
-    const list = [...(this.messagesBySession.get(session.id) ?? [])];
+    const maxWindow = normalizePositiveLimit(input.maxWindow, MAX_WINDOW_MESSAGES, 1);
+    const maxArchive = normalizePositiveLimit(
+      input.maxArchivePerSession,
+      MAX_ARCHIVE_MESSAGES_PER_SESSION,
+      1,
+    );
+
+    let list = [...(this.messagesBySession.get(session.id) ?? [])];
     for (const msg of input.messages) {
       list.push({
         id: msg.id,
+        sessionId: session.id,
+        accountId: input.key.accountId,
         role: msg.role,
         content: msg.content,
-        ...(msg.toolCalls && msg.toolCalls.length > 0 ? { toolCalls: [...msg.toolCalls] } : {}),
+        ...(msg.toolCalls && msg.toolCalls.length > 0
+          ? { toolCalls: msg.toolCalls.map((t) => ({ ...t })) }
+          : {}),
+        archived: false,
         createdAt: msg.createdAt,
       });
     }
     list.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 
+    const active = list.filter((m) => !m.archived);
     let nextSummary = session.summary;
-    if (list.length > input.maxWindow) {
-      const overflowCount = list.length - input.maxWindow;
-      const overflow = list.slice(0, overflowCount);
-      nextSummary = input.compressSummary(session.summary, overflow);
-      list.splice(0, overflowCount);
+    if (active.length > maxWindow) {
+      const overflowCount = active.length - maxWindow;
+      const overflow = active.slice(0, overflowCount);
+      nextSummary = input.compressSummary(
+        session.summary,
+        overflow.map(cloneMessageView),
+      );
+      const overflowIds = new Set(overflow.map((m) => m.id));
+      list = list.map((m) => (overflowIds.has(m.id) ? { ...m, archived: true } : m));
+      list = this.pruneExcessArchivedInMemory(list, maxArchive);
     }
+
     this.messagesBySession.set(session.id, list);
 
     const updated: AssistantSessionRecord = {
@@ -519,18 +974,130 @@ export class InMemoryAssistantSessionPersistence implements AssistantSessionPers
 
   async listMessages(sessionId: string): Promise<AssistantMessageView[]> {
     const list = this.messagesBySession.get(sessionId) ?? [];
-    return list.map((item) => ({
-      ...item,
-      ...(item.toolCalls ? { toolCalls: item.toolCalls.map((t) => ({ ...t })) } : {}),
-    }));
+    return list
+      .filter((item) => !item.archived)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+      .map(cloneMessageView);
   }
 
-  async clearSession(key: AssistantSessionKey): Promise<void> {
+  async clearSession(
+    key: AssistantSessionKey,
+    maxArchivePerSession: number = MAX_ARCHIVE_MESSAGES_PER_SESSION,
+  ): Promise<void> {
     const ck = this.compositeKey(key);
     const existing = this.sessions.get(ck);
     if (!existing) return;
-    this.messagesBySession.delete(existing.id);
-    this.sessions.delete(ck);
+    const maxArchive = normalizePositiveLimit(
+      maxArchivePerSession,
+      MAX_ARCHIVE_MESSAGES_PER_SESSION,
+      1,
+    );
+    const current = this.messagesBySession.get(existing.id) ?? [];
+    const archivedAll = current.map((m) => (m.archived ? m : { ...m, archived: true }));
+    this.messagesBySession.set(
+      existing.id,
+      this.pruneExcessArchivedInMemory(archivedAll, maxArchive),
+    );
+    this.sessions.set(ck, { ...existing, summary: null });
+  }
+
+  async listAccountSessions(
+    accountId: string,
+    opts: ListAccountSessionsOptions = {},
+  ): Promise<AssistantSessionSummary[]> {
+    const channel = resolveChannelFilter(opts.channel);
+    const limit = clampPositiveInt(opts.limit, DEFAULT_SESSIONS_LIMIT, MAX_SESSIONS_LIMIT);
+
+    const matched = Array.from(this.sessions.values())
+      .filter((s) => s.accountId === accountId && (!channel || s.channel === channel))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id))
+      .slice(0, limit);
+
+    return matched.map((session) => {
+      const msgs = (this.messagesBySession.get(session.id) ?? []).filter(
+        (m) => m.accountId === accountId,
+      );
+      let activeCount = 0;
+      let latest: StoredMemoryMessage | null = null;
+      for (const msg of msgs) {
+        if (!msg.archived) activeCount += 1;
+        if (
+          !latest ||
+          msg.createdAt.localeCompare(latest.createdAt) > 0 ||
+          (msg.createdAt === latest.createdAt && msg.id.localeCompare(latest.id) > 0)
+        ) {
+          latest = msg;
+        }
+      }
+      return {
+        id: session.id,
+        channel: session.channel,
+        conversationId: session.conversationId,
+        summary: session.summary,
+        messageCount: msgs.length,
+        activeMessageCount: activeCount,
+        lastMessagePreview: buildMessagePreview(latest?.content),
+        lastRole: latest ? latest.role : null,
+        createdAt: session.createdAt,
+        updatedAt: session.updatedAt,
+      };
+    });
+  }
+
+  async listArchiveMessages(
+    accountId: string,
+    opts: ListArchiveMessagesOptions = {},
+  ): Promise<AssistantArchivePage> {
+    const channel = resolveChannelFilter(opts.channel);
+    const sessionIdFilter = opts.sessionId?.trim() || null;
+    const search = normalizeSearchTerm(opts.search)?.toLowerCase() ?? null;
+    const page = clampPositiveInt(opts.page, 1, 10_000);
+    const pageSize = clampPositiveInt(
+      opts.pageSize,
+      DEFAULT_ARCHIVE_PAGE_SIZE,
+      MAX_ARCHIVE_PAGE_SIZE,
+    );
+
+    const collected: AssistantArchiveMessageView[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.accountId !== accountId) continue;
+      if (channel && session.channel !== channel) continue;
+      if (sessionIdFilter && session.id !== sessionIdFilter) continue;
+
+      const msgs = this.messagesBySession.get(session.id) ?? [];
+      for (const msg of msgs) {
+        if (msg.accountId !== accountId) continue;
+        if (search) {
+          const hitContent = msg.content.toLowerCase().includes(search);
+          const hitTools =
+            msg.toolCalls?.some(
+              (tc) =>
+                tc.summary.toLowerCase().includes(search) ||
+                tc.toolName.toLowerCase().includes(search),
+            ) ?? false;
+          if (!hitContent && !hitTools) continue;
+        }
+        collected.push({
+          ...cloneMessageView(msg),
+          sessionId: session.id,
+          channel: session.channel,
+          conversationId: session.conversationId,
+          archived: msg.archived,
+        });
+      }
+    }
+
+    collected.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+    const total = collected.length;
+    const offset = (page - 1) * pageSize;
+    const items = collected.slice(offset, offset + pageSize);
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      hasMore: offset + items.length < total,
+    };
   }
 }
 
@@ -538,6 +1105,7 @@ export interface AssistantSessionStoreOptions {
   persistence?: AssistantSessionPersistence;
   pool?: Pool;
   maxWindowMessages?: number;
+  maxArchiveMessagesPerSession?: number;
   now?: () => string;
   idFactory?: () => string;
 }
@@ -547,6 +1115,7 @@ export class AssistantSessionStore {
   private readonly persistence: AssistantSessionPersistence;
   private readonly queues = new Map<string, Promise<void>>();
   private readonly maxWindowMessages: number;
+  private readonly maxArchiveMessagesPerSession: number;
   private readonly now: () => string;
   private readonly idFactory: () => string;
   private lastTimestampMs = 0;
@@ -554,7 +1123,16 @@ export class AssistantSessionStore {
   constructor(options: AssistantSessionStoreOptions = {}) {
     this.persistence =
       options.persistence ?? new PostgresAssistantSessionPersistence(options.pool);
-    this.maxWindowMessages = Math.max(2, options.maxWindowMessages ?? MAX_WINDOW_MESSAGES);
+    this.maxWindowMessages = normalizePositiveLimit(
+      options.maxWindowMessages,
+      MAX_WINDOW_MESSAGES,
+      2,
+    );
+    this.maxArchiveMessagesPerSession = normalizePositiveLimit(
+      options.maxArchiveMessagesPerSession,
+      MAX_ARCHIVE_MESSAGES_PER_SESSION,
+      this.maxWindowMessages,
+    );
     this.now = options.now ?? (() => new Date().toISOString());
     this.idFactory = options.idFactory ?? randomUUID;
   }
@@ -617,6 +1195,7 @@ export class AssistantSessionStore {
       ],
       now: ts,
       maxWindow: this.maxWindowMessages,
+      maxArchivePerSession: this.maxArchiveMessagesPerSession,
       compressSummary: (prev, overflow) => compactConversationSummary(prev, overflow),
     });
   }
@@ -648,6 +1227,7 @@ export class AssistantSessionStore {
       ],
       now: assistantTs,
       maxWindow: this.maxWindowMessages,
+      maxArchivePerSession: this.maxArchiveMessagesPerSession,
       compressSummary: (prev, overflow) => compactConversationSummary(prev, overflow),
     });
   }
@@ -660,6 +1240,9 @@ export class AssistantSessionStore {
       return { sessionId: null, summary: null, messages: [] };
     }
     const allMessages = await this.persistence.listMessages(session.id);
+    if (allMessages.length === 0 && !session.summary) {
+      return { sessionId: null, summary: null, messages: [] };
+    }
     const messages =
       typeof key.limit === "number" && key.limit > 0
         ? allMessages.slice(-Math.trunc(key.limit))
@@ -678,7 +1261,21 @@ export class AssistantSessionStore {
   }
 
   async clearSession(key: AssistantSessionKey): Promise<void> {
-    await this.persistence.clearSession(key);
+    await this.persistence.clearSession(key, this.maxArchiveMessagesPerSession);
+  }
+
+  async listAccountSessions(
+    accountId: string,
+    opts?: ListAccountSessionsOptions,
+  ): Promise<AssistantSessionSummary[]> {
+    return this.persistence.listAccountSessions(accountId, opts);
+  }
+
+  async listArchiveMessages(
+    accountId: string,
+    opts?: ListArchiveMessagesOptions,
+  ): Promise<AssistantArchivePage> {
+    return this.persistence.listArchiveMessages(accountId, opts);
   }
 }
 
@@ -691,4 +1288,42 @@ export function getDefaultAssistantSessionStore(): AssistantSessionStore {
   };
   g[DEFAULT_SESSION_STORE_KEY] ??= new AssistantSessionStore();
   return g[DEFAULT_SESSION_STORE_KEY];
+}
+
+/** 列出指定账号在全部渠道的会话清单（按最近活跃时间倒序） */
+export async function listAssistantSessions(
+  input: {
+    accountId: string;
+    channel?: AssistantChannelFilter;
+    limit?: number;
+  },
+  deps: { sessionStore?: AssistantSessionStore } = {},
+): Promise<AssistantSessionSummary[]> {
+  const store = deps.sessionStore ?? getDefaultAssistantSessionStore();
+  return store.listAccountSessions(input.accountId, {
+    ...(input.channel !== undefined ? { channel: input.channel } : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  });
+}
+
+/** 分页查询指定账号的全渠道永久对话存档（含完整原话与工具执行回执） */
+export async function listAssistantArchive(
+  input: {
+    accountId: string;
+    channel?: AssistantChannelFilter;
+    sessionId?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  },
+  deps: { sessionStore?: AssistantSessionStore } = {},
+): Promise<AssistantArchivePage> {
+  const store = deps.sessionStore ?? getDefaultAssistantSessionStore();
+  return store.listArchiveMessages(input.accountId, {
+    ...(input.channel !== undefined ? { channel: input.channel } : {}),
+    ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+    ...(input.search !== undefined ? { search: input.search } : {}),
+    ...(input.page !== undefined ? { page: input.page } : {}),
+    ...(input.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
+  });
 }
