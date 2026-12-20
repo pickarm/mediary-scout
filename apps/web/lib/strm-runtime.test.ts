@@ -597,6 +597,7 @@ describe("strm-runtime", () => {
         openlistClient: fakeOpenList,
         scraperPort: { scrapeEntry: scrapeSpy },
         refreshServers: refreshSpy,
+        settingsRepository: { getSetting: async () => null },
       },
     );
 

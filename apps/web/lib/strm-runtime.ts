@@ -1778,12 +1778,15 @@ interface AccountScraperContext {
   uploadQueue?: CloudUploadSyncQueue;
   logger: StrmLoggerPort;
   forceOverwriteOverride?: boolean;
+  settingsRepository?: { getSetting(key: string): Promise<string | null> };
 }
 
 async function createAccountStrmScraperPort(
   ctx: AccountScraperContext,
 ): Promise<StrmScraperPort> {
-  const tmdbAccesses = await getTmdbAccesses(getAccountScopedSettings(ctx.accountId));
+  const tmdbAccesses = await getTmdbAccesses(
+    ctx.settingsRepository ?? getAccountScopedSettings(ctx.accountId),
+  );
   const enricher = createTmdbDetailEnricher({ accesses: tmdbAccesses });
   const omdbApiKey = safeDecryptSecret(ctx.settings.scraper.omdbApiKeyEncrypted, ctx.masterSecret);
   const fanartApiKey = safeDecryptSecret(ctx.settings.scraper.fanartApiKeyEncrypted, ctx.masterSecret);
@@ -3427,6 +3430,7 @@ export interface OnMediaLandedForStrmDeps {
   openlistClient?: OpenListClient;
   scraperPort?: StrmScraperPort;
   refreshServers?: typeof refreshConfiguredMediaServers;
+  settingsRepository?: { getSetting(key: string): Promise<string | null> };
 }
 
 /**
@@ -3610,6 +3614,7 @@ export async function onMediaLandedForStrm(
       store,
       uploadQueue,
       logger,
+      ...(deps.settingsRepository ? { settingsRepository: deps.settingsRepository } : {}),
     }));
 
   const engine = new StrmSyncEngine({
@@ -3688,7 +3693,7 @@ export async function onMediaLandedForStrm(
       idx === 0 && embyPaths.length > 0 ? { ...item, embyPaths } : item,
     );
     await refreshFn({
-      repository: getAccountScopedSettings(accountId),
+      repository: deps.settingsRepository ?? getAccountScopedSettings(accountId),
       items: enrichedItems,
     }).catch((error: unknown) => {
       logger.log({
