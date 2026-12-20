@@ -3,10 +3,8 @@ import { redirect } from "next/navigation";
 import { Suspense } from "react";
 import { AppSidebar } from "../../../components/app-sidebar";
 import { LibraryManagement } from "../../../components/library-management";
-import type { SafeLibraryStorage } from "../../../components/library-scan-client";
-import { getStorageBrand, isRegisteredStorageProvider } from "@media-track/workflow";
 import { DEFAULT_NAMING_TEMPLATES } from "@media-track/workflow/library";
-import { resolveDefaultLibraryDirectories } from "../../../lib/library-default-directories";
+import { libraryStorageChoices } from "../../../lib/library-storage-choices";
 import { isDemoMode } from "../../../lib/demo-mode";
 import {
   getWorkflowRepository,
@@ -63,34 +61,4 @@ async function ManageSurface() {
   );
 }
 
-interface ConnectedStorageChoiceRow {
-  id: string;
-  provider: string;
-  label: string | null;
-  status: "active" | "frozen";
-  moviesCid?: string | null;
-  tvCid?: string | null;
-}
-
-export function libraryStorageChoices(rows: readonly ConnectedStorageChoiceRow[]): SafeLibraryStorage[] {
-  return rows
-    .filter((row): row is ConnectedStorageChoiceRow & { provider: ReturnType<typeof getStorageBrand>["provider"] } => isRegisteredStorageProvider(row.provider))
-    .map((row) => {
-      const brand = getStorageBrand(row.provider);
-      const customLabel = row.label?.trim();
-      const defaults = resolveDefaultLibraryDirectories({
-        provider: row.provider,
-        moviesCid: row.moviesCid ?? null,
-        tvCid: row.tvCid ?? null,
-      });
-      return {
-        id: row.id,
-        provider: row.provider,
-        label: customLabel ? `${brand.label}（${customLabel}）` : brand.label,
-        status: row.status,
-        rootDirectoryId: brand.provisionRootId,
-        defaultMovieDirectory: defaults.movie,
-        defaultTvDirectory: defaults.tv,
-      };
-    });
-}
+export { libraryStorageChoices };

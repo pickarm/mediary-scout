@@ -222,6 +222,9 @@ export function describeOperationFromRequest(
   if (path.startsWith("/library/manage")) {
     return { category: "library", action: isServerAction ? "执行库管理动作" : "提交库管理请求" };
   }
+  if (path.startsWith("/library/tools")) {
+    return { category: "library", action: isServerAction ? "执行片库工具动作" : "提交片库工具请求" };
+  }
   if (path.startsWith("/show/")) {
     return { category: "acquire", action: isServerAction ? "执行作品操作" : "提交作品页面请求" };
   }

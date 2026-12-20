@@ -22,17 +22,23 @@ import {
 } from "@media-track/workflow/strm";
 import {
   STRM_EMBY_WEBHOOK_PATH,
+  STRM_LOCAL_ROOT_SETTING_KEY,
   StrmRuntimeError,
   __resetStrmRuntimeForTests,
+  autoAlignStrmMappings,
   buildApiStrmSettingsView,
   createStrmMapping,
   deleteStrmMapping,
   extractEmbyWebhookSecret,
   getStrmOverview,
   onMediaLandedForStrm,
+  resolveConfiguredStrmRoot,
+  resolveConfiguredStrmRootInfo,
   resolveStrmConflict,
+  saveStrmRootDirSetting,
   saveStrmSettings,
   updateStrmMapping,
+  validateStrmRootDirInput,
   verifyWebhookSecretTimingSafe,
 } from "./strm-runtime";
 import { sanitizePathForLog } from "./system-log-redact";
@@ -791,5 +797,476 @@ describe("strm-runtime", () => {
     const adapted = createStrmOpenListPortAdapter(fakeClient);
     expect(await adapted.getFileInfo!("/missing.mkv")).toBeNull();
     await expect(adapted.getFileInfo!("/offline.mkv")).rejects.toThrow("storage offline");
+  });
+
+  it("强校验 STRM 根目录输入，拦截系统危险目录与路径穿越，并按 setting > env > default 解析", async () => {
+    expect(validateStrmRootDirInput("")).toBe("");
+    expect(validateStrmRootDirInput("   ")).toBe("");
+    expect(validateStrmRootDirInput("/app/strm/")).toBe("/app/strm");
+    expect(validateStrmRootDirInput("/mnt/media//strm/")).toBe("/mnt/media/strm");
+    expect(validateStrmRootDirInput("D:\\media\\strm\\")).toBe("D:\\media\\strm");
+
+    for (const bad of [
+      "/",
+      "/app",
+      "/app/",
+      "/app/.next",
+      "/app/node_modules",
+      "/root/.ssh",
+      "/var/log",
+      "/etc",
+      "/etc/nginx",
+      "/bin",
+      "/usr",
+      "/usr/local",
+      "/var",
+      "/root",
+      "/home",
+      "/proc",
+      "/sys",
+      "/dev",
+      "C:\\",
+      "D:/",
+      "C:\\Windows",
+      "/mnt/../etc",
+      "/mnt/./strm",
+      "relative/strm",
+      "/mnt/strm\0evil",
+      "/mnt/strm\nnext",
+    ]) {
+      expect(() => validateStrmRootDirInput(bad), `应拒绝非法目录: ${bad}`).toThrow(
+        StrmRuntimeError,
+      );
+    }
+
+    const kv = new Map<string, string>();
+    const fakeRepo = {
+      async getSetting(key: string) {
+        return kv.get(key) ?? null;
+      },
+      async setSetting(key: string, value: string) {
+        kv.set(key, value);
+      },
+      async deleteSetting(key: string) {
+        kv.delete(key);
+      },
+    };
+
+    const prevEnv = process.env.MEDIA_TRACK_STRM_ROOT;
+    try {
+      delete process.env.MEDIA_TRACK_STRM_ROOT;
+      const defInfo = await resolveConfiguredStrmRootInfo(fakeRepo);
+      expect(defInfo.strmRoot).toBe("/app/strm");
+      expect(defInfo.source).toBe("default");
+
+      process.env.MEDIA_TRACK_STRM_ROOT = "/mnt/env-strm";
+      const envInfo = await resolveConfiguredStrmRootInfo(fakeRepo);
+      expect(envInfo.strmRoot).toBe("/mnt/env-strm");
+      expect(envInfo.source).toBe("env");
+
+      const customDir = path.join(tempRoot, "custom-strm-root");
+      const saved = await saveStrmRootDirSetting(customDir, { repository: fakeRepo });
+      expect(saved.source).toBe("setting");
+      expect(saved.strmRoot).toBe(validateStrmRootDirInput(customDir));
+      expect(saved.sentinelHealthy).toBe(true);
+      expect(kv.get(STRM_LOCAL_ROOT_SETTING_KEY)).toBe(validateStrmRootDirInput(customDir));
+      expect(await resolveConfiguredStrmRoot(fakeRepo)).toBe(validateStrmRootDirInput(customDir));
+
+      // 目标已存在且是普通文件时应拒绝，不覆写数据库
+      const blockingFile = path.join(tempRoot, "not-a-dir");
+      await fs.writeFile(blockingFile, "x", "utf8");
+      await expect(
+        saveStrmRootDirSetting(blockingFile, { repository: fakeRepo }),
+      ).rejects.toMatchObject({ name: StrmRuntimeError.name, status: 400 });
+      expect(kv.get(STRM_LOCAL_ROOT_SETTING_KEY)).toBe(validateStrmRootDirInput(customDir));
+
+      // 清空恢复默认（退回 env）
+      const resetDir = path.join(tempRoot, "env-default-dir");
+      process.env.MEDIA_TRACK_STRM_ROOT = resetDir;
+      const restored = await saveStrmRootDirSetting("", { repository: fakeRepo });
+      expect(restored.source).toBe("env");
+      expect(restored.configuredRoot).toBe("");
+      expect(kv.has(STRM_LOCAL_ROOT_SETTING_KEY)).toBe(false);
+    } finally {
+      if (prevEnv === undefined) delete process.env.MEDIA_TRACK_STRM_ROOT;
+      else process.env.MEDIA_TRACK_STRM_ROOT = prevEnv;
+    }
+  });
+
+  it("全量挂载场景下智能对齐可按精确路径命中电影/剧集/动漫并生成真实 .strm 预览与一键批量落库", async () => {
+    const store = createInMemoryStrmStore();
+    const accountId = "acct_align_full";
+    await saveStrmSettings(
+      accountId,
+      {
+        enabled: true,
+        openlistBaseUrl: "http://192.168.1.10:5244",
+        playUrlPrefix: "https://openlist.example.com",
+        urlEncodingMode: "segment",
+      },
+      { store, strmRoot: tempRoot },
+    );
+
+    const storage: ConnectedStorage = {
+      id: "st_guangya",
+      accountId,
+      provider: "guangya",
+      providerUid: "uid_gy",
+      label: "主力光鸭",
+      payload: {},
+      rootCid: "root_gy",
+      moviesCid: "cid_movies",
+      tvCid: "cid_tv",
+      animeCid: "cid_anime",
+      status: "active",
+      frozenReason: null,
+      frozenAt: null,
+      createdAt: "2026-12-20T00:00:00.000Z",
+    };
+
+    const dirTree: Record<string, Array<{ name: string; isDir: boolean; size: number; sign?: string }>> = {
+      "/光鸭": [{ name: "Mediary Scout", isDir: true, size: 0 }],
+      "/光鸭/Mediary Scout": [
+        { name: "Movies", isDir: true, size: 0 },
+        { name: "TV", isDir: true, size: 0 },
+        { name: "Anime", isDir: true, size: 0 },
+      ],
+      "/光鸭/Mediary Scout/Movies": [
+        { name: "沙丘2 (2024) [tmdbid=693134]", isDir: true, size: 0 },
+      ],
+      "/光鸭/Mediary Scout/Movies/沙丘2 (2024) [tmdbid=693134]": [
+        { name: "沙丘2 (2024) - 2160p.mkv", isDir: false, size: 20_000_000_000, sign: "sig1" },
+      ],
+      "/光鸭/Mediary Scout/TV": [
+        { name: "三体 (2023)", isDir: true, size: 0 },
+      ],
+      "/光鸭/Mediary Scout/TV/三体 (2023)": [
+        { name: "三体 S01E01.mkv", isDir: false, size: 4_000_000_000 },
+      ],
+      "/光鸭/Mediary Scout/Anime": [],
+    };
+
+    const fakeOpenList: OpenListClient = {
+      testConnection: vi.fn(),
+      listDirectory: vi.fn(async (targetPath: string) => {
+        const items = dirTree[targetPath];
+        if (!items) throw new OpenListError("API_ERROR", "not found", { statusCode: 404 });
+        return {
+          path: targetPath,
+          items: items.map((it) => ({
+            ...it,
+            sign: it.sign ?? "",
+            modified: "2026-12-20T00:00:00Z",
+          })),
+          total: items.length,
+          page: 1,
+          perPage: 200,
+          provider: "mock",
+        };
+      }),
+      getFileInfo: vi.fn(),
+      downloadFile: vi.fn(),
+      uploadFile: vi.fn(),
+      removeFiles: vi.fn(),
+    };
+
+    const samples = new Map<string, Array<{ organizedRelativePath: string; organizedName: string }>>([
+      [
+        "cid_movies",
+        [
+          {
+            organizedRelativePath: "沙丘2 (2024) [tmdbid=693134]/沙丘2 (2024) - 2160p.mkv",
+            organizedName: "沙丘2 (2024) - 2160p.mkv",
+          },
+        ],
+      ],
+    ]);
+
+    const probe = await autoAlignStrmMappings(
+      accountId,
+      { connectedStorageId: "st_guangya", openlistMountRoot: "/光鸭", apply: false },
+      {
+        store,
+        strmRoot: tempRoot,
+        openlistClient: fakeOpenList,
+        listStorages: async () => [storage],
+        loadScanRoots: async () => [],
+        loadOrganizedSamples: async () => samples,
+      },
+    );
+
+    expect(probe.applied).toBe(false);
+    expect(probe.candidates).toHaveLength(3);
+    const movieCand = probe.candidates.find((c) => c.remoteRootId === "cid_movies");
+    expect(movieCand?.matchStrategy).toBe("exact_path");
+    expect(movieCand?.openlistPath).toBe("/光鸭/Mediary Scout/Movies");
+    expect(movieCand?.localSubpath).toBe("Movies");
+    expect(movieCand?.verifiedReachable).toBe(true);
+    expect(movieCand?.sampleStrmUrl).toContain("https://openlist.example.com/d/");
+    expect(movieCand?.sampleStrmUrl).toContain("?sign=sig1");
+
+    const applied = await autoAlignStrmMappings(
+      accountId,
+      {
+        connectedStorageId: "st_guangya",
+        openlistMountRoot: "/光鸭",
+        apply: true,
+        embyBasePrefix: "/media/strm",
+      },
+      {
+        store,
+        strmRoot: tempRoot,
+        openlistClient: fakeOpenList,
+        listStorages: async () => [storage],
+        loadScanRoots: async () => [],
+        loadOrganizedSamples: async () => samples,
+      },
+    );
+    expect(applied.createdCount).toBe(3);
+    expect(applied.updatedCount).toBe(0);
+    expect((await store.listMappings(accountId)).length).toBe(3);
+
+    // 再次 apply 应更新已有映射而非重复创建
+    const appliedAgain = await autoAlignStrmMappings(
+      accountId,
+      { connectedStorageId: "st_guangya", openlistMountRoot: "/光鸭", apply: true },
+      {
+        store,
+        strmRoot: tempRoot,
+        openlistClient: fakeOpenList,
+        listStorages: async () => [storage],
+        loadScanRoots: async () => [],
+        loadOrganizedSamples: async () => samples,
+      },
+    );
+    expect(appliedAgain.createdCount).toBe(0);
+    expect(appliedAgain.updatedCount).toBe(3);
+    expect((await store.listMappings(accountId)).length).toBe(3);
+  });
+
+  it("子目录自定义挂载场景下智能对齐通过真实片目指纹精准锁定目录并预览可播链接", async () => {
+    const store = createInMemoryStrmStore();
+    const accountId = "acct_align_fp";
+    await saveStrmSettings(
+      accountId,
+      {
+        enabled: true,
+        openlistBaseUrl: "http://10.0.0.8:5244",
+        urlEncodingMode: "segment",
+      },
+      { store, strmRoot: tempRoot },
+    );
+
+    const storage: ConnectedStorage = {
+      id: "st_quark",
+      accountId,
+      provider: "quark",
+      providerUid: "uid_qk",
+      label: "夸克影视",
+      payload: {},
+      rootCid: "root_qk",
+      moviesCid: "cid_qk_movies",
+      tvCid: null,
+      animeCid: null,
+      status: "active",
+      frozenReason: null,
+      frozenAt: null,
+      createdAt: "2026-12-20T00:00:00.000Z",
+    };
+
+    // OpenList 里只挂了子目录，且名字完全自定义为 /私人影音/收藏片库
+    const dirTree: Record<string, Array<{ name: string; isDir: boolean; size: number; sign?: string }>> = {
+      "/私人影音": [{ name: "收藏片库", isDir: true, size: 0 }],
+      "/私人影音/收藏片库": [{ name: "星际穿越 (2014) [tmdbid=157336]", isDir: true, size: 0 }],
+      "/私人影音/收藏片库/星际穿越 (2014) [tmdbid=157336]": [
+        { name: "Interstellar.2014.4K.mkv", isDir: false, size: 32_000_000_000 },
+      ],
+    };
+
+    const fakeOpenList: OpenListClient = {
+      testConnection: vi.fn(),
+      listDirectory: vi.fn(async (targetPath: string) => {
+        const items = dirTree[targetPath];
+        if (!items) throw new OpenListError("API_ERROR", "not found", { statusCode: 404 });
+        return {
+          path: targetPath,
+          items: items.map((it) => ({
+            ...it,
+            sign: it.sign ?? "",
+            modified: "2026-12-20T00:00:00Z",
+          })),
+          total: items.length,
+          page: 1,
+          perPage: 200,
+          provider: "mock",
+        };
+      }),
+      getFileInfo: vi.fn(),
+      downloadFile: vi.fn(),
+      uploadFile: vi.fn(),
+      removeFiles: vi.fn(),
+    };
+
+    const probe = await autoAlignStrmMappings(
+      accountId,
+      { connectedStorageId: "st_quark", openlistMountRoot: "/私人影音", apply: false },
+      {
+        store,
+        strmRoot: tempRoot,
+        openlistClient: fakeOpenList,
+        listStorages: async () => [storage],
+        loadScanRoots: async () => [],
+        loadOrganizedSamples: async () =>
+          new Map([
+            [
+              "cid_qk_movies",
+              [
+                {
+                  organizedRelativePath: "星际穿越 (2014) [tmdbid=157336]/Interstellar.2014.4K.mkv",
+                  organizedName: "Interstellar.2014.4K.mkv",
+                },
+              ],
+            ],
+          ]),
+      },
+    );
+
+    expect(probe.candidates).toHaveLength(1);
+    const cand = probe.candidates[0]!;
+    expect(cand.matchStrategy).toBe("fingerprint");
+    expect(cand.openlistPath).toBe("/私人影音/收藏片库");
+    expect(cand.matchedSampleFolders).toContain("星际穿越 (2014) [tmdbid=157336]");
+    expect(cand.verifiedReachable).toBe(true);
+    expect(cand.sampleStrmUrl).toContain("http://10.0.0.8:5244/d/");
+    expect(cand.sampleStrmUrl).toContain("Interstellar.2014.4K.mkv");
+  });
+
+  it("运行期拼接缺失中间目录时自动使用 remoteRootPath 二次兜底防 404", async () => {
+    const store = createInMemoryStrmStore();
+    const accountId = "acct_fallback_404";
+    await ensureStrmMountSentinel(tempRoot);
+    await saveStrmSettings(
+      accountId,
+      {
+        enabled: true,
+        openlistBaseUrl: "http://192.168.1.20:5244",
+        urlEncodingMode: "segment",
+        scraper: { enabled: false },
+      },
+      { store, strmRoot: tempRoot },
+    );
+
+    const nowIso = new Date().toISOString();
+    // 模拟用户手工只填了盘根 /光鸭，而真实云端文件在 /光鸭/Mediary Scout/Movies/...
+    await store.upsertMapping({
+      id: "map_root_only",
+      accountId,
+      connectedStorageId: "st_gy",
+      storageLabel: "光鸭",
+      remoteRootId: "cid_movies",
+      remoteRootPath: "Mediary Scout/Movies",
+      openlistPath: "/光鸭",
+      localSubpath: "Movies",
+      embyPathPrefix: "/media/strm/Movies",
+      mediaKind: "movie",
+      copySubtitles: false,
+      uploadScrapedToCloud: false,
+      enabled: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    const fakeOpenList: OpenListClient = {
+      testConnection: vi.fn(),
+      listDirectory: vi.fn(async (dirPath: string) => {
+        if (dirPath === "/光鸭/Mediary Scout/Movies/流浪地球2 (2023)") {
+          return {
+            path: dirPath,
+            items: [
+              {
+                name: "流浪地球2 (2023).mkv",
+                isDir: false,
+                size: 15_000_000_000,
+                sign: "",
+                modified: nowIso,
+              },
+            ],
+            total: 1,
+            page: 1,
+            perPage: 200,
+            provider: "mock",
+          };
+        }
+        return { path: dirPath, items: [], total: 0, page: 1, perPage: 200, provider: "mock" };
+      }),
+      getFileInfo: vi.fn(),
+      downloadFile: vi.fn(),
+      uploadFile: vi.fn(),
+      removeFiles: vi.fn(),
+    };
+
+    const fakePool = {
+      query: vi.fn(async () => ({
+        rows: [
+          {
+            connected_storage_id: "st_gy",
+            file_id: "file_1",
+            target_root_id: "cid_movies",
+            organized_name: "流浪地球2 (2023).mkv",
+            organized_relative_path: "流浪地球2 (2023)/流浪地球2 (2023).mkv",
+            identity: { mediaType: "movie", tmdbId: 842675, title: "流浪地球2", year: 2023 },
+          },
+        ],
+      })),
+    } as unknown as import("pg").Pool;
+
+    const result = await onMediaLandedForStrm(
+      accountId,
+      [{ titleName: "流浪地球2", mediaType: "movie", tmdbId: 842675 }],
+      {
+        store,
+        pool: fakePool,
+        strmRoot: tempRoot,
+        openlistClient: fakeOpenList,
+        scraperPort: { scrapeEntry: vi.fn(async () => ({ ok: true, writtenFiles: [] })) },
+        refreshServers: vi.fn(async () => ({ refreshed: [], failures: [] })),
+        settingsRepository: { getSetting: async () => null },
+      },
+    );
+
+    expect(result.handled).toBe(true);
+    const writtenStrm = await fs.readFile(
+      path.join(tempRoot, "Movies", "流浪地球2 (2023)", "流浪地球2 (2023).strm"),
+      "utf8",
+    );
+    expect(writtenStrm).toContain(
+      "http://192.168.1.20:5244/d/%E5%85%89%E9%B8%AD/Mediary%20Scout/Movies/",
+    );
+
+    // 校验 saveStrmSettings 原子性：若其他字段校验失败，不提前持久化全局 strmRootDir
+    const kv = new Map<string, string>();
+    const repo = {
+      async getSetting(key: string) {
+        return kv.get(key) ?? null;
+      },
+      async setSetting(key: string, value: string) {
+        kv.set(key, value);
+      },
+      async deleteSetting(key: string) {
+        kv.delete(key);
+      },
+    };
+    const nextDir = path.join(tempRoot, "should-not-persist-on-error");
+    await expect(
+      saveStrmSettings(
+        accountId,
+        {
+          strmRootDir: nextDir,
+          openlistBaseUrl: "ftp://invalid-protocol.example.com",
+        },
+        { store, repository: repo },
+      ),
+    ).rejects.toMatchObject({ name: StrmRuntimeError.name, status: 400 });
+    expect(kv.has(STRM_LOCAL_ROOT_SETTING_KEY)).toBe(false);
   });
 });

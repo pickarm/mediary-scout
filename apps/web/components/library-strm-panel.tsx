@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -9,6 +10,7 @@ import {
   ChevronUp,
   Circle,
   CircleAlert,
+  FolderCog,
   Loader2,
   Pause,
   Play,
@@ -557,7 +559,17 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
                   </div>
                 </div>
               </div>
-              <code className={styles.pathCode}>{overview.strmRoot}</code>
+              <div className={styles.headerActions}>
+                <code className={styles.pathCode}>{overview.strmRoot}</code>
+                <Link
+                  href="/settings?tab=services#strm-root"
+                  className="secondary-button"
+                  data-testid="link-strm-root-settings"
+                >
+                  <FolderCog size={13} aria-hidden />
+                  去设置修改目录
+                </Link>
+              </div>
             </div>
 
             {/* 5 个概览指标卡 */}

@@ -3,12 +3,9 @@
 import { useCallback, useState } from "react";
 import { LibraryScanSettings, type LibraryWorkspaceTab } from "./library-scan-settings";
 import { LibraryPendingConfirmations } from "./library-pending-confirmations";
-import { LibraryMissingEpisodes } from "./library-missing-episodes";
-import { LibraryQualityDuplicates } from "./library-quality-duplicates";
 import { LibraryOrganizationHistory } from "./library-organization-history";
 import { LibraryOrganizedDriftPanel } from "./library-organized-drift-panel";
 import { LibraryTaskExecutionPanel } from "./library-task-execution-panel";
-import { LibraryStrmPanel } from "./library-strm-panel";
 import type { SafeLibraryStorage } from "./library-scan-client";
 import type { NamingTemplateKind } from "@media-track/workflow/library";
 import styles from "./library-management.module.css";
@@ -19,9 +16,6 @@ type TemplateSet = Readonly<Record<NamingTemplateKind, string>>;
 const WORKSPACE_TABS: readonly { id: LibraryWorkspaceTab; label: string }[] = [
   { id: "organize", label: "库整理" },
   { id: "confirm", label: "待手动确认" },
-  { id: "missing", label: "剧集补缺" },
-  { id: "duplicates", label: "画质去重" },
-  { id: "strm", label: "STRM 与刮削" },
 ];
 
 export function LibraryManagement({ storages, defaultTemplates, settingsHref }: {
@@ -35,21 +29,10 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
   const [activeTab, setActiveTab] = useState<LibraryWorkspaceTab>("organize");
   const [historyRefreshTrigger, setHistoryRefreshTrigger] = useState(0);
   const [confirmRefreshTrigger, setConfirmRefreshTrigger] = useState(0);
-  const [missingRefreshTrigger, setMissingRefreshTrigger] = useState(0);
-  const [duplicatesRefreshTrigger, setDuplicatesRefreshTrigger] = useState(0);
   const [hasActiveWork, setHasActiveWork] = useState(false);
   const [executionActive, setExecutionActive] = useState(false);
   const [executionFocusTrigger, setExecutionFocusTrigger] = useState(0);
   const [pendingConfirmCount, setPendingConfirmCount] = useState(0);
-  const [duplicateCount, setDuplicateCount] = useState(0);
-  const [strmBadgeCount, setStrmBadgeCount] = useState(0);
-
-  const handleStrmBadgeChange = useCallback(
-    (counts: { pendingConflicts: number; pendingDeletes: number }) => {
-      setStrmBadgeCount(counts.pendingConflicts + counts.pendingDeletes);
-    },
-    [],
-  );
 
   const changeStorage = useCallback((id: string) => {
     setSelectedStorageId((current) => {
@@ -57,7 +40,6 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
       setHasActiveWork(false);
       setExecutionActive(false);
       setPendingConfirmCount(0);
-      setDuplicateCount(0);
       return id;
     });
   }, []);
@@ -68,7 +50,6 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
         setHasActiveWork(false);
         setExecutionActive(false);
         setPendingConfirmCount(0);
-        setDuplicateCount(0);
       }
       return next;
     });
@@ -101,7 +82,6 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
 
   const onManualConfirmed = useCallback(() => {
     setHistoryRefreshTrigger((count) => count + 1);
-    setMissingRefreshTrigger((count) => count + 1);
   }, []);
 
   const activeStorageId = selectedStorageId ?? selection.storageId;
@@ -140,19 +120,11 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
                 onClick={() => {
                   setActiveTab(tab.id);
                   if (tab.id === "confirm") setConfirmRefreshTrigger((c) => c + 1);
-                  if (tab.id === "missing") setMissingRefreshTrigger((c) => c + 1);
-                  if (tab.id === "duplicates") setDuplicatesRefreshTrigger((c) => c + 1);
                 }}
               >
                 <span>{tab.label}</span>
                 {tab.id === "confirm" && pendingConfirmCount > 0 && (
                   <span className={styles.tabBadge} data-testid="tab-confirm-badge">{pendingConfirmCount}</span>
-                )}
-                {tab.id === "duplicates" && duplicateCount > 0 && (
-                  <span className={styles.tabBadge} data-testid="tab-duplicates-badge">{duplicateCount}</span>
-                )}
-                {tab.id === "strm" && strmBadgeCount > 0 && (
-                  <span className={styles.tabBadge} data-testid="tab-strm-badge">{strmBadgeCount}</span>
                 )}
               </button>
             ))}
@@ -160,7 +132,7 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
         </header>
       )}
 
-      {storages.length > 0 && activeTab !== "strm" && (activeTab === "organize" || activeTab === "confirm" || executionActive) && (
+      {storages.length > 0 && (activeTab === "organize" || activeTab === "confirm" || executionActive) && (
         <LibraryTaskExecutionPanel
           storageId={activeStorageId}
           frozen={frozen}
@@ -216,31 +188,6 @@ export function LibraryManagement({ storages, defaultTemplates, settingsHref }: 
           onConfirmed={onManualConfirmed}
           onCountsChange={setPendingConfirmCount}
           onAiRetryStarted={onAiRetryStarted}
-        />
-      )}
-
-      {activeTab === "missing" && (
-        <LibraryMissingEpisodes
-          storageId={activeStorageId}
-          frozen={frozen}
-          refreshTrigger={missingRefreshTrigger}
-        />
-      )}
-
-      {activeTab === "duplicates" && (
-        <LibraryQualityDuplicates
-          storageId={activeStorageId}
-          frozen={frozen}
-          refreshTrigger={duplicatesRefreshTrigger}
-          onDeleted={onScanStarted}
-          onCountsChange={setDuplicateCount}
-        />
-      )}
-
-      {activeTab === "strm" && (
-        <LibraryStrmPanel
-          storages={storages}
-          onBadgeChange={handleStrmBadgeChange}
         />
       )}
     </div>

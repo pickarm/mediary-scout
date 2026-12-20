@@ -33,8 +33,9 @@ export type ObservedSettingsTabId = (typeof OBSERVED_SETTINGS_TABS)[number];
 /** 受观察 tab 的可见性映射。缺省 = 不可见（fail-closed，与 tablist 保持一致）。 */
 export type SettingsTabVisibility = Partial<Record<ObservedSettingsTabId, boolean>>;
 
-/** legacy 深链锚点（account-identity 菜单）→ 账号 tab。 */
+/** legacy 深链锚点（account-identity 菜单）→ 账号 tab；#strm-root → 资源与服务 tab。 */
 const ACCOUNT_HASHES = new Set(["#password", "#accounts"]);
+const SERVICES_HASHES = new Set(["#strm-root"]);
 
 /**
  * @param visible 受观察 tab 的可见性。为兼容旧调用点，传布尔时只表示
@@ -53,7 +54,9 @@ export function resolveSettingsTab(
       ? (param as SettingsTabId)
       : !param && hash && ACCOUNT_HASHES.has(hash)
         ? "account"
-        : DEFAULT_SETTINGS_TAB;
+        : !param && hash && SERVICES_HASHES.has(hash)
+          ? "services"
+          : DEFAULT_SETTINGS_TAB;
   if (isObservedTab(candidate) && visibility[candidate] !== true) return DEFAULT_SETTINGS_TAB;
   return candidate;
 }

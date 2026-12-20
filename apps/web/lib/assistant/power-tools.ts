@@ -65,7 +65,7 @@ import {
   listStrmConflicts,
   onOrganizationFileReplacedForStrm,
   resolveStrmConflict,
-  resolveStrmRoot,
+  resolveConfiguredStrmRoot,
   startStrmJob,
 } from "../strm-runtime";
 import { redactSensitiveString, type SystemLogCategory } from "../system-log-redact";
@@ -1097,7 +1097,7 @@ export function createAssistantPowerTools(input: CreateAssistantPowerToolsInput)
           const repository = resolveRepo();
           const pool = resolvePool();
           const strmStore = resolveStrmStoreSafe(pool);
-          const strmRoot = deps.strmRoot ?? resolveStrmRoot();
+          const strmRoot = deps.strmRoot ?? (await resolveConfiguredStrmRoot());
           const checkCloud = args.checkCloud !== false;
           const checkEmby = args.checkEmby !== false;
 
@@ -2075,7 +2075,7 @@ export function createAssistantPowerTools(input: CreateAssistantPowerToolsInput)
           const repository = resolveRepo();
           const pool = resolvePool();
           const strmStore = resolveStrmStoreSafe(pool);
-          const strmRoot = deps.strmRoot ?? resolveStrmRoot();
+          const strmRoot = deps.strmRoot ?? (await resolveConfiguredStrmRoot());
           const shouldDeleteStrm = args.deleteLocalStrm !== false;
           const cleanupStrm = deps.cleanupLocalStrmEntries ?? defaultCleanupLocalStrmEntries;
           const refreshMedia = deps.refreshMediaServers ?? refreshConfiguredMediaServers;

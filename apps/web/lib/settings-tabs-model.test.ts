@@ -37,10 +37,12 @@ describe("resolveSettingsTab", () => {
     expect(resolveSettingsTab("account", false)).toBe("drives");
   });
 
-  it("legacy 锚点 hash 映射到 account（tab 参数缺失时）", () => {
+  it("legacy 锚点 hash 映射到 account（tab 参数缺失时），#strm-root 映射到 services", () => {
     expect(resolveSettingsTab(null, true, "#password")).toBe("account");
     expect(resolveSettingsTab(null, true, "#accounts")).toBe("account");
     expect(resolveSettingsTab(null, false, "#password")).toBe("drives");
+    expect(resolveSettingsTab(null, false, "#strm-root")).toBe("services");
+    expect(resolveSettingsTab("services", false, "#strm-root")).toBe("services");
     // 显式 tab 参数优先于 hash
     expect(resolveSettingsTab("patrol", true, "#password")).toBe("patrol");
   });

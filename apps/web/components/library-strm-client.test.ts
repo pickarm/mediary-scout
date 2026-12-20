@@ -3,6 +3,7 @@ import {
   ApiRequestError,
   StrmPayloadError,
   actOnStrmDeleteEvent,
+  autoAlignStrmMappings,
   browseOpenlistDirectory,
   buildStrmLogStreamUrl,
   createStrmMapping,
@@ -442,5 +443,76 @@ describe("library-strm-client", () => {
       "rottentomatoes",
       "metacritic",
     ]);
+  });
+
+  it("parses strmRootSource in overview and invokes auto-align mappings endpoint", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          strmRoot: "/mnt/strm",
+          strmRootSource: "setting",
+          envDefaultStrmRoot: "/app/strm",
+          sentinelHealthy: true,
+          sentinelMessage: "正常",
+          counts: {},
+          settings: {},
+          mappings: [],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          connectedStorageId: "st_gy",
+          storageLabel: "光鸭",
+          openlistMountRoot: "/光鸭",
+          applied: false,
+          createdCount: 0,
+          updatedCount: 0,
+          candidates: [
+            {
+              remoteRootId: "cid_m",
+              remoteRootPath: "Mediary Scout/Movies",
+              mediaKind: "movie",
+              openlistPath: "/光鸭/Mediary Scout/Movies",
+              localSubpath: "Movies",
+              embyPathPrefix: "",
+              matchStrategy: "exact_path",
+              verifiedReachable: true,
+              matchedSampleFolders: ["沙丘2 (2024)"],
+              sampleRelativePath: "沙丘2 (2024)/沙丘2.mkv",
+              sampleStrmUrl: "https://openlist.example.com/d/%E5%85%89%E9%B8%AD/Mediary%20Scout/Movies/%E6%B2%99%E4%B8%982.mkv",
+              existingMappingId: null,
+              appliedAction: "none",
+              note: "精确命中",
+            },
+          ],
+        }),
+      );
+    globalThis.fetch = fetchMock;
+
+    const overview = await loadStrmOverview();
+    expect(overview.strmRoot).toBe("/mnt/strm");
+    expect(overview.strmRootSource).toBe("setting");
+    expect(overview.envDefaultStrmRoot).toBe("/app/strm");
+
+    const cleaned = prepareStrmSettingsUpdatePayload({ strmRootDir: "  /mnt/strm  " });
+    expect(cleaned.strmRootDir).toBe("/mnt/strm");
+
+    const aligned = await autoAlignStrmMappings({
+      connectedStorageId: "st_gy",
+      openlistMountRoot: "光鸭/",
+      apply: false,
+    });
+    expect(aligned.candidates).toHaveLength(1);
+    expect(aligned.candidates[0]?.verifiedReachable).toBe(true);
+    expect(aligned.candidates[0]?.matchStrategy).toBe("exact_path");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("/api/strm/mappings/auto-align");
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      connectedStorageId: "st_gy",
+      openlistMountRoot: "/光鸭",
+      apply: false,
+    });
   });
 });

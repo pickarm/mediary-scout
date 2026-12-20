@@ -1,5 +1,14 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import {
+  access,
+  constants as fsConstants,
+  mkdir,
+  readFile,
+  realpath,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import type { NextRequest } from "next/server";
 import type { Pool } from "pg";
@@ -12,8 +21,10 @@ import {
   type ConnectedStorage,
   type MediaType,
   type NotificationEvent,
+  type WorkflowRepository,
 } from "@media-track/workflow";
 import {
+  PostgresScanStore,
   emitLibraryTaskLog,
   getGuangYaWriteCoordinator,
   getLibraryLiveActivity,
@@ -52,6 +63,7 @@ import {
   PostgresStrmStore,
   StrmSyncEngine,
   areDirectoriesNested,
+  buildOpenListStrmUrl,
   buildStrmSettingsView,
   cleanupDeletedStrmArtifacts,
   createOpenListClient,
@@ -61,6 +73,7 @@ import {
   encryptStrmSecret,
   ensureStrmMountSentinel,
   formatLocalDateKey,
+  isIgnoredStrmEntryName,
   isMaskedStrmSecretPlaceholder,
   isStrictlyInsideBoundary,
   isVideoFileName,
@@ -90,6 +103,8 @@ import {
   type StrmMediaKind,
   type StrmMediaType,
   type StrmOpenListAuthMode,
+  type StrmOpenListItem,
+  type StrmOpenListPort,
   type StrmScraperPort,
   type StrmSettingsRecord,
   type StrmSettingsView,
@@ -98,6 +113,7 @@ import {
 } from "@media-track/workflow/strm";
 import { isDemoMode } from "./demo-mode";
 import { LibraryApiError } from "./library-api";
+import { resolveDefaultLibraryDirectories } from "./library-default-directories";
 import { getLibraryPool } from "./library-runtime";
 import { sendMessagingNotifications } from "./messaging/proactive-notify";
 import { redactSensitiveString } from "./system-log-redact";
@@ -110,6 +126,70 @@ import {
 
 export const STRM_LOG_CHANNEL_STORAGE_ID = "__strm__";
 export const STRM_EMBY_WEBHOOK_PATH = "/api/strm/emby-webhook";
+export const STRM_LOCAL_ROOT_SETTING_KEY = "strm_local_root_dir";
+export const DEFAULT_STRM_LOCAL_ROOT = "/app/strm";
+
+export type StrmRootSource = "setting" | "env" | "default";
+
+export interface ResolvedStrmRootInfo {
+  strmRoot: string;
+  source: StrmRootSource;
+  configuredRoot: string;
+  envDefaultStrmRoot: string;
+}
+
+export interface StrmRootSettingStatus extends ResolvedStrmRootInfo {
+  sentinelHealthy: boolean;
+  sentinelMessage: string;
+}
+
+const STRM_ROOT_CACHE_TTL_MS = 15_000;
+const FORBIDDEN_EXACT_UNIX_ROOTS = new Set([
+  "/",
+  "/app",
+  "/etc",
+  "/bin",
+  "/sbin",
+  "/usr",
+  "/var",
+  "/root",
+  "/home",
+  "/proc",
+  "/sys",
+  "/dev",
+  "/boot",
+  "/lib",
+  "/lib64",
+  "/run",
+]);
+const FORBIDDEN_UNIX_SUBTREE_PREFIXES = [
+  "/etc/",
+  "/bin/",
+  "/sbin/",
+  "/usr/",
+  "/proc/",
+  "/sys/",
+  "/dev/",
+  "/boot/",
+  "/lib/",
+  "/lib64/",
+  "/root/.ssh",
+  "/var/log",
+  "/var/run",
+  "/app/.next",
+  "/app/node_modules",
+  "/app/data",
+  "/app/apps",
+  "/app/packages",
+];
+const FORBIDDEN_WIN_TOP_SEGMENTS = new Set([
+  "windows",
+  "program files",
+  "program files (x86)",
+  "programdata",
+  "system volume information",
+  "$recycle.bin",
+]);
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024; // 1 MiB
 const SEASON_DIR_RE = /^(?:season[\s._-]*\d+|s\d{1,2}|specials|第\s*\d+\s*季|特别篇|番外)$/i;
@@ -161,6 +241,8 @@ export interface ApiStrmMappingView {
 export interface ApiStrmOverviewResponse {
   ok: true;
   strmRoot: string;
+  strmRootSource?: StrmRootSource;
+  envDefaultStrmRoot?: string;
   sentinelHealthy: boolean;
   sentinelMessage: string;
   counts: {
@@ -177,6 +259,7 @@ export interface ApiStrmOverviewResponse {
 
 export interface StrmSettingsUpdateInput {
   enabled?: boolean;
+  strmRootDir?: string;
   openlistBaseUrl?: string;
   openlistAuthMode?: StrmOpenListAuthMode;
   openlistUsername?: string;
@@ -352,6 +435,11 @@ interface StrmRuntimeGlobalState {
   internalCleanupRefCounts: Map<string, number>;
   alertDedupe: Map<string, number>;
   dailyReconcileLastDate: Map<string, string>;
+  configuredStrmRootCache: {
+    loaded: boolean;
+    value: string | null;
+    loadedAt: number;
+  };
 }
 
 const RUNTIME_GLOBAL_KEY = "__mediaryStrmRuntimeState_v1" as const;
@@ -367,6 +455,17 @@ function getRuntimeState(): StrmRuntimeGlobalState {
       internalCleanupRefCounts: new Map(),
       alertDedupe: new Map(),
       dailyReconcileLastDate: new Map(),
+      configuredStrmRootCache: {
+        loaded: false,
+        value: null,
+        loadedAt: 0,
+      },
+    };
+  } else if (!host[RUNTIME_GLOBAL_KEY]!.configuredStrmRootCache) {
+    host[RUNTIME_GLOBAL_KEY]!.configuredStrmRootCache = {
+      loaded: false,
+      value: null,
+      loadedAt: 0,
     };
   }
   return host[RUNTIME_GLOBAL_KEY]!;
@@ -386,14 +485,365 @@ export function __resetStrmRuntimeForTests(): void {
   state.internalCleanupRefCounts.clear();
   state.alertDedupe.clear();
   state.dailyReconcileLastDate.clear();
+  state.configuredStrmRootCache = {
+    loaded: false,
+    value: null,
+    loadedAt: 0,
+  };
   state.store = null;
   state.storePool = null;
 }
 
-/** 解析本地 STRM 根目录（环境变量缺省回退 `/app/strm`）。 */
+function normalizeDisplayStrmRoot(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_STRM_LOCAL_ROOT;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    const parts = trimmed.split("/").filter(Boolean);
+    return parts.length > 0 ? `/${parts.join("/")}` : "/";
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    const drive = trimmed.slice(0, 1).toUpperCase();
+    const parts = trimmed.slice(2).split(/[\\/]+/).filter(Boolean);
+    return parts.length > 0 ? `${drive}:\\${parts.join("\\")}` : `${drive}:\\`;
+  }
+  return path.resolve(/*turbopackIgnore: true*/ trimmed);
+}
+
+/**
+ * 强校验用户输入的本地 STRM 根目录：
+ * - 留空表示恢复默认（环境变量 `MEDIA_TRACK_STRM_ROOT` 或 `/app/strm`）；
+ * - 非空必须是合法绝对路径（Unix `/...` 或 Windows 盘符路径），严禁包含 `..`/`.`/控制字符；
+ * - 严禁设置为系统危险根目录与高危系统子树（如 `/`、`/app`、`/etc`、`/bin`、`/usr`、`/var`、`/root`、`/home`、`/proc`、`/sys`、`/dev`、`C:\` 等）。
+ */
+export function validateStrmRootDirInput(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new StrmRuntimeError(400, "本地 STRM 根目录格式无效，必须为字符串。");
+  }
+  if (raw.includes("\0") || raw.includes("\r") || raw.includes("\n")) {
+    throw new StrmRuntimeError(400, "本地 STRM 根目录包含非法控制字符，请检查后重试。");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (trimmed.length > 500) {
+    throw new StrmRuntimeError(400, "本地 STRM 根目录路径过长（最多 500 个字符）。");
+  }
+
+  const isUnixAbs = trimmed.startsWith("/") && !trimmed.startsWith("//");
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(trimmed);
+  if (!isUnixAbs && !isWinAbs) {
+    throw new StrmRuntimeError(
+      400,
+      "本地 STRM 根目录必须是绝对路径（例如 /app/strm、/mnt/strm 或 D:\\strm）。",
+    );
+  }
+
+  if (isUnixAbs) {
+    if (trimmed.includes("\\") || trimmed.includes(":")) {
+      throw new StrmRuntimeError(400, "Unix 路径格式的 STRM 根目录不能包含反斜杠或冒号。");
+    }
+    const rawSegments = trimmed.split("/");
+    const cleanSegments: string[] = [];
+    for (const seg of rawSegments) {
+      if (!seg) continue;
+      if (seg === "." || seg === "..") {
+        throw new StrmRuntimeError(400, "本地 STRM 根目录严禁包含相对路径段（. 或 ..）。");
+      }
+      cleanSegments.push(seg);
+    }
+    const normalizedUnix = cleanSegments.length > 0 ? `/${cleanSegments.join("/")}` : "/";
+    const lowerUnix = normalizedUnix.toLowerCase();
+    const hitsForbiddenSubtree = FORBIDDEN_UNIX_SUBTREE_PREFIXES.some((prefix) => {
+      const cleanPrefix = prefix.endsWith("/") ? prefix.slice(0, -1) : prefix;
+      return lowerUnix === cleanPrefix || lowerUnix.startsWith(`${cleanPrefix}/`);
+    });
+    if (FORBIDDEN_EXACT_UNIX_ROOTS.has(lowerUnix) || hitsForbiddenSubtree) {
+      throw new StrmRuntimeError(
+        400,
+        `出于安全保护，禁止将 STRM 根目录设置为系统目录或应用根目录（${normalizedUnix}），请指定专用子目录（例如 /app/strm 或 /mnt/strm）。`,
+      );
+    }
+    return normalizedUnix;
+  }
+
+  // Windows 盘符绝对路径
+  const drive = trimmed.slice(0, 1).toUpperCase();
+  const restRaw = trimmed.slice(2);
+  const rawSegments = restRaw.split(/[\\/]/);
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg) continue;
+    if (seg === "." || seg === "..") {
+      throw new StrmRuntimeError(400, "本地 STRM 根目录严禁包含相对路径段（. 或 ..）。");
+    }
+    if (/[:*?"<>|]/.test(seg)) {
+      throw new StrmRuntimeError(400, "本地 STRM 根目录包含非法路径字符。");
+    }
+    cleanSegments.push(seg);
+  }
+  if (cleanSegments.length === 0) {
+    throw new StrmRuntimeError(
+      400,
+      `出于安全保护，禁止将 STRM 根目录直接设置为磁盘根目录（${drive}:\\），请指定专用子目录（例如 ${drive}:\\strm）。`,
+    );
+  }
+  if (FORBIDDEN_WIN_TOP_SEGMENTS.has(cleanSegments[0]!.toLowerCase())) {
+    throw new StrmRuntimeError(
+      400,
+      "出于安全保护，禁止将 STRM 根目录设置为系统目录，请指定专用子目录。",
+    );
+  }
+  return `${drive}:\\${cleanSegments.join("\\")}`;
+}
+
+/** 读取环境变量或内置默认 STRM 根目录（不查询数据库）。 */
+export function resolveEnvDefaultStrmRoot(): string {
+  const raw = process.env.MEDIA_TRACK_STRM_ROOT?.trim();
+  return raw ? normalizeDisplayStrmRoot(raw) : DEFAULT_STRM_LOCAL_ROOT;
+}
+
+/** 同步解析本地 STRM 根目录（优先命中进程内配置缓存，否则回退环境变量与 `/app/strm`）。 */
 export function resolveStrmRoot(): string {
-  const raw = process.env.MEDIA_TRACK_STRM_ROOT?.trim() || "/app/strm";
+  const cache = getRuntimeState().configuredStrmRootCache;
+  if (cache.loaded && cache.value) {
+    return path.resolve(/*turbopackIgnore: true*/ cache.value);
+  }
+  const raw = process.env.MEDIA_TRACK_STRM_ROOT?.trim() || DEFAULT_STRM_LOCAL_ROOT;
   return path.resolve(/*turbopackIgnore: true*/ raw);
+}
+
+/** 异步解析全局可配置 STRM 根目录详情：优先 `app_settings["strm_local_root_dir"]`，次之 `MEDIA_TRACK_STRM_ROOT`，最后 `/app/strm`。 */
+export async function resolveConfiguredStrmRootInfo(
+  repo?: Pick<WorkflowRepository, "getSetting">,
+): Promise<ResolvedStrmRootInfo> {
+  const envRaw = process.env.MEDIA_TRACK_STRM_ROOT?.trim() || "";
+  const envDefaultStrmRoot = resolveEnvDefaultStrmRoot();
+
+  let rawSetting: string | null = null;
+  if (repo) {
+    rawSetting = await repo.getSetting(STRM_LOCAL_ROOT_SETTING_KEY);
+  } else {
+    const state = getRuntimeState();
+    const now = Date.now();
+    if (
+      state.configuredStrmRootCache.loaded &&
+      now - state.configuredStrmRootCache.loadedAt < STRM_ROOT_CACHE_TTL_MS
+    ) {
+      rawSetting = state.configuredStrmRootCache.value;
+    } else {
+      try {
+        rawSetting = await getWorkflowRepository().getSetting(STRM_LOCAL_ROOT_SETTING_KEY);
+        state.configuredStrmRootCache = {
+          loaded: true,
+          value: rawSetting?.trim() || null,
+          loadedAt: now,
+        };
+      } catch {
+        rawSetting = null;
+      }
+    }
+  }
+
+  if (rawSetting && rawSetting.trim()) {
+    try {
+      const validated = validateStrmRootDirInput(rawSetting);
+      if (validated) {
+        return {
+          strmRoot: validated,
+          source: "setting",
+          configuredRoot: validated,
+          envDefaultStrmRoot,
+        };
+      }
+    } catch {
+      // 若数据库历史值非法则安全回退到环境变量或内置默认目录
+    }
+  }
+
+  return {
+    strmRoot: envDefaultStrmRoot,
+    source: envRaw ? "env" : "default",
+    configuredRoot: "",
+    envDefaultStrmRoot,
+  };
+}
+
+/** 异步解析当前生效的本地 STRM 根目录路径（全链路统一真源）。 */
+export async function resolveConfiguredStrmRoot(
+  repo?: Pick<WorkflowRepository, "getSetting">,
+): Promise<string> {
+  const info = await resolveConfiguredStrmRootInfo(repo);
+  return info.strmRoot;
+}
+
+async function assertRealPathNotForbidden(targetDir: string): Promise<void> {
+  try {
+    const resolvedReal = await realpath(targetDir);
+    validateStrmRootDirInput(resolvedReal);
+  } catch (error) {
+    if (error instanceof StrmRuntimeError) {
+      throw new StrmRuntimeError(
+        400,
+        `目标目录经符号链接解析后指向受保护系统目录，已拒绝保存：${error.message}`,
+      );
+    }
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") {
+      throw new StrmRuntimeError(
+        400,
+        `无法解析目标 STRM 目录真实路径：${redactSensitiveString(error instanceof Error ? error.message : String(error), 200)}`,
+      );
+    }
+  }
+}
+
+async function assertStrmRootDirectoryWritable(targetDir: string): Promise<void> {
+  // 先沿着已存在的最近祖先目录做 realpath 安全检查，防止新建目录穿越符号链接进入受保护系统目录
+  let probeAncestor = targetDir;
+  for (let depth = 0; depth < 16; depth += 1) {
+    try {
+      const info = await stat(probeAncestor);
+      if (probeAncestor === targetDir && !info.isDirectory()) {
+        throw new StrmRuntimeError(400, "指定路径已存在且不是文件夹，请更换为有效的目录路径。");
+      }
+      if (probeAncestor === targetDir) {
+        await assertRealPathNotForbidden(targetDir);
+      } else {
+        const realAncestor = await realpath(probeAncestor);
+        const rel = path.relative(probeAncestor, targetDir);
+        const projected = path.resolve(realAncestor, rel);
+        validateStrmRootDirInput(projected);
+      }
+      break;
+    } catch (error) {
+      if (error instanceof StrmRuntimeError) throw error;
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
+        throw new StrmRuntimeError(
+          400,
+          `无法访问指定 STRM 目录：${redactSensitiveString(error instanceof Error ? error.message : String(error), 200)}`,
+        );
+      }
+      const parent = path.dirname(probeAncestor);
+      if (!parent || parent === probeAncestor) break;
+      probeAncestor = parent;
+    }
+  }
+
+  try {
+    await mkdir(targetDir, { recursive: true });
+    await assertRealPathNotForbidden(targetDir);
+    await access(targetDir, fsConstants.R_OK | fsConstants.W_OK);
+    const probeFile = path.join(targetDir, `.mediary-write-probe-${randomBytes(6).toString("hex")}.tmp`);
+    await writeFile(probeFile, "ok", "utf8");
+    await unlink(probeFile).catch(() => undefined);
+  } catch (error) {
+    if (error instanceof StrmRuntimeError) throw error;
+    throw new StrmRuntimeError(
+      400,
+      `本地 STRM 根目录不可创建或没有写入权限，请确认容器已正确挂载并授予读写权限：${redactSensitiveString(error instanceof Error ? error.message : String(error), 200)}`,
+    );
+  }
+}
+
+async function resolveActiveEntryCountSafe(deps?: {
+  store?: StrmStore;
+  accountId?: string;
+}): Promise<number> {
+  try {
+    if (deps?.accountId) {
+      const store = deps.store ?? getStrmStore();
+      const counts = await store.getOverviewCounts(deps.accountId);
+      return counts.entriesActive;
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+/** 读取全局 STRM 根目录配置及挂载暗哨状态（纯只读查询，绝不写盘）。 */
+export async function getStrmRootSettingStatus(deps?: {
+  repository?: Pick<WorkflowRepository, "getSetting">;
+  store?: StrmStore;
+  accountId?: string;
+}): Promise<StrmRootSettingStatus> {
+  const info = await resolveConfiguredStrmRootInfo(deps?.repository);
+  if (isDemoMode()) {
+    return {
+      ...info,
+      sentinelHealthy: true,
+      sentinelMessage: "演示模式只读预览（不读写宿主机本地目录）。",
+    };
+  }
+  const entriesActive = await resolveActiveEntryCountSafe(deps);
+  const sentinel = await inspectMountSentinel(info.strmRoot, entriesActive, false);
+  return {
+    ...info,
+    sentinelHealthy: sentinel.healthy,
+    sentinelMessage: sentinel.message,
+  };
+}
+
+/**
+ * 保存全局本地 STRM 根目录配置：
+ * - 先校验路径合法性、符号链接解析与危险系统目录拦截；
+ * - 真实校验目录可创建且可写后再写入 `app_settings["strm_local_root_dir"]`（空串表示恢复默认）；
+ * - 立即刷新进程内缓存、重建上传队列，并按安全规则校验或初始化暗哨。
+ */
+export async function saveStrmRootDirSetting(
+  rawPath: string,
+  deps?: {
+    repository?: Pick<WorkflowRepository, "getSetting" | "setSetting" | "deleteSetting">;
+    store?: StrmStore;
+    accountId?: string;
+    skipWritableCheck?: boolean;
+  },
+): Promise<StrmRootSettingStatus> {
+  if (isDemoMode()) {
+    throw new StrmRuntimeError(403, "演示模式只读，无法修改本地 STRM 根目录。");
+  }
+  const validated = validateStrmRootDirInput(rawPath);
+  const envRaw = process.env.MEDIA_TRACK_STRM_ROOT?.trim() || "";
+  const envDefaultStrmRoot = resolveEnvDefaultStrmRoot();
+  const effectiveRoot = validated || envDefaultStrmRoot;
+  const source: StrmRootSource = validated ? "setting" : envRaw ? "env" : "default";
+
+  if (!deps?.skipWritableCheck && !isRehearsalMode()) {
+    await assertStrmRootDirectoryWritable(effectiveRoot);
+  }
+
+  const repo = deps?.repository ?? getWorkflowRepository();
+  if (validated) {
+    await repo.setSetting(STRM_LOCAL_ROOT_SETTING_KEY, validated);
+  } else {
+    await repo.deleteSetting(STRM_LOCAL_ROOT_SETTING_KEY);
+  }
+
+  const state = getRuntimeState();
+  if (!deps?.repository) {
+    state.configuredStrmRootCache = {
+      loaded: true,
+      value: validated || null,
+      loadedAt: Date.now(),
+    };
+  }
+  for (const queue of state.uploadQueues.values()) {
+    queue.stop();
+  }
+  state.uploadQueues.clear();
+
+  const entriesActive = await resolveActiveEntryCountSafe(deps);
+  const sentinel = await inspectMountSentinel(effectiveRoot, entriesActive, entriesActive === 0);
+  return {
+    strmRoot: effectiveRoot,
+    source,
+    configuredRoot: validated,
+    envDefaultStrmRoot,
+    sentinelHealthy: sentinel.healthy,
+    sentinelMessage: sentinel.message,
+  };
 }
 
 /** 获取复用共享连接池（已挂 `pool.on("error")`）的 PostgreSQL STRM 存储实例。 */
@@ -785,9 +1235,21 @@ async function inspectMountSentinel(
 /** 读取账号级 STRM 控制台概览（严格对齐前端 `StrmOverviewResponse`）。 */
 export async function getStrmOverview(
   accountId: string,
-  deps?: { store?: StrmStore; strmRoot?: string },
+  deps?: {
+    store?: StrmStore;
+    strmRoot?: string;
+    repository?: Pick<WorkflowRepository, "getSetting">;
+  },
 ): Promise<ApiStrmOverviewResponse> {
-  const strmRoot = deps?.strmRoot ?? resolveStrmRoot();
+  const rootInfo = deps?.strmRoot
+    ? {
+        strmRoot: deps.strmRoot,
+        source: "setting" as StrmRootSource,
+        configuredRoot: deps.strmRoot,
+        envDefaultStrmRoot: resolveEnvDefaultStrmRoot(),
+      }
+    : await resolveConfiguredStrmRootInfo(deps?.repository);
+  const strmRoot = rootInfo.strmRoot;
   const store = deps?.store ?? getStrmStore();
 
   const [settingsRecord, mappings, counts] = await Promise.all([
@@ -810,6 +1272,8 @@ export async function getStrmOverview(
   return {
     ok: true,
     strmRoot,
+    strmRootSource: rootInfo.source,
+    envDefaultStrmRoot: rootInfo.envDefaultStrmRoot,
     sentinelHealthy: sentinel.healthy,
     sentinelMessage: sentinel.message,
     counts: {
@@ -830,10 +1294,19 @@ export async function getStrmOverview(
 export async function saveStrmSettings(
   accountId: string,
   payload: StrmSettingsUpdateInput,
-  deps?: { store?: StrmStore; strmRoot?: string },
+  deps?: {
+    store?: StrmStore;
+    strmRoot?: string;
+    repository?: Pick<WorkflowRepository, "getSetting" | "setSetting" | "deleteSetting">;
+  },
 ): Promise<ApiStrmSettingsView> {
   const rawPayload = expectOptionalPlainObject(payload, "配置请求体") ?? {};
-  const strmRoot = deps?.strmRoot ?? resolveStrmRoot();
+  const rawStrmRootDir = expectOptionalString(rawPayload.strmRootDir, "本地 STRM 根目录", 500);
+  if (rawStrmRootDir !== undefined) {
+    // 仅先做词法与安全校验，等全部字段通过并保存后再持久化全局根目录，避免半写入脏状态
+    validateStrmRootDirInput(rawStrmRootDir);
+  }
+  let strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot(deps?.repository));
   const store = deps?.store ?? getStrmStore();
   const existing = await store.getSettings(accountId);
   const masterSecret = await store.resolveMasterSecret();
@@ -1066,6 +1539,15 @@ export async function saveStrmSettings(
     updatedAt: new Date().toISOString(),
   };
 
+  if (rawStrmRootDir !== undefined) {
+    const savedRoot = await saveStrmRootDirSetting(rawStrmRootDir, {
+      ...(deps?.repository ? { repository: deps.repository } : {}),
+      store,
+      accountId,
+    });
+    strmRoot = savedRoot.strmRoot;
+  }
+
   const saved = await store.upsertSettings(updatedRecord);
 
   // OpenList 凭据或地址变动后重置旧上传队列
@@ -1282,7 +1764,7 @@ export async function createStrmMapping(
   },
 ): Promise<ApiStrmMappingView> {
   const raw = expectOptionalPlainObject(payload, "目录映射参数") ?? {};
-  const strmRoot = deps?.strmRoot ?? resolveStrmRoot();
+  const strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot());
   const store = deps?.store ?? getStrmStore();
 
   const storageId = expectOptionalString(raw.connectedStorageId, "云盘连接标识", 200)?.trim();
@@ -1371,7 +1853,7 @@ export async function updateStrmMapping(
   },
 ): Promise<ApiStrmMappingView> {
   const raw = expectOptionalPlainObject(payload, "更新映射参数") ?? {};
-  const strmRoot = deps?.strmRoot ?? resolveStrmRoot();
+  const strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot());
   const store = deps?.store ?? getStrmStore();
   const existing = await store.getMapping(accountId, mappingId);
   if (!existing) {
@@ -1491,6 +1973,901 @@ export async function deleteStrmMapping(
   if (!deleted) {
     throw new StrmRuntimeError(404, "找不到要删除的 STRM 目录映射。");
   }
+}
+
+// ==================== 巡影 ↔ OpenList 智能对齐探测与一键批量映射 ====================
+
+export type StrmAutoAlignMatchStrategy = "exact_path" | "fingerprint" | "folder_name" | "unmatched";
+
+export interface StrmAutoAlignInput {
+  connectedStorageId: string;
+  openlistMountRoot: string;
+  apply?: boolean;
+  copySubtitles?: boolean;
+  uploadScrapedToCloud?: boolean;
+  embyBasePrefix?: string;
+}
+
+export interface StrmAutoAlignCandidateView {
+  remoteRootId: string;
+  remoteRootPath: string;
+  mediaKind: StrmMediaKind;
+  openlistPath: string | null;
+  localSubpath: string;
+  embyPathPrefix: string;
+  matchStrategy: StrmAutoAlignMatchStrategy;
+  verifiedReachable: boolean;
+  matchedSampleFolders: string[];
+  sampleRelativePath: string | null;
+  sampleStrmUrl: string | null;
+  existingMappingId: string | null;
+  appliedAction: "none" | "created" | "updated" | "skipped";
+  note: string;
+}
+
+export interface StrmAutoAlignResult {
+  ok: true;
+  connectedStorageId: string;
+  storageLabel: string;
+  openlistMountRoot: string;
+  applied: boolean;
+  createdCount: number;
+  updatedCount: number;
+  candidates: StrmAutoAlignCandidateView[];
+}
+
+interface InternalLibraryRootSource {
+  directoryId: string;
+  remoteRootPath: string;
+  mediaKind: StrmMediaKind;
+  preferredSubpath: string;
+}
+
+interface InternalOrganizedSample {
+  organizedRelativePath: string;
+  organizedName: string;
+  topFolder: string;
+}
+
+interface OpenListDirSnapshot {
+  path: string;
+  depth: number;
+  items: Array<{ name: string; isDir: boolean; size: number; sign?: string | null }>;
+}
+
+const MAX_AUTO_ALIGN_BFS_DEPTH = 2;
+const MAX_AUTO_ALIGN_LIST_CALLS = 15;
+
+function sanitizeLocalSubpathLeaf(raw: string, fallback: string): string {
+  const leaf = raw
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter(Boolean)
+    .pop()
+    ?.replace(/[:*?"<>|]/g, "")
+    .trim();
+  if (!leaf || leaf === "." || leaf === "..") return fallback;
+  return leaf;
+}
+
+function inferPreferredLocalSubpath(remoteRootPath: string, mediaKind: StrmMediaKind): string {
+  const leaf = sanitizeLocalSubpathLeaf(remoteRootPath, "");
+  const lower = leaf.toLowerCase();
+  if (lower === "anime" || lower === "动漫" || lower === "番剧" || lower === "动画") {
+    return "Anime";
+  }
+  if (mediaKind === "movie" || lower === "movies" || lower === "movie" || lower === "电影") {
+    return "Movies";
+  }
+  if (mediaKind === "tv" || lower === "tv" || lower === "tv shows" || lower === "剧集" || lower === "电视剧") {
+    return "TV";
+  }
+  return leaf || "Media";
+}
+
+function folderNameAliasesForCandidate(candidate: InternalLibraryRootSource): Set<string> {
+  const leaf = sanitizeLocalSubpathLeaf(candidate.remoteRootPath, "").toLowerCase();
+  const aliases = new Set<string>();
+  if (leaf) aliases.add(leaf);
+  if (candidate.preferredSubpath === "Anime") {
+    for (const alias of ["anime", "动漫", "番剧", "动画"]) aliases.add(alias);
+  } else if (candidate.mediaKind === "movie" || candidate.preferredSubpath === "Movies") {
+    for (const alias of ["movies", "movie", "电影"]) aliases.add(alias);
+  } else if (candidate.mediaKind === "tv" || candidate.preferredSubpath === "TV") {
+    for (const alias of ["tv", "tv shows", "shows", "series", "剧集", "电视剧"]) aliases.add(alias);
+  }
+  return aliases;
+}
+
+function splitCleanPathSegments(rawPath: string): string[] {
+  return rawPath
+    .replaceAll("\\", "/")
+    .split("/")
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0 && seg !== ".");
+}
+
+function openlistPathEndsWithSegments(openlistPath: string, suffixSegments: readonly string[]): boolean {
+  if (suffixSegments.length === 0) return false;
+  const pathSegments = splitCleanPathSegments(openlistPath);
+  if (pathSegments.length < suffixSegments.length) return false;
+  const offset = pathSegments.length - suffixSegments.length;
+  for (let i = 0; i < suffixSegments.length; i += 1) {
+    if (pathSegments[offset + i]!.toLowerCase() !== suffixSegments[i]!.toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pickNonCollidingLocalSubpath(
+  strmRoot: string,
+  preferred: string,
+  storageLabel: string,
+  occupiedSubpaths: readonly string[],
+): string {
+  const cleanPreferred = preferred.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "") || "Media";
+  const isAvailable = (candidate: string): boolean => {
+    let candidateAbs: string;
+    try {
+      candidateAbs = resolveSafeStrmPath(strmRoot, candidate);
+    } catch {
+      return false;
+    }
+    for (const existing of occupiedSubpaths) {
+      try {
+        const existingAbs = resolveSafeStrmPath(strmRoot, existing);
+        if (areDirectoriesNested(candidateAbs, existingAbs)) {
+          return false;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return true;
+  };
+
+  if (isAvailable(cleanPreferred)) return cleanPreferred;
+
+  const cleanLabel = storageLabel
+    .replace(/[\\/:*?"<>|()（）\s]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 24);
+  if (cleanLabel) {
+    const withLabel = `${cleanPreferred}-${cleanLabel}`;
+    if (isAvailable(withLabel)) return withLabel;
+  }
+
+  for (let idx = 2; idx <= 50; idx += 1) {
+    const numbered = `${cleanPreferred}-${idx}`;
+    if (isAvailable(numbered)) return numbered;
+  }
+  return `${cleanPreferred}-${randomBytes(3).toString("hex")}`;
+}
+
+async function defaultLoadScanRootsForStorage(
+  pool: Pool,
+  accountId: string,
+  connectedStorageId: string,
+): Promise<Array<{ directoryId: string; name: string; mediaKind?: StrmMediaKind }>> {
+  try {
+    const scanStore = new PostgresScanStore(pool);
+    const configs = await scanStore.listConfigurations({ accountId, connectedStorageId }, 50);
+    const out: Array<{ directoryId: string; name: string; mediaKind?: StrmMediaKind }> = [];
+    for (const cfg of configs) {
+      if (cfg.configId.startsWith("msg_")) continue;
+      if (cfg.movieTargetDirectoryId) {
+        out.push({
+          directoryId: cfg.movieTargetDirectoryId,
+          name: cfg.movieTargetDirectoryName?.trim() || "Movies",
+          mediaKind: "movie",
+        });
+      }
+      if (cfg.tvTargetDirectoryId) {
+        out.push({
+          directoryId: cfg.tvTargetDirectoryId,
+          name: cfg.tvTargetDirectoryName?.trim() || "TV",
+          mediaKind: "tv",
+        });
+      }
+      for (const root of cfg.sourceRoots) {
+        if (!root.directoryId?.trim()) continue;
+        out.push({
+          directoryId: root.directoryId.trim(),
+          name: root.name?.trim() || "Media",
+          mediaKind: cfg.mediaKind,
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function defaultLoadOrganizedSamples(
+  pool: Pool,
+  accountId: string,
+  connectedStorageId: string,
+  targetRootIds: readonly string[],
+): Promise<Map<string, Array<{ organizedRelativePath: string; organizedName: string }>>> {
+  const map = new Map<string, Array<{ organizedRelativePath: string; organizedName: string }>>();
+  if (targetRootIds.length === 0) return map;
+  try {
+    const res = await pool.query<{
+      target_root_id: string;
+      organized_relative_path: string;
+      organized_name: string;
+    }>(
+      `SELECT target_root_id, organized_relative_path, organized_name
+         FROM (
+           SELECT target_root_id,
+                  organized_relative_path,
+                  organized_name,
+                  ROW_NUMBER() OVER (PARTITION BY target_root_id ORDER BY updated_at DESC, file_id ASC) AS rn
+             FROM library_organized_index
+            WHERE account_id = $1
+              AND connected_storage_id = $2
+              AND target_root_id = ANY($3::text[])
+         ) ranked
+        WHERE rn <= 5`,
+      [accountId, connectedStorageId, [...targetRootIds]],
+    );
+    for (const row of res.rows) {
+      const list = map.get(row.target_root_id) ?? [];
+      list.push({
+        organizedRelativePath: row.organized_relative_path,
+        organizedName: row.organized_name,
+      });
+      map.set(row.target_root_id, list);
+    }
+  } catch {
+    // 索引表尚未初始化或无数据时安全降级为空样本
+  }
+  return map;
+}
+
+/**
+ * 巡影 ↔ OpenList 智能对齐探测与一键批量映射：
+ * 1. 拉取该网盘在巡影中的真实默认库目录（Movies/TV/Anime）与扫描配置目录及整理索引样本；
+ * 2. 在 `openlistMountRoot` 下做三层确定性探测：精确路径直连 → 样本片目指纹（BFS ≤ 2 层 / ≤ 15 目录） → 末段目录名；
+ * 3. 生成真实样片 `.strm` 播放链接预览并核验 OpenList 路径可达；
+ * 4. 当 `apply === true` 时批量创建或更新映射，一步到位完成整块网盘的映射配置。
+ */
+export async function autoAlignStrmMappings(
+  accountId: string,
+  input: StrmAutoAlignInput,
+  deps?: {
+    store?: StrmStore;
+    strmRoot?: string;
+    pool?: Pool;
+    openlistClient?: OpenListClient;
+    listStorages?: (acct: string) => Promise<ConnectedStorage[]>;
+    loadScanRoots?: (
+      accountId: string,
+      connectedStorageId: string,
+    ) => Promise<Array<{ directoryId: string; name: string; mediaKind?: StrmMediaKind }>>;
+    loadOrganizedSamples?: (
+      accountId: string,
+      connectedStorageId: string,
+      targetRootIds: readonly string[],
+    ) => Promise<Map<string, Array<{ organizedRelativePath: string; organizedName: string }>>>;
+  },
+): Promise<StrmAutoAlignResult> {
+  const raw = expectOptionalPlainObject(input, "智能对齐请求参数") ?? {};
+  const storageId = expectOptionalString(raw.connectedStorageId, "网盘连接标识", 200)?.trim();
+  if (!storageId) {
+    throw new StrmRuntimeError(400, "请选择要对齐的网盘连接。");
+  }
+  const rawMountRoot = expectOptionalString(raw.openlistMountRoot, "OpenList 挂载目录", 1000) ?? "/";
+  let openlistMountRoot: string;
+  try {
+    openlistMountRoot = normalizeStrmOpenListPath(rawMountRoot || "/");
+  } catch (error) {
+    throw new StrmRuntimeError(
+      400,
+      error instanceof Error ? error.message : "OpenList 挂载目录路径格式无效。",
+    );
+  }
+  const apply = expectOptionalBoolean(raw.apply, "一键应用开关") ?? false;
+  const copySubtitlesInput = expectOptionalBoolean(raw.copySubtitles, "拷贝外挂字幕开关");
+  const uploadScrapedToCloudInput = expectOptionalBoolean(raw.uploadScrapedToCloud, "回传云端开关");
+  const copySubtitles = copySubtitlesInput ?? true;
+  const uploadScrapedToCloud = uploadScrapedToCloudInput ?? false;
+  const rawEmbyBasePrefix = expectOptionalString(raw.embyBasePrefix, "Emby 路径前缀", 1000) ?? "";
+  const embyBasePrefix = rawEmbyBasePrefix.trim() ? validateEmbyPathPrefix(rawEmbyBasePrefix) : "";
+
+  const storage = await assertAccountStorageOwned(accountId, storageId, deps?.listStorages);
+  const storageLabel = driveDisplayName(storage);
+  const store = deps?.store ?? getStrmStore(deps?.pool);
+  const strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot());
+  const pool = deps?.pool ?? (deps?.store ? undefined : getLibraryPool());
+
+  const [settings, existingMappings] = await Promise.all([
+    store.getSettings(accountId),
+    store.listMappings(accountId),
+  ]);
+
+  const openlistClient = deps?.openlistClient ?? (await buildAccountOpenListClient(accountId, store));
+
+  // 1. 收集巡影该网盘全部真实媒体目录
+  const rootMap = new Map<string, InternalLibraryRootSource>();
+  const registerRoot = (entry: InternalLibraryRootSource) => {
+    const id = entry.directoryId.trim();
+    if (!id || rootMap.has(id)) return;
+    rootMap.set(id, { ...entry, directoryId: id });
+  };
+
+  const defaults = resolveDefaultLibraryDirectories({
+    provider: storage.provider,
+    moviesCid: storage.moviesCid ?? null,
+    tvCid: storage.tvCid ?? null,
+  });
+  if (defaults.movie) {
+    registerRoot({
+      directoryId: defaults.movie.directoryId,
+      remoteRootPath: defaults.movie.name,
+      mediaKind: "movie",
+      preferredSubpath: "Movies",
+    });
+  }
+  if (defaults.tv) {
+    registerRoot({
+      directoryId: defaults.tv.directoryId,
+      remoteRootPath: defaults.tv.name,
+      mediaKind: "tv",
+      preferredSubpath: "TV",
+    });
+  }
+  if (storage.animeCid?.trim()) {
+    const rootName = process.env.MEDIA_TRACK_LIBRARY_ROOT_DIR?.trim() || "Mediary Scout";
+    const animeLeaf = process.env.MEDIA_TRACK_LIBRARY_ANIME_DIR?.trim() || "Anime";
+    registerRoot({
+      directoryId: storage.animeCid.trim(),
+      remoteRootPath: `${rootName}/${animeLeaf}`,
+      mediaKind: "tv",
+      preferredSubpath: "Anime",
+    });
+  }
+
+  const scanRoots = deps?.loadScanRoots
+    ? await deps.loadScanRoots(accountId, storage.id)
+    : pool
+      ? await defaultLoadScanRootsForStorage(pool, accountId, storage.id)
+      : [];
+  for (const root of scanRoots) {
+    const mediaKind: StrmMediaKind =
+      root.mediaKind === "movie" || root.mediaKind === "tv" ? root.mediaKind : "mixed";
+    registerRoot({
+      directoryId: root.directoryId,
+      remoteRootPath: root.name,
+      mediaKind,
+      preferredSubpath: inferPreferredLocalSubpath(root.name, mediaKind),
+    });
+  }
+
+  const rootSources = [...rootMap.values()];
+  const sampleRawMap = deps?.loadOrganizedSamples
+    ? await deps.loadOrganizedSamples(
+        accountId,
+        storage.id,
+        rootSources.map((r) => r.directoryId),
+      )
+    : pool
+      ? await defaultLoadOrganizedSamples(
+          pool,
+          accountId,
+          storage.id,
+          rootSources.map((r) => r.directoryId),
+        )
+      : new Map<string, Array<{ organizedRelativePath: string; organizedName: string }>>();
+
+  const samplesByRootId = new Map<string, InternalOrganizedSample[]>();
+  for (const [rootId, list] of sampleRawMap.entries()) {
+    const parsed: InternalOrganizedSample[] = [];
+    for (const item of list) {
+      const cleanRel = item.organizedRelativePath.replaceAll("\\", "/").replace(/^\/+/, "").trim();
+      if (!cleanRel) continue;
+      const topFolder = cleanRel.split("/").filter(Boolean)[0] ?? item.organizedName.trim();
+      parsed.push({
+        organizedRelativePath: cleanRel,
+        organizedName: item.organizedName.trim(),
+        topFolder,
+      });
+    }
+    samplesByRootId.set(rootId, parsed);
+  }
+
+  // 2. 有界 OpenList 目录探测缓存
+  const dirCache = new Map<string, OpenListDirSnapshot | null>();
+  const listDirCached = async (
+    targetPath: string,
+    depth: number,
+  ): Promise<OpenListDirSnapshot | null> => {
+    const normalized = normalizeStrmOpenListPath(targetPath);
+    if (dirCache.has(normalized)) {
+      return dirCache.get(normalized) ?? null;
+    }
+    try {
+      const res = await openlistClient.listDirectory(normalized, {
+        page: 1,
+        perPage: 200,
+        refresh: false,
+      });
+      const snap: OpenListDirSnapshot = {
+        path: normalized,
+        depth,
+        items: res.items.map((it) => ({
+          name: it.name,
+          isDir: it.isDir,
+          size: it.size,
+          ...(it.sign !== undefined ? { sign: it.sign } : {}),
+        })),
+      };
+      dirCache.set(normalized, snap);
+      return snap;
+    } catch {
+      dirCache.set(normalized, null);
+      return null;
+    }
+  };
+
+  // 首先确认用户指定的 OpenList 挂载根目录本身可读
+  const mountRootSnapshot = await listDirCached(openlistMountRoot, 0);
+  if (!mountRootSnapshot) {
+    throw new StrmRuntimeError(
+      502,
+      `无法读取 OpenList 目录「${openlistMountRoot}」，请确认 OpenList 已连通且该挂载路径存在。`,
+    );
+  }
+
+  // 延迟按需执行的浅层 BFS（最多 2 层、全局最多列 15 个目录）
+  let bfsSnapshots: OpenListDirSnapshot[] | null = null;
+  const ensureShallowBfs = async (): Promise<OpenListDirSnapshot[]> => {
+    if (bfsSnapshots) return bfsSnapshots;
+    const collected: OpenListDirSnapshot[] = [mountRootSnapshot];
+    const queue: OpenListDirSnapshot[] = [mountRootSnapshot];
+    const visited = new Set<string>([mountRootSnapshot.path]);
+    let listCalls = 1;
+
+    while (queue.length > 0 && listCalls < MAX_AUTO_ALIGN_LIST_CALLS) {
+      const current = queue.shift()!;
+      if (current.depth >= MAX_AUTO_ALIGN_BFS_DEPTH) continue;
+      for (const item of current.items) {
+        if (!item.isDir || isIgnoredStrmEntryName(item.name)) continue;
+        if (listCalls >= MAX_AUTO_ALIGN_LIST_CALLS) break;
+        const childPath = joinOpenListPath(current.path, item.name);
+        if (visited.has(childPath)) continue;
+        visited.add(childPath);
+        listCalls += 1;
+        const snap = await listDirCached(childPath, current.depth + 1);
+        if (snap) {
+          collected.push(snap);
+          queue.push(snap);
+        }
+      }
+    }
+    bfsSnapshots = collected;
+    return collected;
+  };
+
+  // 查找同网盘下的已有映射（严禁跨网盘误匹配覆盖他盘配置）
+  const findExistingMapping = (
+    remoteRootId: string,
+    openlistPath: string | null,
+  ): StrmDirectoryMapping | null => {
+    const byRoot = existingMappings.find(
+      (m) => m.connectedStorageId === storage.id && (m.remoteRootId ?? "") === remoteRootId,
+    );
+    if (byRoot) return byRoot;
+    if (openlistPath) {
+      const norm = normalizeStrmOpenListPath(openlistPath).toLowerCase();
+      const byPath = existingMappings.find(
+        (m) =>
+          m.connectedStorageId === storage.id &&
+          normalizeStrmOpenListPath(m.openlistPath).toLowerCase() === norm,
+      );
+      if (byPath) return byPath;
+    }
+    return null;
+  };
+
+  // 跟踪已占用的 OpenList 路径和本地子目录，避免同批次多条候选相互冲突
+  const claimedOpenlistPaths = new Set<string>();
+  const workingMappings: StrmDirectoryMapping[] = [...existingMappings];
+  const candidates: StrmAutoAlignCandidateView[] = [];
+  let createdCount = 0;
+  let updatedCount = 0;
+
+  for (const source of rootSources) {
+    const samples = samplesByRootId.get(source.directoryId) ?? [];
+    const sampleFolders = [...new Set(samples.map((s) => s.topFolder).filter(Boolean))];
+    const remoteSegments = splitCleanPathSegments(source.remoteRootPath);
+
+    let matchedSnapshot: OpenListDirSnapshot | null = null;
+    let matchStrategy: StrmAutoAlignMatchStrategy = "unmatched";
+    let matchedSampleFolders: string[] = [];
+    let note = "";
+
+    // 第 1 层：精确路径直连匹配（全量挂载最常见，例如 /光鸭/Mediary Scout/Movies）
+    const exactCandidates: string[] = [];
+    if (remoteSegments.length > 0) {
+      if (openlistPathEndsWithSegments(openlistMountRoot, remoteSegments)) {
+        exactCandidates.push(openlistMountRoot);
+      } else {
+        exactCandidates.push(joinOpenListPath(openlistMountRoot, source.remoteRootPath));
+        // 兼容挂载根已深入父目录一层（如挂载根为 /光鸭/Mediary Scout，而巡影目录为 Mediary Scout/Movies）
+        if (
+          remoteSegments.length >= 2 &&
+          openlistPathEndsWithSegments(openlistMountRoot, remoteSegments.slice(0, -1))
+        ) {
+          exactCandidates.push(
+            joinOpenListPath(openlistMountRoot, remoteSegments[remoteSegments.length - 1]!),
+          );
+        }
+      }
+    }
+
+    for (const exactPath of exactCandidates) {
+      const normExact = normalizeStrmOpenListPath(exactPath);
+      if (claimedOpenlistPaths.has(normExact.toLowerCase())) continue;
+      const snap = await listDirCached(normExact, 1);
+      if (snap) {
+        matchedSnapshot = snap;
+        matchStrategy = "exact_path";
+        const itemNamesLower = new Set(snap.items.map((it) => it.name.toLowerCase()));
+        matchedSampleFolders = sampleFolders.filter((f) => itemNamesLower.has(f.toLowerCase()));
+        note = "已按巡影目录结构精确命中 OpenList 路径。";
+        break;
+      }
+    }
+
+    // 第 2 层：样本片目指纹匹配（兼容子目录挂载或自定义路径名，BFS 最多 2 层、最多 15 目录）
+    if (!matchedSnapshot && sampleFolders.length > 0) {
+      const snapshots = await ensureShallowBfs();
+      let bestSnap: OpenListDirSnapshot | null = null;
+      let bestHits: string[] = [];
+      for (const snap of snapshots) {
+        if (claimedOpenlistPaths.has(snap.path.toLowerCase())) continue;
+        const itemNamesLower = new Set(snap.items.map((it) => it.name.toLowerCase()));
+        const hits = sampleFolders.filter((folder) => itemNamesLower.has(folder.toLowerCase()));
+        if (hits.length > bestHits.length) {
+          bestHits = hits;
+          bestSnap = snap;
+        }
+      }
+      if (bestSnap && bestHits.length >= 1) {
+        matchedSnapshot = bestSnap;
+        matchStrategy = "fingerprint";
+        matchedSampleFolders = bestHits;
+        note = `已通过 ${bestHits.length} 个真实片目文件夹指纹精准锁定目录。`;
+      }
+    }
+
+    // 第 3 层：末段目录名辅助匹配（Movies/TV/Anime 等常见命名）
+    if (!matchedSnapshot) {
+      const snapshots = await ensureShallowBfs();
+      const aliases = folderNameAliasesForCandidate(source);
+      const matchedByName = snapshots.find((snap) => {
+        if (claimedOpenlistPaths.has(snap.path.toLowerCase())) return false;
+        const segs = splitCleanPathSegments(snap.path);
+        const leaf = segs[segs.length - 1]?.toLowerCase() ?? "";
+        return leaf.length > 0 && aliases.has(leaf);
+      });
+      if (matchedByName) {
+        matchedSnapshot = matchedByName;
+        matchStrategy = "folder_name";
+        note =
+          openlistMountRoot === "/"
+            ? "当前选择了 OpenList 根目录 / 且仅按名称匹配，建议改为选中具体网盘挂载文件夹（如 /光鸭）并核对预览链接。"
+            : "按目录名称（Movies/TV/Anime）匹配到候选目录，建议核对下方预览链接。";
+      }
+    }
+
+    const matchedOpenlistPath = matchedSnapshot?.path ?? null;
+    if (matchedOpenlistPath) {
+      claimedOpenlistPaths.add(matchedOpenlistPath.toLowerCase());
+    } else {
+      note = `在「${openlistMountRoot}」及其浅层子目录中未找到对应目录，可手动新增映射或确认挂载位置。`;
+    }
+
+    // 真实样片 `.strm` 播放链接预览与 OpenList 可达核验
+    let verifiedReachable = false;
+    let sampleRelativePath: string | null = null;
+    let sampleStrmUrl: string | null = null;
+
+    if (matchedSnapshot && matchedOpenlistPath) {
+      let verifiedOpenlistFilePath: string | null = null;
+      let verifiedSign: string | null | undefined;
+
+      // 优先使用巡影账本里的真实已整理样片做精准文件存在性核验
+      for (const sample of samples) {
+        try {
+          const candidateFilePath = joinOpenListPath(
+            matchedOpenlistPath,
+            sample.organizedRelativePath,
+          );
+          const { dirPath, fileName } = splitOpenListPath(candidateFilePath);
+          const parentSnap = await listDirCached(dirPath, matchedSnapshot.depth + 1);
+          const hit = parentSnap?.items.find((it) => !it.isDir && it.name === fileName);
+          if (hit) {
+            verifiedReachable = true;
+            sampleRelativePath = sample.organizedRelativePath;
+            verifiedOpenlistFilePath = candidateFilePath;
+            verifiedSign = hit.sign;
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+
+      // 若暂无账本样片（例如刚挂载尚未跑库整理），从目录自身或 1 层子目录挑第 1 个真实视频文件做预览
+      if (!verifiedOpenlistFilePath) {
+        const directVideo = matchedSnapshot.items.find((it) => !it.isDir && isVideoFileName(it.name));
+        if (directVideo) {
+          verifiedReachable = true;
+          sampleRelativePath = directVideo.name;
+          verifiedOpenlistFilePath = joinOpenListPath(matchedOpenlistPath, directVideo.name);
+          verifiedSign = directVideo.sign;
+        } else {
+          const firstSubDirs = matchedSnapshot.items
+            .filter((it) => it.isDir && !isIgnoredStrmEntryName(it.name))
+            .slice(0, 3);
+          for (const subDir of firstSubDirs) {
+            const subSnap = await listDirCached(
+              joinOpenListPath(matchedOpenlistPath, subDir.name),
+              matchedSnapshot.depth + 1,
+            );
+            const subVideo = subSnap?.items.find((it) => !it.isDir && isVideoFileName(it.name));
+            if (subVideo) {
+              verifiedReachable = true;
+              sampleRelativePath = `${subDir.name}/${subVideo.name}`;
+              verifiedOpenlistFilePath = joinOpenListPath(
+                matchedOpenlistPath,
+                subDir.name,
+                subVideo.name,
+              );
+              verifiedSign = subVideo.sign;
+              break;
+            }
+          }
+          // 即使目录内暂无视频文件，只要目录本身可读也标记目录可达
+          if (!verifiedOpenlistFilePath) {
+            verifiedReachable = true;
+          }
+        }
+      }
+
+      if (verifiedOpenlistFilePath && (settings.openlistBaseUrl.trim() || settings.playUrlPrefix.trim())) {
+        try {
+          sampleStrmUrl = buildOpenListStrmUrl({
+            baseUrl: settings.openlistBaseUrl,
+            playUrlPrefix: settings.playUrlPrefix,
+            openlistPath: verifiedOpenlistFilePath,
+            encodingMode: settings.urlEncodingMode,
+            ...(verifiedSign ? { sign: verifiedSign } : {}),
+          });
+        } catch {
+          sampleStrmUrl = null;
+        }
+      }
+    }
+
+    const existing = findExistingMapping(source.directoryId, matchedOpenlistPath);
+    const occupiedSubpaths = workingMappings
+      .filter((m) => !existing || m.id !== existing.id)
+      .map((m) => m.localSubpath);
+    const localSubpath = existing
+      ? existing.localSubpath
+      : pickNonCollidingLocalSubpath(strmRoot, source.preferredSubpath, storageLabel, occupiedSubpaths);
+    const embyPathPrefix = embyBasePrefix
+      ? joinOpenListPath(embyBasePrefix, localSubpath)
+      : existing?.embyPathPrefix ?? "";
+
+    let appliedAction: StrmAutoAlignCandidateView["appliedAction"] = "none";
+
+    if (apply && matchedOpenlistPath) {
+      if (existing) {
+        const updated = await updateStrmMapping(
+          accountId,
+          existing.id,
+          {
+            connectedStorageId: storage.id,
+            storageLabel,
+            remoteRootId: source.directoryId,
+            remoteRootPath: source.remoteRootPath,
+            openlistPath: matchedOpenlistPath,
+            localSubpath,
+            ...(embyBasePrefix ? { embyPathPrefix } : {}),
+            mediaKind: source.mediaKind,
+            ...(copySubtitlesInput !== undefined ? { copySubtitles: copySubtitlesInput } : {}),
+            ...(uploadScrapedToCloudInput !== undefined
+              ? { uploadScrapedToCloud: uploadScrapedToCloudInput }
+              : {}),
+          },
+          {
+            store,
+            strmRoot,
+            ...(deps?.listStorages ? { listStorages: deps.listStorages } : {}),
+          },
+        );
+        const idx = workingMappings.findIndex((m) => m.id === existing.id);
+        if (idx >= 0) {
+          workingMappings[idx] = {
+            ...existing,
+            connectedStorageId: updated.connectedStorageId,
+            storageLabel: updated.storageLabel,
+            remoteRootId: updated.remoteRootId || null,
+            remoteRootPath: updated.remoteRootPath,
+            openlistPath: updated.openlistPath,
+            localSubpath: updated.localSubpath,
+            embyPathPrefix: updated.embyPathPrefix,
+            mediaKind: updated.mediaKind,
+            copySubtitles: updated.copySubtitles,
+            uploadScrapedToCloud: updated.uploadScrapedToCloud,
+            enabled: updated.enabled,
+            updatedAt: updated.updatedAt,
+          };
+        }
+        updatedCount += 1;
+        appliedAction = "updated";
+      } else {
+        const created = await createStrmMapping(
+          accountId,
+          {
+            connectedStorageId: storage.id,
+            storageLabel,
+            remoteRootId: source.directoryId,
+            remoteRootPath: source.remoteRootPath,
+            openlistPath: matchedOpenlistPath,
+            localSubpath,
+            embyPathPrefix,
+            mediaKind: source.mediaKind,
+            copySubtitles,
+            uploadScrapedToCloud,
+            enabled: true,
+          },
+          {
+            store,
+            strmRoot,
+            ...(deps?.listStorages ? { listStorages: deps.listStorages } : {}),
+          },
+        );
+        workingMappings.push({
+          id: created.id,
+          accountId,
+          connectedStorageId: created.connectedStorageId,
+          storageLabel: created.storageLabel,
+          remoteRootId: created.remoteRootId || null,
+          remoteRootPath: created.remoteRootPath,
+          openlistPath: created.openlistPath,
+          localSubpath: created.localSubpath,
+          embyPathPrefix: created.embyPathPrefix,
+          mediaKind: created.mediaKind,
+          copySubtitles: created.copySubtitles,
+          uploadScrapedToCloud: created.uploadScrapedToCloud,
+          enabled: created.enabled,
+          createdAt: created.createdAt,
+          updatedAt: created.updatedAt,
+        });
+        createdCount += 1;
+        appliedAction = "created";
+      }
+    } else if (apply && !matchedOpenlistPath) {
+      appliedAction = "skipped";
+    }
+
+    candidates.push({
+      remoteRootId: source.directoryId,
+      remoteRootPath: source.remoteRootPath,
+      mediaKind: source.mediaKind,
+      openlistPath: matchedOpenlistPath,
+      localSubpath,
+      embyPathPrefix,
+      matchStrategy,
+      verifiedReachable,
+      matchedSampleFolders,
+      sampleRelativePath,
+      sampleStrmUrl,
+      existingMappingId: existing?.id ?? null,
+      appliedAction,
+      note,
+    });
+  }
+
+  return {
+    ok: true,
+    connectedStorageId: storage.id,
+    storageLabel,
+    openlistMountRoot,
+    applied: apply,
+    createdCount,
+    updatedCount,
+    candidates,
+  };
+}
+
+/**
+ * 运行期 `.strm` 拼接防 404 二次兜底：
+ * 先按 `joinOpenListPath(mapping.openlistPath, organizedRelativePath)` 查找目标文件；
+ * 若未命中且 `mapping.remoteRootPath` 非空且 `mapping.openlistPath` 末尾尚未包含该中间路径，
+ * 自动尝试补拼 `joinOpenListPath(mapping.openlistPath, mapping.remoteRootPath, organizedRelativePath)` 并核验文件真实存在。
+ */
+async function resolveVerifiedOpenListPathForTarget(params: {
+  mapping: StrmDirectoryMapping;
+  organizedRelativePath: string;
+  organizedName: string;
+  openlistPort: StrmOpenListPort;
+  dirCache: Map<string, Awaited<ReturnType<StrmOpenListPort["listDirectory"]>>>;
+}): Promise<{
+  openlistPath: string;
+  effectiveMappingOpenlistPath: string;
+  siblingItems: Awaited<ReturnType<StrmOpenListPort["listDirectory"]>>;
+  matchedItem: StrmOpenListItem | undefined;
+  usedFallbackRemoteRoot: boolean;
+}> {
+  const { mapping, organizedRelativePath, organizedName, openlistPort, dirCache } = params;
+  const loadDir = async (dirPath: string) => {
+    const cached = dirCache.get(dirPath);
+    if (cached) return cached;
+    try {
+      const listed = await openlistPort.listDirectory(dirPath, {
+        page: 1,
+        perPage: 200,
+        refresh: true,
+      });
+      dirCache.set(dirPath, listed);
+      return listed;
+    } catch {
+      // 网络瞬态错误不写入 dirCache，避免污染同目录后续集数的查询
+      return { items: [] };
+    }
+  };
+
+  const primaryPath = joinOpenListPath(mapping.openlistPath, organizedRelativePath);
+  const { dirPath: primaryDir } = splitOpenListPath(primaryPath);
+  const primarySiblings = await loadDir(primaryDir);
+  const primaryMatch = primarySiblings.items.find((it) => it.name === organizedName);
+  if (primaryMatch) {
+    return {
+      openlistPath: primaryPath,
+      effectiveMappingOpenlistPath: mapping.openlistPath,
+      siblingItems: primarySiblings,
+      matchedItem: primaryMatch,
+      usedFallbackRemoteRoot: false,
+    };
+  }
+
+  const remoteRootSegments = splitCleanPathSegments(mapping.remoteRootPath);
+  if (
+    remoteRootSegments.length > 0 &&
+    !openlistPathEndsWithSegments(mapping.openlistPath, remoteRootSegments)
+  ) {
+    const effectiveFallbackBase = joinOpenListPath(mapping.openlistPath, mapping.remoteRootPath);
+    const fallbackPath = joinOpenListPath(effectiveFallbackBase, organizedRelativePath);
+    const { dirPath: fallbackDir } = splitOpenListPath(fallbackPath);
+    const fallbackSiblings = await loadDir(fallbackDir);
+    const fallbackMatch = fallbackSiblings.items.find((it) => it.name === organizedName);
+    if (fallbackMatch) {
+      return {
+        openlistPath: fallbackPath,
+        effectiveMappingOpenlistPath: effectiveFallbackBase,
+        siblingItems: fallbackSiblings,
+        matchedItem: fallbackMatch,
+        usedFallbackRemoteRoot: true,
+      };
+    }
+  }
+
+  return {
+    openlistPath: primaryPath,
+    effectiveMappingOpenlistPath: mapping.openlistPath,
+    siblingItems: primarySiblings,
+    matchedItem: undefined,
+    usedFallbackRemoteRoot: false,
+  };
 }
 
 // ==================== 媒体索引加载与 TMM 多源刮削适配 ====================
@@ -2539,7 +3916,7 @@ async function executeStrmJobInBackground(
   label: string,
 ): Promise<void> {
   const { accountId, mode, controller } = job;
-  const strmRoot = resolveStrmRoot();
+  const strmRoot = await resolveConfiguredStrmRoot();
   const pool = getLibraryPool();
   const store = getStrmStore(pool);
   const logger = createStrmLogger(accountId, job);
@@ -2823,7 +4200,7 @@ export async function resolveStrmConflict(
     throw new StrmRuntimeError(400, "不支持的冲突裁决选项。");
   }
 
-  const strmRoot = deps?.strmRoot ?? resolveStrmRoot();
+  const strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot());
   const pool = deps?.pool ?? (deps?.store ? undefined : getLibraryPool());
   const store = deps?.store ?? getStrmStore(pool);
   const conflict = await store.getConflict(accountId, conflictId);
@@ -3060,7 +4437,7 @@ export async function actOnStrmDeleteEvent(
     throw new StrmRuntimeError(403, "演练或演示模式禁止执行删片或恢复写盘操作。");
   }
 
-  const strmRoot = resolveStrmRoot();
+  const strmRoot = await resolveConfiguredStrmRoot();
   const pool = getLibraryPool();
   const store = getStrmStore(pool);
   const [settings, mappings] = await Promise.all([
@@ -3258,7 +4635,7 @@ export async function handleEmbyDeleteWebhookRequest(
     return { status: 400, body: { ok: false, error: "读取 Webhook 请求体失败。" } };
   }
 
-  const strmRoot = deps.strmRoot ?? resolveStrmRoot();
+  const strmRoot = deps.strmRoot ?? (await resolveConfiguredStrmRoot());
   const mappings = await store.listMappings(matchedSettings.accountId);
   const watcher = deps.createWatcher
     ? await deps.createWatcher({
@@ -3304,7 +4681,7 @@ export async function handleEmbyDeleteWebhookRequest(
         dedupeKey: `webhook_approval:${pendingApprovalEvents.map((e) => e.id).join(",")}`,
         kind: "strm_delete_pending_approval",
         title: `STRM 收到 ${pendingApprovalEvents.length} 条 Emby 删片待审批`,
-        body: `涉及影片：${titles}${pendingApprovalEvents.length > 3 ? " 等" : ""}。请前往「库管理 → STRM 与刮削」确认是否删除网盘原文件。`,
+        body: `涉及影片：${titles}${pendingApprovalEvents.length > 3 ? " 等" : ""}。请前往「片库工具 → STRM 与刮削」确认是否删除网盘原文件。`,
       });
     }
   }
@@ -3342,7 +4719,7 @@ export async function runStrmWorkerAccountTick(
 ): Promise<void> {
   if (isRehearsalMode() || isDemoMode()) return;
 
-  const strmRoot = resolveStrmRoot();
+  const strmRoot = await resolveConfiguredStrmRoot();
   const pool = getLibraryPool();
   const store = getStrmStore(pool);
   const [settings, mappings] = await Promise.all([
@@ -3373,7 +4750,7 @@ export async function runStrmWorkerAccountTick(
         dedupeKey: `local_delete_approval:${formatLocalDateKey(now)}:${summary.movedToApproval}`,
         kind: "strm_delete_pending_approval",
         title: `STRM 检测到 ${summary.movedToApproval} 条本地删片待审批`,
-        body: "本地 .strm 文件已通过防改名复核，请前往「库管理 → STRM 与刮削 → 删片审批」决定是否删除网盘原文件。",
+        body: "本地 .strm 文件已通过防改名复核，请前往「片库工具 → STRM 与刮削 → 删片审批」决定是否删除网盘原文件。",
       });
     }
   }
@@ -3597,7 +4974,7 @@ export async function onMediaLandedForStrm(
     return { handled: false, embyPaths: [] };
   }
 
-  const strmRoot = deps.strmRoot ?? resolveStrmRoot();
+  const strmRoot = deps.strmRoot ?? (await resolveConfiguredStrmRoot());
   const logger = createStrmLogger(accountId);
   const storePort = createPostgresStrmStorePortAdapter(store, accountId, { queryExecutor: pool });
   const openlistClient = deps.openlistClient ?? (await buildAccountOpenListClient(accountId, store));
@@ -3635,20 +5012,26 @@ export async function onMediaLandedForStrm(
 
   for (const target of matchedTargets) {
     try {
-      const openlistPath = joinOpenListPath(target.mapping.openlistPath, target.organizedRelativePath);
-      const { dirPath } = splitOpenListPath(openlistPath);
-      let siblingItems = dirCache.get(dirPath);
-      if (!siblingItems) {
-        siblingItems = await openlistPort
-          .listDirectory(dirPath, { page: 1, perPage: 200, refresh: true })
-          .catch(() => ({ items: [] }));
-        dirCache.set(dirPath, siblingItems);
-      }
-      const matchedOpenListItem = siblingItems.items.find((it) => it.name === target.organizedName);
+      const resolvedTarget = await resolveVerifiedOpenListPathForTarget({
+        mapping: target.mapping,
+        organizedRelativePath: target.organizedRelativePath,
+        organizedName: target.organizedName,
+        openlistPort,
+        dirCache,
+      });
+      const {
+        openlistPath,
+        effectiveMappingOpenlistPath,
+        siblingItems,
+        matchedItem: matchedOpenListItem,
+      } = resolvedTarget;
       const syncRes = await engine.syncMediaItem(
         engineSettings,
         {
-          mapping: toStrmEngineMapping(target.mapping),
+          mapping: {
+            ...toStrmEngineMapping(target.mapping),
+            openlistPath: effectiveMappingOpenlistPath,
+          },
           openlistPath,
           remotePath: target.organizedRelativePath,
           remoteFileId: target.fileId,
@@ -3736,7 +5119,7 @@ export async function onOrganizationVerifiedForStrm(
     });
     if (mappings.length === 0) return;
 
-    const strmRoot = resolveStrmRoot();
+    const strmRoot = await resolveConfiguredStrmRoot();
     const logger = createStrmLogger(scope.accountId);
     const storePort = createPostgresStrmStorePortAdapter(store, scope.accountId, {
       queryExecutor: pool,
@@ -3787,16 +5170,19 @@ export async function onOrganizationVerifiedForStrm(
       if (!mapping) continue;
 
       try {
-        const openlistPath = joinOpenListPath(mapping.openlistPath, item.organizedRelativePath);
-        const { dirPath } = splitOpenListPath(openlistPath);
-        let siblingItems = dirCache.get(dirPath);
-        if (!siblingItems) {
-          siblingItems = await openlistPort
-            .listDirectory(dirPath, { page: 1, perPage: 200, refresh: true })
-            .catch(() => ({ items: [] }));
-          dirCache.set(dirPath, siblingItems);
-        }
-        const matchedItem = siblingItems.items.find((it) => it.name === item.organizedName);
+        const resolvedTarget = await resolveVerifiedOpenListPathForTarget({
+          mapping,
+          organizedRelativePath: item.organizedRelativePath,
+          organizedName: item.organizedName,
+          openlistPort,
+          dirCache,
+        });
+        const {
+          openlistPath,
+          effectiveMappingOpenlistPath,
+          siblingItems,
+          matchedItem,
+        } = resolvedTarget;
         const episodeCodes: string[] = [];
         if (item.identity.episodeCode) {
           episodeCodes.push(item.identity.episodeCode);
@@ -3807,7 +5193,10 @@ export async function onOrganizationVerifiedForStrm(
         const syncRes = await engine.syncMediaItem(
           engineSettings,
           {
-            mapping: toStrmEngineMapping(mapping),
+            mapping: {
+              ...toStrmEngineMapping(mapping),
+              openlistPath: effectiveMappingOpenlistPath,
+            },
             openlistPath,
             remotePath: item.organizedRelativePath,
             remoteFileId: item.fileId,
@@ -3878,7 +5267,7 @@ export async function onOrganizationFileReplacedForStrm(
 
     const mappings = await store.listMappings(scope.accountId);
     const mappingById = new Map(mappings.map((m) => [m.id, m]));
-    const strmRoot = resolveStrmRoot();
+    const strmRoot = await resolveConfiguredStrmRoot();
 
     for (const entry of targets) {
       const mapping = mappingById.get(entry.mappingId);

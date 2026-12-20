@@ -5,7 +5,7 @@ import { libraryAccount } from "../../../../lib/library-api";
 import {
   buildApiStrmSettingsView,
   getStrmOverview,
-  resolveStrmRoot,
+  resolveEnvDefaultStrmRoot,
   strmApiErrorResponse,
 } from "../../../../lib/strm-runtime";
 
@@ -13,9 +13,13 @@ export async function GET(request: NextRequest): Promise<Response> {
   try {
     const accountId = await libraryAccount(request, false);
     if (isDemoMode()) {
+      const envDefault = resolveEnvDefaultStrmRoot();
+      const source = process.env.MEDIA_TRACK_STRM_ROOT?.trim() ? "env" : "default";
       return Response.json({
         ok: true,
-        strmRoot: resolveStrmRoot(),
+        strmRoot: envDefault,
+        strmRootSource: source,
+        envDefaultStrmRoot: envDefault,
         sentinelHealthy: true,
         sentinelMessage: "演示模式只读预览（不读写宿主机本地目录）。",
         counts: {

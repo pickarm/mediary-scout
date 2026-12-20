@@ -109,6 +109,7 @@ export interface StrmScraperConfigPatch {
 
 export interface StrmSettingsUpdatePayload {
   enabled?: boolean;
+  strmRootDir?: string;
   openlistBaseUrl?: string;
   openlistAuthMode?: StrmOpenlistAuthMode;
   openlistUsername?: string;
@@ -174,15 +175,58 @@ export interface StrmRunningJobView {
   currentItem: string | null;
 }
 
+export type StrmRootSource = "setting" | "env" | "default";
+
 export interface StrmOverviewResponse {
   ok: true;
   strmRoot: string;
+  strmRootSource?: StrmRootSource;
+  envDefaultStrmRoot?: string;
   sentinelHealthy: boolean;
   sentinelMessage: string;
   counts: StrmOverviewCounts;
   runningJob: StrmRunningJobView | null;
   settings: StrmSettingsView;
   mappings: StrmMappingView[];
+}
+
+export type StrmAutoAlignMatchStrategy = "exact_path" | "fingerprint" | "folder_name" | "unmatched";
+
+export interface StrmAutoAlignPayload {
+  connectedStorageId: string;
+  openlistMountRoot: string;
+  apply?: boolean;
+  copySubtitles?: boolean;
+  uploadScrapedToCloud?: boolean;
+  embyBasePrefix?: string;
+}
+
+export interface StrmAutoAlignCandidateView {
+  remoteRootId: string;
+  remoteRootPath: string;
+  mediaKind: StrmMediaKind;
+  openlistPath: string | null;
+  localSubpath: string;
+  embyPathPrefix: string;
+  matchStrategy: StrmAutoAlignMatchStrategy;
+  verifiedReachable: boolean;
+  matchedSampleFolders: string[];
+  sampleRelativePath: string | null;
+  sampleStrmUrl: string | null;
+  existingMappingId: string | null;
+  appliedAction: "none" | "created" | "updated" | "skipped";
+  note: string;
+}
+
+export interface StrmAutoAlignResult {
+  ok: true;
+  connectedStorageId: string;
+  storageLabel: string;
+  openlistMountRoot: string;
+  applied: boolean;
+  createdCount: number;
+  updatedCount: number;
+  candidates: StrmAutoAlignCandidateView[];
 }
 
 export interface StrmOpenlistTestPayload {
@@ -609,6 +653,7 @@ export function prepareStrmSettingsUpdatePayload(
 ): StrmSettingsUpdatePayload {
   const out: StrmSettingsUpdatePayload = {};
   if (payload.enabled !== undefined) out.enabled = payload.enabled;
+  if (payload.strmRootDir !== undefined) out.strmRootDir = payload.strmRootDir.trim();
   if (payload.openlistBaseUrl !== undefined) out.openlistBaseUrl = payload.openlistBaseUrl.trim();
   if (payload.openlistAuthMode !== undefined) out.openlistAuthMode = payload.openlistAuthMode;
   if (payload.openlistUsername !== undefined) out.openlistUsername = payload.openlistUsername.trim();
@@ -668,9 +713,16 @@ export async function loadStrmOverview(signal?: AbortSignal): Promise<StrmOvervi
     const normalized = normalizeMappingView(item);
     if (normalized) mappings.push(normalized);
   }
+  const strmRootSource: StrmRootSource | undefined =
+    raw.strmRootSource === "setting" || raw.strmRootSource === "env" || raw.strmRootSource === "default"
+      ? raw.strmRootSource
+      : undefined;
+  const envDefaultStrmRoot = asNullableString(raw.envDefaultStrmRoot);
   return {
     ok: true,
     strmRoot: asString(raw.strmRoot, "/app/strm"),
+    ...(strmRootSource ? { strmRootSource } : {}),
+    ...(envDefaultStrmRoot ? { envDefaultStrmRoot } : {}),
     sentinelHealthy: asBoolean(raw.sentinelHealthy, false),
     sentinelMessage: asString(raw.sentinelMessage, ""),
     counts: {
@@ -793,6 +845,82 @@ export async function createStrmMapping(
     throw new StrmPayloadError("新建目录映射缺少有效记录标识。");
   }
   return item;
+}
+
+function normalizeAutoAlignCandidate(raw: unknown): StrmAutoAlignCandidateView | null {
+  if (!isRecord(raw) || typeof raw.remoteRootId !== "string") return null;
+  const mediaKind: StrmMediaKind =
+    raw.mediaKind === "movie" || raw.mediaKind === "tv" ? raw.mediaKind : "mixed";
+  const matchStrategy: StrmAutoAlignMatchStrategy =
+    raw.matchStrategy === "exact_path"
+    || raw.matchStrategy === "fingerprint"
+    || raw.matchStrategy === "folder_name"
+      ? raw.matchStrategy
+      : "unmatched";
+  const appliedAction: StrmAutoAlignCandidateView["appliedAction"] =
+    raw.appliedAction === "created"
+    || raw.appliedAction === "updated"
+    || raw.appliedAction === "skipped"
+      ? raw.appliedAction
+      : "none";
+  return {
+    remoteRootId: raw.remoteRootId,
+    remoteRootPath: asString(raw.remoteRootPath, ""),
+    mediaKind,
+    openlistPath: asNullableString(raw.openlistPath),
+    localSubpath: asString(raw.localSubpath, ""),
+    embyPathPrefix: asString(raw.embyPathPrefix, ""),
+    matchStrategy,
+    verifiedReachable: asBoolean(raw.verifiedReachable, false),
+    matchedSampleFolders: Array.isArray(raw.matchedSampleFolders)
+      ? raw.matchedSampleFolders.filter((v): v is string => typeof v === "string")
+      : [],
+    sampleRelativePath: asNullableString(raw.sampleRelativePath),
+    sampleStrmUrl: asNullableString(raw.sampleStrmUrl),
+    existingMappingId: asNullableString(raw.existingMappingId),
+    appliedAction,
+    note: asString(raw.note, ""),
+  };
+}
+
+export async function autoAlignStrmMappings(
+  payload: StrmAutoAlignPayload,
+  signal?: AbortSignal,
+): Promise<StrmAutoAlignResult> {
+  const raw = await requestJson<unknown>("/api/strm/mappings/auto-align", {
+    method: "POST",
+    ...(signal ? { signal } : {}),
+    body: JSON.stringify({
+      connectedStorageId: payload.connectedStorageId,
+      openlistMountRoot: normalizeOpenlistPath(payload.openlistMountRoot || "/"),
+      ...(payload.apply !== undefined ? { apply: payload.apply } : {}),
+      ...(payload.copySubtitles !== undefined ? { copySubtitles: payload.copySubtitles } : {}),
+      ...(payload.uploadScrapedToCloud !== undefined
+        ? { uploadScrapedToCloud: payload.uploadScrapedToCloud }
+        : {}),
+      ...(payload.embyBasePrefix !== undefined ? { embyBasePrefix: payload.embyBasePrefix.trim() } : {}),
+    }),
+  });
+  if (!isRecord(raw)) {
+    throw new StrmPayloadError("智能对齐响应格式无效，请稍后重试。");
+  }
+  assertOkEnvelope(raw, "智能对齐网盘目录失败。");
+  const candidatesRaw = Array.isArray(raw.candidates) ? raw.candidates : [];
+  const candidates: StrmAutoAlignCandidateView[] = [];
+  for (const item of candidatesRaw) {
+    const normalized = normalizeAutoAlignCandidate(item);
+    if (normalized) candidates.push(normalized);
+  }
+  return {
+    ok: true,
+    connectedStorageId: asString(raw.connectedStorageId, payload.connectedStorageId),
+    storageLabel: asString(raw.storageLabel, ""),
+    openlistMountRoot: asString(raw.openlistMountRoot, normalizeOpenlistPath(payload.openlistMountRoot || "/")),
+    applied: asBoolean(raw.applied, Boolean(payload.apply)),
+    createdCount: Math.max(0, Math.floor(asNumber(raw.createdCount, 0))),
+    updatedCount: Math.max(0, Math.floor(asNumber(raw.updatedCount, 0))),
+    candidates,
+  };
 }
 
 export async function updateStrmMapping(

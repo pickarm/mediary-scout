@@ -2,7 +2,7 @@ import { driveConnectionBadge } from "../../lib/settings-badge";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { Bell, Bookmark, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Users } from "lucide-react";
+import { Bell, Bookmark, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, FolderOpen, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Users } from "lucide-react";
 import { AppSidebar } from "../../components/app-sidebar";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
@@ -34,6 +34,8 @@ import {
 } from "../../lib/agent-memory-server";
 import { assrtPills, haisouPills, isEnvBackedValue, jevPills, llmPills, pansouPills, prowlarrPills, tmdbPills } from "../../lib/service-status";
 import { PanSouConfigForm } from "../../components/pansou-config-form";
+import { StrmRootConfigForm } from "../../components/strm-root-config-form";
+import { getStrmRootSettingStatus } from "../../lib/strm-runtime";
 import { DailySweepForm } from "../../components/daily-sweep-form";
 import { PatrolConcurrencyForm } from "../../components/patrol-concurrency-form";
 import { PatrolNowButton } from "../../components/patrol-now-button";
@@ -150,6 +152,9 @@ export default function SettingsPage({
               }
               services={
                 <>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <StrmRootConfigSection />
+                  </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <LlmConfigSection />
                   </Suspense>
@@ -339,6 +344,56 @@ async function QualityPreferenceSection() {
         </div>
       </div>
       <SelectionPreferenceForm initial={initial} saved={savedSelection !== null && savedSelection !== undefined} />
+    </section>
+  );
+}
+
+async function StrmRootConfigSection() {
+  await connection();
+  const accountId = await getCurrentAccountId();
+  const [status, isOwner] = await Promise.all([
+    getStrmRootSettingStatus({ accountId }),
+    resolveCurrentIsOwner(),
+  ]);
+  const pills = [
+    status.sentinelHealthy
+      ? { label: "挂载健康", tone: "on" as const }
+      : { label: "需检查挂载", tone: "warn" as const },
+    status.source === "setting"
+      ? { label: "自定义目录", tone: "neutral" as const }
+      : status.source === "env"
+        ? { label: "来自环境变量", tone: "neutral" as const }
+        : { label: "默认 /app/strm", tone: "off" as const },
+  ];
+
+  return (
+    <section id="strm-root" className="panel" style={{ maxWidth: 720 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <FolderOpen size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            本地 STRM 根目录
+          </h2>
+          <p className="panel-note">
+            巡影生成 .strm 文件、NFO 与海报的统一本地落盘位置，保存后全链路即时生效
+          </p>
+        </div>
+      </div>
+      <ServiceBlock
+        name="STRM 落盘目录"
+        pills={pills}
+        summary={`当前生效目录为 ${status.strmRoot}；可按你的 Docker 挂载路径自由修改。`}
+      >
+        <StrmRootConfigForm
+          initialStrmRoot={status.strmRoot}
+          initialConfiguredRoot={status.configuredRoot}
+          initialSource={status.source}
+          envDefaultStrmRoot={status.envDefaultStrmRoot}
+          initialSentinelHealthy={status.sentinelHealthy}
+          initialSentinelMessage={status.sentinelMessage}
+          canEdit={!isDemoMode() && isOwner}
+        />
+      </ServiceBlock>
     </section>
   );
 }

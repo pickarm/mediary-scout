@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -8,8 +9,10 @@ import {
   ChevronRight,
   File,
   Folder,
+  FolderCog,
   FolderOpen,
   HardDrive,
+  Link2,
   Loader2,
   Pencil,
   Play,
@@ -17,12 +20,15 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Sparkles,
   Trash2,
+  Wand2,
   X,
 } from "lucide-react";
 import type { SafeLibraryStorage } from "./library-scan-client";
 import {
   STORAGE_PROVIDER_LABELS,
+  autoAlignStrmMappings,
   browseOpenlistDirectory,
   createStrmMapping,
   deleteStrmMapping,
@@ -34,6 +40,8 @@ import {
   testOpenlistConnection,
   updateStrmMapping,
   validateLocalSubpath,
+  type StrmAutoAlignMatchStrategy,
+  type StrmAutoAlignResult,
   type StrmMappingPayload,
   type StrmMappingView,
   type StrmMediaKind,
@@ -75,6 +83,13 @@ const MEDIA_KIND_LABELS: Record<StrmMediaKind, string> = {
   mixed: "混合（电影与剧集）",
   movie: "仅电影",
   tv: "仅剧集",
+};
+
+const MATCH_STRATEGY_LABELS: Record<StrmAutoAlignMatchStrategy, string> = {
+  exact_path: "精确路径命中",
+  fingerprint: "片目指纹锁定",
+  folder_name: "目录名匹配",
+  unmatched: "未自动命中",
 };
 
 function createEmptyMappingDraft(storages: readonly SafeLibraryStorage[]): MappingDraft {
@@ -156,11 +171,35 @@ export function LibraryStrmMappings({
   const [mutatingId, setMutatingId] = useState<string | null>(null);
 
   const [browserOpen, setBrowserOpen] = useState(false);
+  const [browserTarget, setBrowserTarget] = useState<"mapping" | "align">("mapping");
   const [browsePath, setBrowsePath] = useState("/");
   const [browseItems, setBrowseItems] = useState<StrmOpenlistBrowseItem[]>([]);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const browseControllerRef = useRef<AbortController | null>(null);
+
+  const preferredAlignStorage = useMemo(
+    () => storages.find((item) => item.status === "active") ?? storages[0] ?? null,
+    [storages],
+  );
+  const [alignOpen, setAlignOpen] = useState(false);
+  const [alignStorageId, setAlignStorageId] = useState(preferredAlignStorage?.id ?? "");
+  const [alignMountRoot, setAlignMountRoot] = useState("/");
+  const [alignEmbyBasePrefix, setAlignEmbyBasePrefix] = useState("");
+  const [alignCopySubtitles, setAlignCopySubtitles] = useState(true);
+  const [alignUploadToCloud, setAlignUploadToCloud] = useState(false);
+  const [alignProbing, setAlignProbing] = useState(false);
+  const [alignApplying, setAlignApplying] = useState(false);
+  const [alignError, setAlignError] = useState<string | null>(null);
+  const [alignResult, setAlignResult] = useState<StrmAutoAlignResult | null>(null);
+
+  useEffect(() => {
+    const exists = storages.some((item) => item.id === alignStorageId);
+    if (!exists) {
+      setAlignStorageId(preferredAlignStorage?.id ?? "");
+      setAlignResult(null);
+    }
+  }, [alignStorageId, preferredAlignStorage?.id, storages]);
 
   const isConnDirtyRef = useRef(false);
   isConnDirtyRef.current =
@@ -260,8 +299,11 @@ export function LibraryStrmMappings({
     };
   }, [browserOpen]);
 
-  const openDirectoryBrowser = () => {
-    const startPath = normalizeOpenlistPath(draft.openlistPath || "/");
+  const openDirectoryBrowser = (target: "mapping" | "align" = "mapping") => {
+    const startPath = normalizeOpenlistPath(
+      target === "align" ? alignMountRoot || "/" : draft.openlistPath || "/",
+    );
+    setBrowserTarget(target);
     setBrowsePath(startPath);
     setBrowseItems([]);
     setBrowseError(null);
@@ -272,6 +314,66 @@ export function LibraryStrmMappings({
   const closeDirectoryBrowser = () => {
     browseControllerRef.current?.abort();
     setBrowserOpen(false);
+  };
+
+  const applyBrowserSelection = (pickedPath: string, fallbackLeaf: string) => {
+    const cleanPath = normalizeOpenlistPath(pickedPath);
+    if (browserTarget === "align") {
+      setAlignMountRoot(cleanPath);
+      setAlignResult(null);
+      setAlignError(null);
+    } else {
+      setDraft((prev) => ({
+        ...prev,
+        openlistPath: cleanPath,
+        localSubpath: prev.localSubpath || fallbackLeaf,
+      }));
+    }
+    closeDirectoryBrowser();
+  };
+
+  const handleRunAutoAlign = async (apply: boolean) => {
+    if (!alignStorageId) {
+      setAlignError("请先选择一块已在巡影中绑定的网盘。");
+      return;
+    }
+    const cleanRoot = normalizeOpenlistPath(alignMountRoot || "/");
+    if (apply) setAlignApplying(true);
+    else setAlignProbing(true);
+    setAlignError(null);
+    setMappingNotice(null);
+    try {
+      const result = await autoAlignStrmMappings({
+        connectedStorageId: alignStorageId,
+        openlistMountRoot: cleanRoot,
+        apply,
+        copySubtitles: alignCopySubtitles,
+        uploadScrapedToCloud: alignUploadToCloud,
+        ...(alignEmbyBasePrefix.trim() ? { embyBasePrefix: alignEmbyBasePrefix.trim() } : {}),
+      });
+      setAlignResult(result);
+      if (apply) {
+        const matchedTotal = result.createdCount + result.updatedCount;
+        setMappingNotice(
+          matchedTotal > 0
+            ? `一键对齐完成：已自动新增 ${result.createdCount} 条、更新 ${result.updatedCount} 条目录映射。`
+            : "当前没有可自动应用的命中目录，请检查 OpenList 挂载位置或手动新增映射。",
+        );
+        await onMappingsMutated();
+      }
+    } catch (cause) {
+      setAlignError(
+        getErrorMessage(
+          cause,
+          apply
+            ? "批量应用映射失败，请检查 OpenList 连接与目录设置。"
+            : "自动探测对齐失败，请先保存并测试 OpenList 连接。",
+        ),
+      );
+    } finally {
+      setAlignProbing(false);
+      setAlignApplying(false);
+    }
   };
 
   const handleTestConnection = async () => {
@@ -314,7 +416,7 @@ export function LibraryStrmMappings({
       return;
     }
     if (trimmedPrefix && !/^https?:\/\//i.test(trimmedPrefix)) {
-      setConnError("播放器直链前缀必须以 http:// 或 https:// 开头。");
+      setConnError("OpenList 访问域名必须以 http:// 或 https:// 开头。");
       return;
     }
     setSavingConn(true);
@@ -519,16 +621,16 @@ export function LibraryStrmMappings({
           </label>
 
           <label className={styles.field}>
-            <span className={styles.fieldLabel}>播放器直链前缀（可选）</span>
+            <span className={styles.fieldLabel}>OpenList 访问域名（可选）</span>
             <input
               type="url"
               className={`${styles.input} ${styles.inputMono}`}
               value={playUrlPrefix}
               onChange={(event) => setPlayUrlPrefix(event.target.value)}
-              placeholder="留空则默认使用 OpenList 地址"
+              placeholder="https://openlist.example.com"
             />
             <span className={styles.fieldHint}>
-              如果 Emby / 爆米花和巡影访问 OpenList 用的域名或内网 IP 不同，可在这里单独填播放端可访问的地址。
+              可选，直接填写你的 OpenList 域名即可（如 https://openlist.xxx.com）；留空则默认沿用左侧的 OpenList 服务地址。
             </span>
           </label>
 
@@ -674,10 +776,38 @@ export function LibraryStrmMappings({
             <h3 id="strm-mappings-heading">多网盘聚合目录映射（{mappings.length}）</h3>
             <p>
               把 115、夸克、光鸭、123 等多个网盘里的影视目录都映射到同一个本地 STRM 根目录（当前根目录：
-              <code className={styles.pathCode}>{strmRoot}</code>），Emby 只需添加这一个目录就能汇总全部网盘片库。
+              <code className={styles.pathCode}>{strmRoot}</code>{" "}
+              <Link
+                href="/settings?tab=services#strm-root"
+                className="secondary-button"
+                data-testid="link-strm-root-settings-inline"
+                style={{ padding: "2px 9px", minHeight: 24, fontSize: 11.5, marginLeft: 4 }}
+              >
+                <FolderCog size={12} aria-hidden />
+                去设置修改目录
+              </Link>
+              ），Emby 只需添加这一个目录就能汇总全部网盘片库。
             </p>
           </div>
           <div className={styles.headerActions}>
+            <button
+              type="button"
+              className="secondary-button"
+              data-testid="btn-strm-auto-align-open"
+              onClick={() => {
+                setAlignOpen((prev) => !prev);
+                setAlignError(null);
+              }}
+              disabled={storages.length === 0}
+              title={
+                storages.length === 0
+                  ? "请先在设置中绑定网盘后再使用智能对齐"
+                  : "自动探测该网盘在 OpenList 中的真实目录并一键生成全部映射"
+              }
+            >
+              <Wand2 size={14} />
+              {alignOpen ? "收起智能对齐" : "一键智能对齐网盘目录"}
+            </button>
             <button
               type="button"
               className={`primary-button ${styles.compactButton}`}
@@ -689,6 +819,241 @@ export function LibraryStrmMappings({
             </button>
           </div>
         </div>
+
+        {alignOpen && (
+          <div className={styles.editorBox} data-testid="strm-auto-align-panel">
+            <div className={styles.sectionHeader}>
+              <div>
+                <h3>一键智能对齐网盘目录</h3>
+                <p>
+                  无论你在 OpenList 里挂了整块网盘（如 <code>/光鸭</code>）还是单独子目录，巡影都能自动对齐电影、剧集、动漫目录，并实测生成真实 .strm 播放网址预览，彻底杜绝 404。
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ghost-button"
+                aria-label="关闭智能对齐面板"
+                onClick={() => setAlignOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className={styles.formGrid}>
+              <label className={styles.field}>
+                <span className={styles.fieldLabel}>第 1 步：选择巡影已绑定网盘</span>
+                <select
+                  className={styles.select}
+                  data-testid="select-strm-align-storage"
+                  value={alignStorageId}
+                  onChange={(event) => {
+                    setAlignStorageId(event.target.value);
+                    setAlignResult(null);
+                    setAlignError(null);
+                  }}
+                >
+                  {storages.map((item) => (
+                    <option key={item.id} value={item.id}>
+                      {item.label}（{STORAGE_PROVIDER_LABELS[item.provider]}
+                      {item.status === "frozen" ? " · 已冻结" : ""}）
+                    </option>
+                  ))}
+                </select>
+                <span className={styles.fieldHint}>
+                  巡影会自动读取该网盘的默认电影、剧集、动漫库以及你在库管理中配置的目录。
+                </span>
+              </label>
+
+              <div className={styles.field}>
+                <span className={styles.fieldLabel}>第 2 步：选择该网盘在 OpenList 的挂载目录</span>
+                <div className={styles.inputRow}>
+                  <input
+                    type="text"
+                    className={`${styles.input} ${styles.inputMono}`}
+                    data-testid="input-strm-align-root"
+                    value={alignMountRoot}
+                    onChange={(event) => {
+                      setAlignMountRoot(event.target.value);
+                      setAlignResult(null);
+                    }}
+                    placeholder="例如 /光鸭 或 /夸克"
+                  />
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    data-testid="btn-strm-align-browse"
+                    onClick={() => openDirectoryBrowser("align")}
+                  >
+                    <FolderOpen size={14} />
+                    浏览 OpenList
+                  </button>
+                </div>
+                <span className={styles.fieldHint}>
+                  直接点「浏览 OpenList」选中这块盘对应的挂载文件夹即可（支持整盘挂载或子目录挂载）。
+                </span>
+              </div>
+
+              <label className={styles.field}>
+                <span className={styles.fieldLabel}>Emby 根路径前缀（可选）</span>
+                <input
+                  type="text"
+                  className={`${styles.input} ${styles.inputMono}`}
+                  value={alignEmbyBasePrefix}
+                  onChange={(event) => setAlignEmbyBasePrefix(event.target.value)}
+                  placeholder="例如 /media/strm（将自动拼接各子目录）"
+                />
+                <span className={styles.fieldHint}>
+                  填写后会自动为每条映射补全对应 Emby 路径前缀，方便新片入库精准刷新。
+                </span>
+              </label>
+
+              <div className={styles.field}>
+                <span className={styles.fieldLabel}>附加选项</span>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 12, paddingTop: 4 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={alignCopySubtitles}
+                      onChange={(event) => setAlignCopySubtitles(event.target.checked)}
+                    />
+                    自动同步外挂字幕
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                    <input
+                      type="checkbox"
+                      checked={alignUploadToCloud}
+                      onChange={(event) => setAlignUploadToCloud(event.target.checked)}
+                    />
+                    刮削元数据回传云端
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div className={styles.headerActions}>
+              <button
+                type="button"
+                className={`primary-button ${styles.compactButton}`}
+                data-testid="btn-strm-align-probe"
+                onClick={() => void handleRunAutoAlign(false)}
+                disabled={alignProbing || alignApplying || !alignStorageId}
+              >
+                {alignProbing ? <Loader2 size={14} className={styles.spin} /> : <Sparkles size={14} />}
+                {alignProbing ? "正在探测对齐…" : "第 3 步：自动探测对齐"}
+              </button>
+
+              {alignResult && alignResult.candidates.some((c) => Boolean(c.openlistPath)) && (
+                <button
+                  type="button"
+                  className={`primary-button ${styles.compactButton}`}
+                  data-testid="btn-strm-align-apply"
+                  onClick={() => void handleRunAutoAlign(true)}
+                  disabled={alignApplying || alignProbing}
+                >
+                  {alignApplying ? <Loader2 size={14} className={styles.spin} /> : <Save size={14} />}
+                  {alignApplying ? "正在批量应用…" : "一键应用全部映射"}
+                </button>
+              )}
+            </div>
+
+            {alignError && (
+              <div className={styles.noticeError} role="alert">
+                <AlertTriangle size={16} />
+                <span>{alignError}</span>
+              </div>
+            )}
+
+            {alignResult && (
+              <div className={styles.cardList} data-testid="strm-align-candidates">
+                {alignResult.candidates.length === 0 ? (
+                  <div className={styles.noticeWarn}>
+                    <AlertTriangle size={15} />
+                    <span>
+                      当前网盘在巡影里还没有初始化任何媒体目录，请先在「设置 → 网盘」或「库管理」完成目录初始化后再试。
+                    </span>
+                  </div>
+                ) : (
+                  alignResult.candidates.map((cand) => (
+                    <article
+                      key={`${cand.remoteRootId}-${cand.remoteRootPath}`}
+                      className={styles.mappingCard}
+                      data-testid={`strm-align-item-${cand.remoteRootId}`}
+                    >
+                      <div className={styles.mappingTop}>
+                        <div className={styles.mappingTags}>
+                          <span
+                            className={`${styles.tag} ${
+                              cand.openlistPath ? styles.tagAccent : styles.tagWarn
+                            }`}
+                          >
+                            {MATCH_STRATEGY_LABELS[cand.matchStrategy]}
+                          </span>
+                          <span className={styles.tag}>{MEDIA_KIND_LABELS[cand.mediaKind]}</span>
+                          {cand.verifiedReachable && (
+                            <span
+                              className={`${styles.tag} ${styles.tagAccent}`}
+                              data-testid="strm-align-reachable-badge"
+                            >
+                              <CheckCircle2 size={12} />
+                              实测路径可达
+                            </span>
+                          )}
+                          {cand.existingMappingId && (
+                            <span className={`${styles.tag} ${styles.tagInfo}`}>将更新已有映射</span>
+                          )}
+                          {cand.appliedAction === "created" && (
+                            <span className={`${styles.tag} ${styles.tagAccent}`}>已自动创建</span>
+                          )}
+                          {cand.appliedAction === "updated" && (
+                            <span className={`${styles.tag} ${styles.tagInfo}`}>已自动更新</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className={styles.mappingFlow}>
+                        <span>
+                          巡影目录：<code className={styles.pathCode}>{cand.remoteRootPath}</code>
+                        </span>
+                        <ArrowRight size={14} className={styles.iconIdle} aria-hidden />
+                        <span>
+                          OpenList：
+                          <code className={styles.pathCode}>
+                            {cand.openlistPath ?? "未找到对应目录"}
+                          </code>
+                        </span>
+                        {cand.openlistPath && (
+                          <>
+                            <ArrowRight size={14} className={styles.iconIdle} aria-hidden />
+                            <span>
+                              本地目录：
+                              <code className={styles.pathCode}>
+                                {joinLocalPreview(strmRoot, cand.localSubpath)}
+                              </code>
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      {cand.sampleStrmUrl && (
+                        <div className={styles.mappingMeta}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <Link2 size={13} aria-hidden />
+                            <strong>真实 .strm 播放网址预览：</strong>
+                            <code className={styles.pathCode} data-testid="strm-align-sample-url">
+                              {cand.sampleStrmUrl}
+                            </code>
+                          </span>
+                        </div>
+                      )}
+
+                      <div className={styles.fieldHint}>{cand.note}</div>
+                    </article>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {mappingNotice && (
           <div className={styles.noticeOk} role="status">
@@ -787,7 +1152,7 @@ export function LibraryStrmMappings({
                     type="button"
                     className="secondary-button"
                     data-testid="btn-strm-browse-openlist"
-                    onClick={openDirectoryBrowser}
+                    onClick={() => openDirectoryBrowser("mapping")}
                   >
                     <FolderOpen size={14} />
                     浏览目录
@@ -1150,14 +1515,7 @@ export function LibraryStrmMappings({
                         <button
                           type="button"
                           className="secondary-button"
-                          onClick={() => {
-                            setDraft((prev) => ({
-                              ...prev,
-                              openlistPath: normalizeOpenlistPath(item.path),
-                              localSubpath: prev.localSubpath || item.name,
-                            }));
-                            closeDirectoryBrowser();
-                          }}
+                          onClick={() => applyBrowserSelection(item.path, item.name)}
                         >
                           选中此目录
                         </button>
@@ -1189,12 +1547,7 @@ export function LibraryStrmMappings({
                   className={`primary-button ${styles.compactButton}`}
                   onClick={() => {
                     const lastName = breadcrumbSegments[breadcrumbSegments.length - 1]?.name ?? "";
-                    setDraft((prev) => ({
-                      ...prev,
-                      openlistPath: normalizeOpenlistPath(browsePath),
-                      localSubpath: prev.localSubpath || lastName,
-                    }));
-                    closeDirectoryBrowser();
+                    applyBrowserSelection(browsePath, lastName);
                   }}
                 >
                   选择当前目录

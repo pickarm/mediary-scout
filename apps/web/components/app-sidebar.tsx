@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { Activity, Aperture, Bell, Bot, Library, Server, Settings } from "lucide-react";
+import { Activity, Aperture, Bell, Bot, Library, Server, Settings, Wrench } from "lucide-react";
 import { resolveIsDesktop } from "../lib/workflow-runtime";
 import { globalNavHref } from "@media-track/workflow";
 import { SearchNavLink } from "./search-memory";
@@ -42,6 +42,7 @@ export function AppSidebar({
     | "search"
     | "library"
     | "library-manage"
+    | "library-tools"
     | "assistant"
     | "notifications"
     | "activity"
@@ -118,6 +119,15 @@ export function AppSidebar({
             >
               <Library size={16} aria-hidden />
               库管理
+            </Link>
+          </li>
+          <li>
+            <Link
+              className={`nav-item ${active === "library-tools" ? "is-active" : ""}`}
+              href="/library/tools"
+            >
+              <Wrench size={16} aria-hidden />
+              片库工具
             </Link>
           </li>
           <li>
