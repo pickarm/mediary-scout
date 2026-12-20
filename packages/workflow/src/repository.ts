@@ -938,7 +938,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       id: `msg_${globalThis.crypto.randomUUID()}`,
       accountId: input.accountId, drive: input.drive, titleKey: input.titleKey,
       body: input.body, episodeTags: [...input.episodeTags],
-      status: "pending", urgent: busy, runId: null, reply: null,
+      status: "pending", urgent: busy, deleteOldOnSuccess: input.deleteOldOnSuccess === true, runId: null, reply: null,
       createdAt: input.now, updatedAt: input.now, processedAt: null,
     };
     this.userMessages.set(row.id, row);

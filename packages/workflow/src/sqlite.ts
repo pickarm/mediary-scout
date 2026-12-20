@@ -212,6 +212,7 @@ export const SQLITE_SCHEMA = `
     episode_tags text NOT NULL DEFAULT '[]',
     status text NOT NULL,
     urgent integer NOT NULL DEFAULT 0,
+    delete_old_on_success integer NOT NULL DEFAULT 0,
     run_id text,
     reply text,
     created_at text NOT NULL,
@@ -338,6 +339,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SQLITE_SCHEMA);
+    const userMessageColumns = this.db.prepare("PRAGMA table_info(user_messages)").all() as Array<{ name: string }>;
+    if (!userMessageColumns.some((col) => col.name === "delete_old_on_success")) {
+      this.db.exec("ALTER TABLE user_messages ADD COLUMN delete_old_on_success integer NOT NULL DEFAULT 0");
+    }
   }
 
   close(): void {
@@ -2032,12 +2037,22 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     // claim can land between that read and the write.
     this.db
       .prepare(
-        "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, run_id, reply, created_at, updated_at, processed_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = ? AND drive = ? AND title_key = ? AND status = 'processing'), NULL, NULL, ?, ?, NULL)",
+        "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, delete_old_on_success, run_id, reply, created_at, updated_at, processed_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = ? AND drive = ? AND title_key = ? AND status = 'processing'), ?, NULL, NULL, ?, ?, NULL)",
       )
       .run(
-        id, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags),
-        input.accountId, input.drive, input.titleKey, input.now, input.now,
+        id,
+        input.accountId,
+        input.drive,
+        input.titleKey,
+        input.body,
+        JSON.stringify(input.episodeTags),
+        input.accountId,
+        input.drive,
+        input.titleKey,
+        input.deleteOldOnSuccess === true ? 1 : 0,
+        input.now,
+        input.now,
       );
     return userMessageFromRow(this.db.prepare("SELECT * FROM user_messages WHERE id = ?").get(id) as UserMessageRow);
   }

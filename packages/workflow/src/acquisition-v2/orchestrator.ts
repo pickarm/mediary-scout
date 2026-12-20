@@ -155,6 +155,10 @@ export interface RunAcquisitionV2Request {
     /** Episodes the user named or that are still pending (movie: ["MOVIE"]). Added to the need. */
     requestedEpisodes: string[];
     prompt: UserRequestPromptInput;
+    /** When true, also capture `replacement.oldFileEntries` and per-result `newFileIds`
+     *  so replace-request can safely auto-delete confirmed-bad old copies post-run.
+     *  Defaults to false to keep existing callers' replacement shape unchanged. */
+    collectFileIdentities?: boolean;
     /** Episode → link key of the copy an earlier replace run put in place (the
      *  episode_sources rows). A rejection of that episode carries the link, so the same
      *  resource is refused under any name: in the store, and for the rest of this run
@@ -212,6 +216,9 @@ export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
       sizeBytes?: number;
       driveId?: string;
       driveLabel?: string;
+      /** Landed replacement file ids verified by the sandbox (populated when
+       *  `userRequest.collectFileIdentities` is true). */
+      newFileIds?: string[];
       note: string;
     }>;
     /** The copies this run rejected that were not on the list yet (by episode, name and size) —
@@ -221,6 +228,15 @@ export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
     rejected: Array<{ episode: string; label: string; sizeBytes: number | null; linkKey: string | null; reason: string }>;
     /** Paths (relative to the library dir) of the rejected files, still in place. */
     oldFiles: string[];
+    /** Exact rejected old-file identities captured when `userRequest.collectFileIdentities`
+     *  is true, used by replace-request for safe post-replacement cleanup. */
+    oldFileEntries?: Array<{
+      episode: string;
+      fileId: string;
+      path: string;
+      storageId?: string;
+      directoryId?: string;
+    }>;
     /** Whether the agent identified an episode in this run (a successful
      *  rejectCurrentSource, a no-file declaration included). False with a TV message
      *  without tags = no episode came out of its words (see UserMessageReply.unidentified). */
@@ -335,6 +351,11 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const replaceRejected: NonNullable<RunAcquisitionV2Result["replacement"]>["rejected"] = [];
   const newlyRejected: NonNullable<RunAcquisitionV2Result["replacement"]>["rejected"] = [];
   const oldFiles = new Set<string>();
+  const collectFileIdentities = userRequest?.collectFileIdentities === true;
+  const oldFileEntries = new Map<
+    string,
+    { episode: string; fileId: string; path: string; storageId?: string; directoryId?: string }
+  >();
   let rejectedPersistFailed = false;
   // Concurrent callers share one in-flight read (the sandbox re-checks every cached
   // candidate at once after a rejection); nothing is cached past that read.
@@ -516,7 +537,43 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
                 note(r);
                 fresh.push(r);
               }
-              for (const i of items) oldFiles.add(i.path);
+              const touchedByDrive =
+                collectFileIdentities && storage instanceof MultiDriveStorageV2
+                  ? new Map(storage.touchedTargetDrives().map((d) => [d.storageId, d]))
+                  : undefined;
+              for (const i of items) {
+                oldFiles.add(i.path);
+                if (collectFileIdentities) {
+                  const driveId = storage instanceof MultiDriveStorageV2 ? storage.driveOfFile(i.fileId) : memoryDrive;
+                  let directoryId: string | undefined;
+                  if (storage instanceof MultiDriveStorageV2) {
+                    const touched = driveId ? touchedByDrive?.get(driveId) : undefined;
+                    if (touched) {
+                      if (request.target.kind === "movie") {
+                        directoryId = touched.directoryIds[0];
+                      } else {
+                        const seasonNum = parseSeasonNumberForOldFile(i.path, i.episode);
+                        if (seasonNum !== undefined) directoryId = touched.seasonDirectoryIds[seasonNum];
+                      }
+                    }
+                  } else if (request.target.kind === "movie") {
+                    directoryId = request.targetMovieDirectoryId;
+                  } else {
+                    const seasonNum = parseSeasonNumberForOldFile(i.path, i.episode);
+                    if (seasonNum !== undefined) directoryId = request.targetSeasonDirectoryIds?.[seasonNum];
+                  }
+                  const entryKey = `${i.episode}\u0000${i.fileId}`;
+                  if (!oldFileEntries.has(entryKey)) {
+                    oldFileEntries.set(entryKey, {
+                      episode: i.episode,
+                      fileId: i.fileId,
+                      path: i.path,
+                      ...(driveId ? { storageId: driveId } : {}),
+                      ...(directoryId ? { directoryId } : {}),
+                    });
+                  }
+                }
+              }
               if (fresh.length === 0) return;
               replaceRejected.push(...fresh);
               newlyRejected.push(...newCopies);
@@ -576,6 +633,9 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
                   ...(r.outcome === "replaced" && r.sizeBytes !== undefined ? { sizeBytes: r.sizeBytes } : {}),
                   ...(driveId ? { driveId } : {}),
                   ...(driveLabel ? { driveLabel } : {}),
+                  ...(collectFileIdentities && r.outcome === "replaced" && r.fileIds && r.fileIds.length > 0
+                    ? { newFileIds: [...r.fileIds] }
+                    : {}),
                 });
               }
             },
@@ -868,6 +928,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
             results: [...replaceResults.values()],
             rejected: newlyRejected,
             oldFiles: [...oldFiles],
+            ...(collectFileIdentities ? { oldFileEntries: [...oldFileEntries.values()] } : {}),
             identified: sandbox.identifiedThisRun(),
             ...(rejectedPersistFailed ? { rejectedPersistFailed: true } : {}),
           },
@@ -978,6 +1039,16 @@ export function buildAgentDecisions(input: {
 function stripKind<T extends { kind: unknown }>(target: T): Omit<T, "kind"> {
   const { kind: _kind, ...rest } = target;
   return rest;
+}
+
+/** Extract the season number from a rejected file's library-relative path first
+ *  (the physical `Season NN/...` dir where the file lives), falling back to the
+ *  episode token (`SxxEyy`). */
+export function parseSeasonNumberForOldFile(path: string, episode: string): number | undefined {
+  const fromPath = /^Season (\d+)\//i.exec(path);
+  if (fromPath) return Number(fromPath[1]);
+  const fromEpisode = /^S(\d{2,})E\d{2,}$/.exec(episode);
+  return fromEpisode ? Number(fromEpisode[1]) : undefined;
 }
 
 /** The judge sees only what identifies the work: title, aliases, kind, and the

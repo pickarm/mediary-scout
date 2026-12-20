@@ -1,13 +1,18 @@
 import type { LanguageModel } from "ai";
 import type { QueueClaimOptions, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { claimNextQueuedRun } from "./repository.js";
-import type { AuditEvent, EpisodeState, TrackedSeason } from "./domain.js";
+import type { AuditEvent, EpisodeState, TrackedSeason, TransferAttempt } from "./domain.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { JevJudge } from "./jev-judge.js";
-import type { RunAcquisitionV2Request, RunAcquisitionV2Result } from "./acquisition-v2/orchestrator.js";
+import {
+  parseSeasonNumberForOldFile,
+  type RunAcquisitionV2Request,
+  type RunAcquisitionV2Result,
+} from "./acquisition-v2/orchestrator.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
 import { resourceLinkKey } from "./acquisition-v2/resource-link.js";
+import { withStorageWriteTask } from "./library/guangya-write-coordinator.js";
 import {
   parseSizeFromTitle,
   userMessageDrive,
@@ -183,6 +188,10 @@ async function releaseAfterFailure(input: {
 
 type UserRequest = NonNullable<RunAcquisitionV2Request["userRequest"]>;
 
+/** Single-run safety cap on automatically deleting confirmed-bad old files after a
+ *  successful replacement, preventing runaway deletes on anomalous payloads. */
+export const MAX_AUTO_DELETE_OLD_FILES = 30;
+
 export async function runQueuedReplaceRequest(
   input: AccountWorkerContext & {
     repository: WorkflowRepository;
@@ -196,6 +205,8 @@ export async function runQueuedReplaceRequest(
     syncSeasonMetadata?: SeasonMetadataSync;
     now?: () => string;
     resolveAccountContext?: ResolveAccountWorkerContext;
+    /** Optional per-drive executor resolver used when auto-deleting replaced old copies. */
+    resolveDriveStorage?: (storageId: string) => StorageExecutor | undefined;
     onAuthErrorFreeze?: (storageId: string, reason: string) => Promise<void>;
     mayStartRun?: MayStartRun;
     /** The worker's drive filter and claim callback when queued runs go side by side. */
@@ -218,6 +229,10 @@ export async function runQueuedReplaceRequest(
   let pendingRows: Awaited<ReturnType<WorkflowRepository["listPendingReplacements"]>> = [];
   let sources: EpisodeSource[] = [];
   let replacement: RunAcquisitionV2Result["replacement"];
+  let touchedTargetDrives: RunAcquisitionV2Result["touchedTargetDrives"];
+  let transferAttempts: TransferAttempt[] = [];
+  let runDeps: Awaited<ReturnType<typeof resolveWorkerDeps>> | undefined;
+  let allowAutoDeleteEpisode: ((episode: string) => boolean) | undefined;
   let workflowStatus: WorkflowStatus;
   /** Set once the run succeeded: writes the lock run's terminal record (see HeldLockRun). */
   let finishLockRun: (() => Promise<void>) | undefined;
@@ -283,8 +298,10 @@ export async function runQueuedReplaceRequest(
     // rejected-list read fail-open (runner-v2 rejectedLookupOption).
     const rejected = await repository.listRejectedResources({ accountId: work.accountId, titleKey: work.titleKey });
     sources = await repository.listEpisodeSources(work);
+    allowAutoDeleteEpisode = buildAutoDeleteEpisodeFilter({ film: movie, messages, pendingRows, inScope });
     const userRequest: UserRequest = {
       requestedEpisodes,
+      ...(allowAutoDeleteEpisode ? { collectFileIdentities: true } : {}),
       prompt: {
         messages: messages.map((m) => ({ body: m.body, episodeTags: m.episodeTags.filter(inScope), createdAt: m.createdAt })),
         rejected: rejected.map((r) => ({ episode: r.episode, label: r.label, sizeBytes: r.sizeBytes, reason: r.reason })),
@@ -355,6 +372,7 @@ export async function runQueuedReplaceRequest(
       routineIfNothingReplaced: messages.length === 0,
     };
     const deps = await resolveWorkerDeps(input.resolveAccountContext, claimed.accountId, claimed.connectedStorageId, input);
+    runDeps = deps;
     resolvedLlmConfig = deps.llmConfig;
     const common = {
       resourceProvider: deps.resourceProvider,
@@ -380,6 +398,8 @@ export async function runQueuedReplaceRequest(
         holdLockOpen: true,
       });
       replacement = result.replacement;
+      touchedTargetDrives = result.touchedTargetDrives;
+      transferAttempts = result.transferAttempts;
       workflowStatus = result.status;
       finishLockRun = result.finishLockRun;
     } else {
@@ -396,6 +416,8 @@ export async function runQueuedReplaceRequest(
         holdLockOpen: true,
       });
       replacement = result.replacement;
+      touchedTargetDrives = result.touchedTargetDrives;
+      transferAttempts = result.transferAttempts;
       workflowStatus = result.status;
       finishLockRun = result.finishLockRun;
     }
@@ -490,6 +512,30 @@ export async function runQueuedReplaceRequest(
         return { status: "ran", workflowRunId: runId, workflowStatus };
       }
     }
+    let autoDeleteOutcome: AutoDeleteOldFilesOutcome | undefined;
+    if (allowAutoDeleteEpisode && replacement && runDeps) {
+      try {
+        autoDeleteOutcome = await autoDeleteReplacedOldFiles({
+          replacement,
+          transferAttempts,
+          workDrive: work.drive,
+          movie: film,
+          allowEpisode: allowAutoDeleteEpisode,
+          primaryStorage: runDeps.storage,
+          ...(runDeps.storageProvider === undefined ? {} : { primaryStorageProvider: runDeps.storageProvider }),
+          ...(runDeps.drives === undefined ? {} : { drives: runDeps.drives }),
+          ...(touchedTargetDrives === undefined ? {} : { touchedTargetDrives }),
+          ...(input.resolveDriveStorage === undefined ? {} : { resolveDriveStorage: input.resolveDriveStorage }),
+        });
+      } catch (error) {
+        console.error(`[user-message] run ${runId} auto-delete old files failed unexpectedly: ${String(error)}`);
+        autoDeleteOutcome = {
+          deletedOldFiles: [],
+          remainingOldFiles: replacement.oldFiles ?? [],
+          deleteOldErrors: [`自动清理旧版本发生异常：${formatDeleteError(error)}`],
+        };
+      }
+    }
     if (messages.length > 0) {
       const reply: UserMessageReply = {
         results: results.map((r): ReplacementResult => ({
@@ -501,7 +547,13 @@ export async function runQueuedReplaceRequest(
           ...(r.outcome === "replaced" && r.driveLabel !== undefined ? { driveLabel: r.driveLabel } : {}),
           note: r.note,
         })),
-        oldFiles: replacement?.oldFiles ?? [],
+        oldFiles: autoDeleteOutcome ? autoDeleteOutcome.remainingOldFiles : (replacement?.oldFiles ?? []),
+        ...(autoDeleteOutcome && autoDeleteOutcome.deletedOldFiles.length > 0
+          ? { deletedOldFiles: autoDeleteOutcome.deletedOldFiles }
+          : {}),
+        ...(autoDeleteOutcome && autoDeleteOutcome.deleteOldErrors.length > 0
+          ? { deleteOldErrors: autoDeleteOutcome.deleteOldErrors }
+          : {}),
         runId,
         ...(replacement?.rejectedPersistFailed ? { rejectedNotSaved: true } : {}),
         // No episode came out of a TV message without tags: none was worked out from its
@@ -660,4 +712,404 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
     ...(deps.titleResearch === undefined ? {} : { titleResearch: deps.titleResearch }),
     ...(deps.drives === undefined ? {} : { drives: deps.drives }),
   };
+}
+
+export interface AutoDeleteOldFilesOutcome {
+  deletedOldFiles: string[];
+  remainingOldFiles: string[];
+  deleteOldErrors: string[];
+}
+
+type DeleteCapableStorage = StorageExecutor & {
+  deleteFile?: (input: { directoryId: string; fileId: string }) => Promise<unknown>;
+};
+
+interface PhysicalOldFile {
+  physKey: string;
+  storageId?: string;
+  rawFileId: string;
+  directoryId?: string;
+  episodes: Set<string>;
+  paths: string[];
+  originalFileIds: string[];
+}
+
+/** Build an episode-level authorization predicate for automatic old-file cleanup.
+ *  Returns `undefined` when no claimed message opted into `deleteOldOnSuccess`.
+ *  For TV runs with mixed messages / historical pending rows:
+ *  - Episodes tagged by a `deleteOldOnSuccess: true` message are explicitly authorized.
+ *  - Episodes tagged only by `deleteOldOnSuccess !== true` messages, or older
+ *    `pendingRows` not explicitly opted in, are never auto-deleted.
+ *  - Untagged `deleteOldOnSuccess: true` messages authorize newly identified episodes
+ *    that are neither excluded by non-autodel messages nor pre-existing pending rows. */
+function buildAutoDeleteEpisodeFilter(input: {
+  film: boolean;
+  messages: readonly UserMessage[];
+  pendingRows: readonly { episode: string }[];
+  inScope: (episode: string) => boolean;
+}): ((episode: string) => boolean) | undefined {
+  if (!input.messages.some((m) => m.deleteOldOnSuccess === true)) return undefined;
+  if (input.film) return (episode) => episode === "MOVIE";
+
+  const trueTagged = new Set<string>();
+  const falseTagged = new Set<string>();
+  let hasUntaggedTrue = false;
+  for (const m of input.messages) {
+    const tags = m.episodeTags.filter(input.inScope);
+    if (m.deleteOldOnSuccess === true) {
+      if (tags.length > 0) {
+        for (const tag of tags) trueTagged.add(tag);
+      } else {
+        hasUntaggedTrue = true;
+      }
+    } else {
+      for (const tag of tags) falseTagged.add(tag);
+    }
+  }
+  const priorPending = new Set(input.pendingRows.map((p) => p.episode).filter(input.inScope));
+  return (episode: string) => {
+    if (trueTagged.has(episode)) return true;
+    if (!hasUntaggedTrue) return false;
+    if (falseTagged.has(episode) || priorPending.has(episode)) return false;
+    return true;
+  };
+}
+
+/** Deterministic post-replacement cleanup of confirmed-bad old copies.
+ *  Safety invariants (fail-closed, never throws):
+ *  1. Only deletes exact fileIds rejected via `rejectCurrentSource` (`oldFileEntries`).
+ *  2. Only deletes a physical file when EVERY episode associated with it reached
+ *     `outcome === "replaced"` AND is authorized by `allowEpisode`.
+ *  3. Never deletes any fileId colliding with newly landed replacement files (`newFileIds`)
+ *     or files materialized during this run (`transferAttempts`).
+ *  4. Enforces `MAX_AUTO_DELETE_OLD_FILES` per run.
+ *  5. Never fails or reverts replacement bookkeeping when a drive delete errors or is unsupported. */
+export async function autoDeleteReplacedOldFiles(input: {
+  replacement: NonNullable<RunAcquisitionV2Result["replacement"]>;
+  transferAttempts?: readonly TransferAttempt[];
+  workDrive: string;
+  movie: boolean;
+  allowEpisode?: (episode: string) => boolean;
+  primaryStorage: StorageExecutor;
+  primaryStorageProvider?: string;
+  drives?: readonly AcquisitionDriveContext[];
+  touchedTargetDrives?: RunAcquisitionV2Result["touchedTargetDrives"];
+  resolveDriveStorage?: (storageId: string) => StorageExecutor | undefined;
+  maxDeletes?: number;
+}): Promise<AutoDeleteOldFilesOutcome> {
+  const oldFiles = input.replacement.oldFiles ?? [];
+  const entries = input.replacement.oldFileEntries ?? [];
+  const replacedResults = (input.replacement.results ?? []).filter((r) => r.outcome === "replaced");
+  const replacedEpisodes = new Set(replacedResults.map((r) => r.episode));
+  const allowEpisode = input.allowEpisode ?? (() => true);
+  if (replacedEpisodes.size === 0 || entries.length === 0) {
+    return { deletedOldFiles: [], remainingOldFiles: [...oldFiles], deleteOldErrors: [] };
+  }
+
+  const touchedById = new Map((input.touchedTargetDrives ?? []).map((d) => [d.storageId, d]));
+  const drivesById = new Map((input.drives ?? []).map((d) => [d.storageId, d]));
+  const hasMultiDrives = touchedById.size > 0 || drivesById.size > 0;
+
+  const parseScoped = (fileId: string, hintStorageId?: string): { storageId?: string; rawFileId: string } => {
+    const sep = fileId.indexOf("::");
+    if (sep > 0) {
+      const prefix = fileId.slice(0, sep);
+      const rawFileId = fileId.slice(sep + 2);
+      if (hintStorageId) {
+        return prefix === hintStorageId
+          ? { storageId: hintStorageId, rawFileId }
+          : { storageId: hintStorageId, rawFileId: fileId };
+      }
+      // Preserve any explicit `::` prefix (including an unknown/removed drive id) so
+      // executor routing stays strictly fail-closed instead of falling back to another drive.
+      return { storageId: prefix, rawFileId };
+    }
+    return { ...(hintStorageId ? { storageId: hintStorageId } : {}), rawFileId: fileId };
+  };
+
+  // Strict protection set for all newly landed replacement files and materialized files.
+  const exactProtected = new Set<string>();
+  const scopedProtected = new Set<string>();
+  const unscopedProtectedRaw = new Set<string>();
+  const allProtectedRaw = new Set<string>();
+  const protectNewId = (fileId: string, hintDriveId?: string): void => {
+    if (!fileId) return;
+    exactProtected.add(fileId);
+    const parsed = parseScoped(fileId, hintDriveId);
+    allProtectedRaw.add(parsed.rawFileId);
+    if (parsed.storageId) {
+      scopedProtected.add(`${parsed.storageId}::${parsed.rawFileId}`);
+    } else {
+      unscopedProtectedRaw.add(parsed.rawFileId);
+    }
+  };
+  for (const r of replacedResults) {
+    for (const fid of r.newFileIds ?? []) protectNewId(fid, r.driveId);
+  }
+  for (const attempt of input.transferAttempts ?? []) {
+    for (const fid of attempt.materializedFileIds) protectNewId(fid);
+  }
+  const isProtectedNewFile = (fileId: string, storageId: string | undefined, rawFileId: string): boolean => {
+    if (exactProtected.has(fileId)) return true;
+    if (unscopedProtectedRaw.has(rawFileId)) return true;
+    if (storageId !== undefined) {
+      if (scopedProtected.has(`${storageId}::${rawFileId}`)) return true;
+    } else if (allProtectedRaw.has(rawFileId)) {
+      return true;
+    }
+    return false;
+  };
+
+  // Group rejected entries by physical file `(storageId, rawFileId)`.
+  const physFiles = new Map<string, PhysicalOldFile>();
+  for (const entry of entries) {
+    const parsed = parseScoped(entry.fileId, entry.storageId);
+    const physKey = `${parsed.storageId ?? ""}\u0000${parsed.rawFileId}`;
+    let phys = physFiles.get(physKey);
+    if (!phys) {
+      phys = {
+        physKey,
+        ...(parsed.storageId ? { storageId: parsed.storageId } : {}),
+        rawFileId: parsed.rawFileId,
+        ...(entry.directoryId ? { directoryId: entry.directoryId } : {}),
+        episodes: new Set<string>(),
+        paths: [],
+        originalFileIds: [],
+      };
+      physFiles.set(physKey, phys);
+    }
+    phys.episodes.add(entry.episode);
+    if (!phys.paths.includes(entry.path)) phys.paths.push(entry.path);
+    if (!phys.originalFileIds.includes(entry.fileId)) phys.originalFileIds.push(entry.fileId);
+    if (!phys.directoryId && entry.directoryId) phys.directoryId = entry.directoryId;
+  }
+
+  const deleteOldErrors: string[] = [];
+  const eligible: PhysicalOldFile[] = [];
+  for (const phys of physFiles.values()) {
+    // Only delete when EVERY episode referencing this old file succeeded AND was authorized.
+    const allReplacedAndAllowed =
+      phys.episodes.size > 0 && [...phys.episodes].every((ep) => replacedEpisodes.has(ep) && allowEpisode(ep));
+    if (!allReplacedAndAllowed) continue;
+    const collidesWithNew = phys.originalFileIds.some((fid) => isProtectedNewFile(fid, phys.storageId, phys.rawFileId));
+    if (collidesWithNew) {
+      deleteOldErrors.push(`已跳过受保护的新落盘文件：${phys.paths.join("、")}`);
+      continue;
+    }
+    eligible.push(phys);
+  }
+
+  const maxDeletes = Math.max(0, input.maxDeletes ?? MAX_AUTO_DELETE_OLD_FILES);
+  const toDelete = eligible.slice(0, maxDeletes);
+  const overflowCount = eligible.length - toDelete.length;
+  if (overflowCount > 0) {
+    deleteOldErrors.push(`触发单轮自动删旧上限（最多 ${maxDeletes} 个文件），剩余 ${overflowCount} 个旧文件未自动删除`);
+  }
+
+  const resolveExecutor = (storageId: string | undefined): { executor?: StorageExecutor; error?: string } => {
+    const safeCustomResolve = (sid: string): { executor?: StorageExecutor; error?: string } => {
+      if (!input.resolveDriveStorage) return {};
+      try {
+        const resolved = input.resolveDriveStorage(sid);
+        return resolved ? { executor: resolved } : {};
+      } catch (error) {
+        return { error: formatDeleteError(error) };
+      }
+    };
+    if (storageId) {
+      const custom = safeCustomResolve(storageId);
+      if (custom.executor || custom.error) return custom;
+      const fromTouched = touchedById.get(storageId)?.executor;
+      if (fromTouched) return { executor: fromTouched };
+      const fromDrives = drivesById.get(storageId)?.storage;
+      if (fromDrives) return { executor: fromDrives };
+      if (
+        !hasMultiDrives &&
+        ((input.workDrive !== "" && storageId === input.workDrive) ||
+          (input.primaryStorageProvider !== undefined && storageId === input.primaryStorageProvider))
+      ) {
+        if (input.workDrive && input.workDrive !== storageId) {
+          const byWorkDrive = safeCustomResolve(input.workDrive);
+          if (byWorkDrive.executor || byWorkDrive.error) return byWorkDrive;
+        }
+        return { executor: input.primaryStorage };
+      }
+      return {};
+    }
+    if (!hasMultiDrives) {
+      if (input.workDrive) {
+        const byWorkDrive = safeCustomResolve(input.workDrive);
+        if (byWorkDrive.executor || byWorkDrive.error) return byWorkDrive;
+      }
+      return { executor: input.primaryStorage };
+    }
+    if (touchedById.size === 1) {
+      return { executor: [...touchedById.values()][0]!.executor };
+    }
+    return {};
+  };
+
+  const resolveDirectoryId = (phys: PhysicalOldFile): string | undefined => {
+    if (phys.directoryId) return phys.directoryId;
+    const touched =
+      phys.storageId !== undefined
+        ? touchedById.get(phys.storageId)
+        : touchedById.size === 1
+          ? [...touchedById.values()][0]
+          : undefined;
+    if (!touched) return undefined;
+    if (input.movie) return touched.directoryIds[0];
+    for (const p of phys.paths) {
+      const sn = parseSeasonNumberForOldFile(p, "");
+      if (sn !== undefined && touched.seasonDirectoryIds[sn]) {
+        return touched.seasonDirectoryIds[sn];
+      }
+    }
+    for (const ep of phys.episodes) {
+      const sn = parseSeasonNumberForOldFile("", ep);
+      if (sn !== undefined && touched.seasonDirectoryIds[sn]) {
+        return touched.seasonDirectoryIds[sn];
+      }
+    }
+    return undefined;
+  };
+
+  // Batch eligible deletions by `(executor instance, directoryId)` to minimize cloud API calls.
+  const executorIds = new Map<StorageExecutor, number>();
+  const batches = new Map<string, { executor: StorageExecutor; directoryId: string; items: PhysicalOldFile[] }>();
+  for (const phys of toDelete) {
+    const resolved = resolveExecutor(phys.storageId);
+    if (resolved.error) {
+      deleteOldErrors.push(`解析旧文件所属网盘失败（${phys.paths.join("、")}）：${resolved.error}`);
+      continue;
+    }
+    const executor = resolved.executor;
+    if (!executor) {
+      deleteOldErrors.push(`无法定位旧文件所属网盘执行器，已保留：${phys.paths.join("、")}`);
+      continue;
+    }
+    const cap = executor as DeleteCapableStorage;
+    if (typeof cap.deleteFiles !== "function" && typeof cap.deleteFile !== "function") {
+      deleteOldErrors.push(`网盘执行器不支持删除接口，已保留：${phys.paths.join("、")}`);
+      continue;
+    }
+    const directoryId = resolveDirectoryId(phys);
+    if (!directoryId) {
+      deleteOldErrors.push(`无法确定旧文件所在目录，已保留：${phys.paths.join("、")}`);
+      continue;
+    }
+    let execIdx = executorIds.get(executor);
+    if (execIdx === undefined) {
+      execIdx = executorIds.size;
+      executorIds.set(executor, execIdx);
+    }
+    const batchKey = `${execIdx}\u0000${directoryId}`;
+    let batch = batches.get(batchKey);
+    if (!batch) {
+      batch = { executor, directoryId, items: [] };
+      batches.set(batchKey, batch);
+    }
+    batch.items.push(phys);
+  }
+
+  const deletedPhysKeys = new Set<string>();
+  for (const batch of batches.values()) {
+    const { executor, directoryId, items } = batch;
+    const cap = executor as DeleteCapableStorage;
+    const recordDeleted = (item: PhysicalOldFile, deletedSet: ReadonlySet<string>): void => {
+      if (deletedSet.has(item.rawFileId) || item.originalFileIds.some((id) => deletedSet.has(id))) {
+        deletedPhysKeys.add(item.physKey);
+      } else {
+        deleteOldErrors.push(`网盘未确认删除旧文件，已保留：${item.paths.join("、")}`);
+      }
+    };
+
+    try {
+      await withStorageWriteTask([executor], async () => {
+        const executeBatch = async () => {
+          if (typeof cap.deleteFiles === "function") {
+            try {
+              const res = await executor.deleteFiles({ directoryId, fileIds: items.map((item) => item.rawFileId) });
+              const deletedSet = new Set(Array.isArray(res?.deleted) ? res.deleted : []);
+              for (const item of items) recordDeleted(item, deletedSet);
+            } catch (batchError) {
+              if (items.length === 1) {
+                deleteOldErrors.push(`删除旧文件失败（${items[0]!.paths.join("、")}）：${formatDeleteError(batchError)}`);
+              } else {
+                // One already-missing file can make assertFilesBelongToDirectory reject the whole
+                // batch; retry one-by-one so remaining confirmed-bad files still get cleaned up.
+                for (const item of items) {
+                  try {
+                    const res = await executor.deleteFiles({ directoryId, fileIds: [item.rawFileId] });
+                    const deletedSet = new Set(Array.isArray(res?.deleted) ? res.deleted : []);
+                    recordDeleted(item, deletedSet);
+                  } catch (itemError) {
+                    deleteOldErrors.push(`删除旧文件失败（${item.paths.join("、")}）：${formatDeleteError(itemError)}`);
+                  }
+                }
+              }
+            }
+          } else if (typeof cap.deleteFile === "function") {
+            const deleteFile = cap.deleteFile;
+            for (const item of items) {
+              try {
+                const outcome = await deleteFile.call(executor, { directoryId, fileId: item.rawFileId });
+                if (isDeleteFileConfirmed(outcome, item)) {
+                  deletedPhysKeys.add(item.physKey);
+                } else {
+                  deleteOldErrors.push(`网盘未确认删除旧文件，已保留：${item.paths.join("、")}`);
+                }
+              } catch (itemError) {
+                deleteOldErrors.push(`删除旧文件失败（${item.paths.join("、")}）：${formatDeleteError(itemError)}`);
+              }
+            }
+          }
+        };
+        if (executor.withCleanupBudget) {
+          await executor.withCleanupBudget(executeBatch);
+        } else {
+          await executeBatch();
+        }
+      });
+    } catch (lockError) {
+      deleteOldErrors.push(
+        `获取网盘写锁或清理预算失败（${items.flatMap((i) => i.paths).join("、")}）：${formatDeleteError(lockError)}`,
+      );
+    }
+  }
+
+  const deletedOldFiles = new Set<string>();
+  const undeletedEntryPaths = new Set<string>();
+  const allEntryPaths = new Set<string>();
+  for (const phys of physFiles.values()) {
+    for (const p of phys.paths) allEntryPaths.add(p);
+    if (deletedPhysKeys.has(phys.physKey)) {
+      for (const p of phys.paths) deletedOldFiles.add(p);
+    } else {
+      for (const p of phys.paths) undeletedEntryPaths.add(p);
+    }
+  }
+  const remainingOldFiles = oldFiles.filter((p) => !allEntryPaths.has(p) || undeletedEntryPaths.has(p));
+  return {
+    deletedOldFiles: [...deletedOldFiles],
+    remainingOldFiles,
+    deleteOldErrors,
+  };
+}
+
+function isDeleteFileConfirmed(outcome: unknown, item: PhysicalOldFile): boolean {
+  if (outcome === false) return false;
+  if (outcome !== null && typeof outcome === "object") {
+    const obj = outcome as { ok?: unknown; deleted?: unknown };
+    if (obj.ok === false || obj.deleted === false) return false;
+    if (Array.isArray(obj.deleted)) {
+      return obj.deleted.includes(item.rawFileId) || item.originalFileIds.some((id) => (obj.deleted as unknown[]).includes(id));
+    }
+  }
+  return true;
+}
+
+function formatDeleteError(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error);
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }

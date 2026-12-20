@@ -33,6 +33,12 @@ export interface UserMessageReply {
   results: ReplacementResult[];
   /** Paths (relative to the library dir) of the files the user may now delete. */
   oldFiles: string[];
+  /** Paths (relative to the library dir) of rejected old files that were automatically
+   *  deleted after their replacement succeeded. */
+  deletedOldFiles?: string[];
+  /** Warnings when automatic old-file cleanup failed or was capped; never blocks
+   *  recording the replacement outcome. */
+  deleteOldErrors?: string[];
   runId: string;
   /** The rejected list could not be saved this run: it was honoured in the run, but
    *  the next run will not know it (the UI says so). */
@@ -50,6 +56,9 @@ export interface UserMessage extends UserMessageScope {
   episodeTags: string[];
   status: UserMessageStatus;
   urgent: boolean;
+  /** When true, confirmed-bad rejected old files of episodes replaced in the same run
+   *  are automatically moved to drive trash/recycle bin after the new copy lands. */
+  deleteOldOnSuccess?: boolean;
   runId: string | null;
   reply: UserMessageReply | null;
   createdAt: string;
@@ -149,7 +158,9 @@ export function linkHistoryFromStored(row: {
 /** Persistence port, implemented by all three repositories. Every state transition
  *  that can race (edit vs claim, claim vs claim) is atomic in the store. */
 export interface UserRequestStore {
-  createUserMessage(input: UserMessageScope & { body: string; episodeTags: string[]; now: string }): Promise<UserMessage>;
+  createUserMessage(
+    input: UserMessageScope & { body: string; episodeTags: string[]; now: string; deleteOldOnSuccess?: boolean },
+  ): Promise<UserMessage>;
   /** Newest first; withdrawn excluded. */
   listUserMessages(scope: UserMessageScope): Promise<UserMessage[]>;
   /** Only while pending. Returns the updated row, or null when it is no longer pending. */
@@ -286,6 +297,7 @@ export interface UserMessageRow {
   episode_tags: string;
   status: string;
   urgent: boolean | number;
+  delete_old_on_success?: boolean | number | null;
   run_id: string | null;
   reply: string | null;
   created_at: string;
@@ -308,6 +320,7 @@ export function userMessageFromRow(row: UserMessageRow): UserMessage {
     episodeTags: parseJsonArray(row.episode_tags),
     status,
     urgent: row.urgent === true || row.urgent === 1,
+    deleteOldOnSuccess: row.delete_old_on_success === true || row.delete_old_on_success === 1,
     runId: row.run_id ?? null,
     reply: parseReply(row.reply),
     createdAt: String(row.created_at),

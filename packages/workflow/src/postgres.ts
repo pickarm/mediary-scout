@@ -216,6 +216,7 @@ const SCHEMA = `
     episode_tags text NOT NULL DEFAULT '[]',
     status text NOT NULL,
     urgent boolean NOT NULL DEFAULT false,
+    delete_old_on_success boolean NOT NULL DEFAULT false,
     run_id text,
     reply text,
     created_at text NOT NULL,
@@ -291,6 +292,7 @@ const SCHEMA = `
   ALTER TABLE connected_storages ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'active';
   ALTER TABLE connected_storages ADD COLUMN IF NOT EXISTS frozen_reason text;
   ALTER TABLE connected_storages ADD COLUMN IF NOT EXISTS frozen_at text;
+  ALTER TABLE user_messages ADD COLUMN IF NOT EXISTS delete_old_on_success boolean NOT NULL DEFAULT false;
   INSERT INTO accounts (id, username, password_hash, is_owner, created_at)
     VALUES ('acct_default', 'default', '', true, now()::text)
     ON CONFLICT (id) DO NOTHING;
@@ -1959,9 +1961,18 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       // the patrol). The work lock, shared with claimUserMessages, makes urgent exact.
       await lockUserMessageWork(client, input);
       const result = await client.query<UserMessageRow>(
-        "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, run_id, reply, created_at, updated_at, processed_at) " +
-          "VALUES ($1, $2, $3, $4, $5, $6, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = $2 AND drive = $3 AND title_key = $4 AND status = 'processing'), NULL, NULL, $7, $7, NULL) RETURNING *",
-        [`msg_${globalThis.crypto.randomUUID()}`, input.accountId, input.drive, input.titleKey, input.body, JSON.stringify(input.episodeTags), input.now],
+        "INSERT INTO user_messages (id, account_id, drive, title_key, body, episode_tags, status, urgent, delete_old_on_success, run_id, reply, created_at, updated_at, processed_at) " +
+          "VALUES ($1, $2, $3, $4, $5, $6, 'pending', EXISTS (SELECT 1 FROM user_messages WHERE account_id = $2 AND drive = $3 AND title_key = $4 AND status = 'processing'), $7, NULL, NULL, $8, $8, NULL) RETURNING *",
+        [
+          `msg_${globalThis.crypto.randomUUID()}`,
+          input.accountId,
+          input.drive,
+          input.titleKey,
+          input.body,
+          JSON.stringify(input.episodeTags),
+          input.deleteOldOnSuccess === true,
+          input.now,
+        ],
       );
       return userMessageFromRow(result.rows[0]!);
     });
