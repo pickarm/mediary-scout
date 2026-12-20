@@ -285,7 +285,9 @@ describe("Emby NFO 构建器（TMM 规范）", () => {
     expect(xml.indexOf("<director")).toBeGreaterThan(xml.indexOf("<credits"));
 
     // 当缺失单集自身 ID 时绝不写入伪造 <tmdbid>
-    const noIdXml = buildEpisodeNfoXml({ ...episode, episodeTmdbId: null, episodeNumbers: undefined });
+    const episodeWithoutMulti: ScrapedEpisodeMetadata = { ...episode, episodeTmdbId: null };
+    delete episodeWithoutMulti.episodeNumbers;
+    const noIdXml = buildEpisodeNfoXml(episodeWithoutMulti);
     // 仅允许客串演员块内出现演员自身 tmdbid，单集级别绝不写伪造 ID
     expect(noIdXml).not.toMatch(/^  <tmdbid>/m);
     expect(noIdXml).not.toContain('<uniqueid type="tmdb"');

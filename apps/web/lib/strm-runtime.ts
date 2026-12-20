@@ -3634,9 +3634,8 @@ export async function onMediaLandedForStrm(
           remotePath: target.organizedRelativePath,
           remoteFileId: target.fileId,
           fileName: target.organizedName,
-          ...(matchedOpenListItem
-            ? { fileSizeBytes: matchedOpenListItem.size, sign: matchedOpenListItem.sign }
-            : {}),
+          ...(matchedOpenListItem ? { fileSizeBytes: matchedOpenListItem.size } : {}),
+          ...(matchedOpenListItem?.sign !== undefined ? { sign: matchedOpenListItem.sign } : {}),
           tmdbId: target.tmdbId,
           mediaType: target.mediaType,
           title: target.title,
@@ -3794,7 +3793,8 @@ export async function onOrganizationVerifiedForStrm(
             remotePath: item.organizedRelativePath,
             remoteFileId: item.fileId,
             fileName: item.organizedName,
-            ...(matchedItem ? { fileSizeBytes: matchedItem.size, sign: matchedItem.sign } : {}),
+            ...(matchedItem ? { fileSizeBytes: matchedItem.size } : {}),
+            ...(matchedItem?.sign !== undefined ? { sign: matchedItem.sign } : {}),
             tmdbId: item.identity.tmdbId,
             mediaType,
             title: item.identity.title,

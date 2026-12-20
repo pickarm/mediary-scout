@@ -90,6 +90,14 @@ function stageLabel(stage: LibraryTaskLogEntry["stage"]): string {
       return "库整理";
     case "system":
       return "库管理状态";
+    case "strm":
+      return "STRM 生成";
+    case "scrape":
+      return "TMM 刮削";
+    case "sync":
+      return "STRM 同步";
+    case "delete":
+      return "反向删片";
   }
 }
 

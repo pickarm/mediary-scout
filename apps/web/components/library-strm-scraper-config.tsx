@@ -256,7 +256,7 @@ export function LibraryStrmScraperConfig({
     return count;
   }, [artwork]);
 
-  const webhookPath = settings.embyWebhookPath || "/api/strm/webhook/emby";
+  const webhookPath = settings.embyWebhookPath || "/api/strm/emby-webhook";
   const webhookFullUrl = origin ? `${origin}${webhookPath}` : webhookPath;
 
   const moveRatingSource = (index: number, direction: -1 | 1) => {
