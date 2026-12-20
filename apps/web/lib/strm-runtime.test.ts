@@ -425,10 +425,15 @@ describe("strm-runtime", () => {
         provider: "pan115",
         providerUid: "u1",
         label: "主力115",
-        status: "active",
         payload: {},
+        rootCid: null,
+        moviesCid: null,
+        tvCid: null,
+        animeCid: null,
+        status: "active",
+        frozenReason: null,
+        frozenAt: null,
         createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
       },
     ];
     const listStorages = async () => storages;
