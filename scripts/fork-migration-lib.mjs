@@ -910,9 +910,11 @@ export async function initializeNativeSchema(connectionString) {
   const { default: pg } = await import("pg");
   let base;
   let library;
+  let strm;
   try {
     base = await import("@media-track/workflow");
     library = await import("@media-track/workflow/library");
+    strm = await import("@media-track/workflow/strm");
   } catch (error) {
     throw new MigrationInputError(
       `无法加载原生 workflow 构建产物，请先执行 npm run build:workflow（${safeErrorMessage(error)}）`,
@@ -926,6 +928,7 @@ export async function initializeNativeSchema(connectionString) {
     statement_timeout: 120_000,
     query_timeout: 120_000,
   });
+  pool.on("error", () => {});
   try {
     await base.initializeWorkflowPostgresSchema(pool);
     await new library.PostgresLibraryStore(pool).ensureSchema();
@@ -936,6 +939,7 @@ export async function initializeNativeSchema(connectionString) {
     await new library.PostgresAutoOrganizationStore(pool).ensureSchema();
     await new library.PostgresAcquisitionNamingDatabase(pool).ensureSchema();
     await new library.PostgresOrganizedIndexStore(pool).ensureSchema();
+    await new strm.PostgresStrmStore(pool).ensureSchema();
   } finally {
     await pool.end();
   }

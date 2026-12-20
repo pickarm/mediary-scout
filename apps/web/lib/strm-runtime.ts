@@ -1194,8 +1194,9 @@ export async function browseOpenListDirectory(
   path: string;
   items: Array<{ name: string; path: string; isDir: boolean; size: number }>;
 }> {
-  const store = options?.store ?? getStrmStore();
-  const client = options?.client ?? (await buildAccountOpenListClient(accountId, store));
+  const client =
+    options?.client ??
+    (await buildAccountOpenListClient(accountId, options?.store ?? getStrmStore()));
 
   let normalizedPath: string;
   try {
@@ -3203,15 +3204,21 @@ export async function handleEmbyDeleteWebhookRequest(
     return { status: 401, body: { ok: false, error: "缺少 Webhook 校验密钥。" } };
   }
 
-  const pool = deps.pool ?? getLibraryPool();
-  const store = deps.store ?? getStrmStore(pool);
+  let cachedPool: Pool | undefined = deps.pool;
+  const resolvePool = (): Pool => {
+    if (!cachedPool) {
+      cachedPool = getLibraryPool();
+    }
+    return cachedPool;
+  };
+  const store = deps.store ?? getStrmStore(resolvePool());
   await store.ensureSchema();
   const masterSecret = await store.resolveMasterSecret();
 
   const candidateSettings: StrmSettingsRecord[] = deps.listAccountsWithSecret
     ? await deps.listAccountsWithSecret()
     : await (async () => {
-        const res = await pool.query<{ account_id: string }>(
+        const res = await resolvePool().query<{ account_id: string }>(
           `SELECT account_id
              FROM strm_settings
             WHERE emby_webhook_secret_encrypted IS NOT NULL
@@ -3259,7 +3266,7 @@ export async function handleEmbyDeleteWebhookRequest(
       })
     : await createAccountDeleteWatcher(
         matchedSettings.accountId,
-        pool,
+        resolvePool(),
         store,
         strmRoot,
         matchedSettings,
@@ -3437,8 +3444,14 @@ export async function onMediaLandedForStrm(
     return { handled: false, embyPaths: [] };
   }
 
-  const pool = deps.pool ?? getLibraryPool();
-  const store = deps.store ?? getStrmStore(pool);
+  let cachedPool: Pool | undefined = deps.pool;
+  const resolvePool = (): Pool => {
+    if (!cachedPool) {
+      cachedPool = getLibraryPool();
+    }
+    return cachedPool;
+  };
+  const store = deps.store ?? getStrmStore(resolvePool());
   const settings = await store.findSettings(accountId);
   if (!settings || !settings.enabled || !settings.openlistBaseUrl.trim()) {
     return { handled: false, embyPaths: [] };
@@ -3460,6 +3473,7 @@ export async function onMediaLandedForStrm(
     return { handled: false, embyPaths: [] };
   }
 
+  const pool = resolvePool();
   const orgRows = await pool
     .query<{
       connected_storage_id: string;
