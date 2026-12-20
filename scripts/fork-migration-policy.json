@@ -364,6 +364,77 @@
       "columns": ["id", "session_id", "account_id", "role", "content", "tool_calls", "created_at"],
       "group": "assistant",
       "required": false
+    },
+    {
+      "id": "strm_settings",
+      "table": "strm_settings",
+      "columns": [
+        "account_id", "enabled", "openlist_base_url", "openlist_auth_mode", "openlist_username",
+        "openlist_token_encrypted", "openlist_password_encrypted", "play_url_prefix",
+        "url_encoding_mode", "daily_reconcile_enabled", "daily_reconcile_hour",
+        "cloud_missing_abort_threshold_count", "cloud_missing_abort_threshold_ratio",
+        "delete_sync_mode", "delete_batch_fuse_count", "delete_delay_seconds",
+        "emby_webhook_secret_encrypted", "scraper_config", "updated_at"
+      ],
+      "group": "strm",
+      "required": false
+    },
+    {
+      "id": "strm_directory_mappings",
+      "table": "strm_directory_mappings",
+      "columns": [
+        "id", "account_id", "connected_storage_id", "storage_label", "remote_root_id",
+        "remote_root_path", "openlist_path", "local_subpath", "emby_path_prefix",
+        "media_kind", "copy_subtitles", "upload_scraped_to_cloud", "enabled",
+        "created_at", "updated_at"
+      ],
+      "group": "strm",
+      "required": false
+    },
+    {
+      "id": "strm_entries",
+      "table": "strm_entries",
+      "columns": [
+        "id", "account_id", "mapping_id", "connected_storage_id", "remote_file_id",
+        "remote_path", "openlist_path", "local_strm_path", "file_size_bytes",
+        "tmdb_id", "media_type", "title", "year", "season_number", "episode_codes",
+        "strm_hash", "scrape_status", "cloud_upload_status", "status",
+        "last_seen_at", "created_at", "updated_at"
+      ],
+      "group": "strm",
+      "required": false
+    },
+    {
+      "id": "strm_scrape_records",
+      "table": "strm_scrape_records",
+      "columns": [
+        "account_id", "media_type", "tmdb_id", "metadata_json", "ratings_json",
+        "external_ids_json", "written_files", "updated_at"
+      ],
+      "group": "strm",
+      "required": false
+    },
+    {
+      "id": "strm_conflicts",
+      "table": "strm_conflicts",
+      "columns": [
+        "id", "account_id", "identity_key", "media_type", "tmdb_id", "title", "year",
+        "season_number", "episode_code", "existing_side", "incoming_side", "status",
+        "resolved_at", "created_at", "updated_at"
+      ],
+      "group": "strm",
+      "required": false
+    },
+    {
+      "id": "strm_delete_events",
+      "table": "strm_delete_events",
+      "columns": [
+        "id", "account_id", "entry_id", "source", "local_strm_path", "connected_storage_id",
+        "remote_file_id", "remote_path", "openlist_path", "media_title", "status",
+        "fuse_reason", "error_message", "detected_at", "resolved_at", "updated_at"
+      ],
+      "group": "strm",
+      "required": false
     }
   ],
   "gate": {

@@ -46,12 +46,22 @@ services:
       MEDIA_TRACK_LOG_DIR: ${MEDIA_TRACK_LOG_DIR:-/app/logs}
       MEDIA_TRACK_LOG_RETENTION_DAYS: ${MEDIA_TRACK_LOG_RETENTION_DAYS:-14}
       MEDIA_TRACK_LOG_MAX_TOTAL_MB: ${MEDIA_TRACK_LOG_MAX_TOTAL_MB:-50}
+      # STRM 与本地刮削根目录（默认写入容器内 /app/strm）。
+      # 若需让宿主机上的 Emby / Jellyfin 直接读取巡影生成的 .strm、.nfo 与封面图，
+      # 请在下方取消 volumes 注释并把同一宿主机目录同时挂载给巡影与 Emby 容器。
+      MEDIA_TRACK_STRM_ROOT: ${MEDIA_TRACK_STRM_ROOT:-/app/strm}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
     env_file:
       - path: .env
         required: false
+    # STRM 宿主机共享卷挂载示例（如需启用 STRM 与 Emby 联动，取消下方注释并将宿主机目录改为你的实际路径）：
+    # volumes:
+    #   # 巡影容器内写入 /app/strm（与 MEDIA_TRACK_STRM_ROOT 一致）；
+    #   # Emby 容器侧可挂载同一宿主机目录，例如：/data/xunying-strm:/media/strm
+    #   # 并在巡影「STRM 与刮削」目录映射中将「Emby 路径前缀」填写为 /media/strm。
+    #   - /data/xunying-strm:/app/strm
     ports:
       - "${WEB_PORT:-3000}:3000"
     healthcheck:
