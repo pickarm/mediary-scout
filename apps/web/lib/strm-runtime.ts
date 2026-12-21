@@ -434,6 +434,7 @@ interface StrmRuntimeGlobalState {
   uploadQueues: Map<string, CloudUploadSyncQueue>;
   internalCleanupRefCounts: Map<string, number>;
   alertDedupe: Map<string, number>;
+  deleteFuseLogDedupe: Map<string, { reason: string; atMs: number }>;
   dailyReconcileLastDate: Map<string, string>;
   configuredStrmRootCache: {
     loaded: boolean;
@@ -454,6 +455,7 @@ function getRuntimeState(): StrmRuntimeGlobalState {
       uploadQueues: new Map(),
       internalCleanupRefCounts: new Map(),
       alertDedupe: new Map(),
+      deleteFuseLogDedupe: new Map(),
       dailyReconcileLastDate: new Map(),
       configuredStrmRootCache: {
         loaded: false,
@@ -461,12 +463,17 @@ function getRuntimeState(): StrmRuntimeGlobalState {
         loadedAt: 0,
       },
     };
-  } else if (!host[RUNTIME_GLOBAL_KEY]!.configuredStrmRootCache) {
-    host[RUNTIME_GLOBAL_KEY]!.configuredStrmRootCache = {
-      loaded: false,
-      value: null,
-      loadedAt: 0,
-    };
+  } else {
+    if (!host[RUNTIME_GLOBAL_KEY]!.configuredStrmRootCache) {
+      host[RUNTIME_GLOBAL_KEY]!.configuredStrmRootCache = {
+        loaded: false,
+        value: null,
+        loadedAt: 0,
+      };
+    }
+    if (!host[RUNTIME_GLOBAL_KEY]!.deleteFuseLogDedupe) {
+      host[RUNTIME_GLOBAL_KEY]!.deleteFuseLogDedupe = new Map();
+    }
   }
   return host[RUNTIME_GLOBAL_KEY]!;
 }
@@ -484,6 +491,7 @@ export function __resetStrmRuntimeForTests(): void {
   state.uploadQueues.clear();
   state.internalCleanupRefCounts.clear();
   state.alertDedupe.clear();
+  state.deleteFuseLogDedupe.clear();
   state.dailyReconcileLastDate.clear();
   state.configuredStrmRootCache = {
     loaded: false,
@@ -1666,6 +1674,32 @@ export async function testOpenListConnection(
   };
 }
 
+/**
+ * 将 OpenList 目录读取失败转换为脱敏后的友好中文说明，避免吞掉上游真实错误（如 refresh token 过期）。
+ */
+export function formatOpenListReadError(targetPath: string, error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const safeDetail = redactSensitiveString(raw, 260).trim();
+  const isAuthExpired =
+    (error instanceof OpenListError && error.code === "AUTH_FAILED") ||
+    /refresh\s*token|invalid_grant|token.*(?:expired|invalid|incorrect)|unauthorized|access\s*denied|expired|401|403|鉴权失败|登录凭证/i.test(
+      safeDetail,
+    );
+  if (isAuthExpired) {
+    return `无法读取 OpenList 目录「${targetPath}」：OpenList 中该网盘的登录凭证已过期或失效，请前往 OpenList 后台「存储」重新授权/更新该网盘后再试${safeDetail ? `（详情：${safeDetail}）` : ""}。`;
+  }
+  if (error instanceof OpenListError && error.code === "TIMEOUT") {
+    return `读取 OpenList 目录「${targetPath}」超时，该网盘响应较慢，请稍后重试${safeDetail ? `（详情：${safeDetail}）` : ""}。`;
+  }
+  if (error instanceof OpenListError && error.code === "NETWORK_ERROR") {
+    return `无法连接 OpenList 读取目录「${targetPath}」，请检查 OpenList 服务地址与网络连通性${safeDetail ? `（详情：${safeDetail}）` : ""}。`;
+  }
+  if (safeDetail) {
+    return `无法读取 OpenList 目录「${targetPath}」：${safeDetail}`;
+  }
+  return `无法读取 OpenList 目录「${targetPath}」，请确认 OpenList 已连通且该挂载路径存在。`;
+}
+
 /** 浏览账号已配置 OpenList 目录下的子文件夹与文件（补全每项完整 `path`）。 */
 export async function browseOpenListDirectory(
   accountId: string,
@@ -1708,14 +1742,11 @@ export async function browseOpenListDirectory(
     };
   } catch (error) {
     const status =
-      error instanceof OpenListError && error.code === "AUTH_FAILED"
-        ? 401
-        : error instanceof OpenListError &&
-            (error.code === "INVALID_PATH" || error.code === "INVALID_URL")
-          ? 400
-          : 502;
-    const msg = error instanceof Error ? error.message : "读取 OpenList 目录失败。";
-    throw new StrmRuntimeError(status, msg);
+      error instanceof OpenListError &&
+      (error.code === "INVALID_PATH" || error.code === "INVALID_URL")
+        ? 400
+        : 502;
+    throw new StrmRuntimeError(status, formatOpenListReadError(normalizedPath, error));
   }
 }
 
@@ -2381,6 +2412,7 @@ export async function autoAlignStrmMappings(
 
   // 2. 有界 OpenList 目录探测缓存
   const dirCache = new Map<string, OpenListDirSnapshot | null>();
+  const dirErrorCache = new Map<string, unknown>();
   const listDirCached = async (
     targetPath: string,
     depth: number,
@@ -2407,8 +2439,9 @@ export async function autoAlignStrmMappings(
       };
       dirCache.set(normalized, snap);
       return snap;
-    } catch {
+    } catch (error) {
       dirCache.set(normalized, null);
+      dirErrorCache.set(normalized, error);
       return null;
     }
   };
@@ -2416,10 +2449,14 @@ export async function autoAlignStrmMappings(
   // 首先确认用户指定的 OpenList 挂载根目录本身可读
   const mountRootSnapshot = await listDirCached(openlistMountRoot, 0);
   if (!mountRootSnapshot) {
-    throw new StrmRuntimeError(
-      502,
-      `无法读取 OpenList 目录「${openlistMountRoot}」，请确认 OpenList 已连通且该挂载路径存在。`,
-    );
+    const mountRootError = dirErrorCache.get(normalizeStrmOpenListPath(openlistMountRoot));
+    const friendlyMsg = formatOpenListReadError(openlistMountRoot, mountRootError);
+    createStrmLogger(accountId).log({
+      stage: "system",
+      level: "error",
+      message: friendlyMsg,
+    });
+    throw new StrmRuntimeError(502, friendlyMsg);
   }
 
   // 延迟按需执行的浅层 BFS（最多 2 层、全局最多列 15 个目录）
@@ -4401,6 +4438,37 @@ export async function listStrmDeleteEvents(
   return events.map((ev) => toApiDeleteEventView(ev, labelMap));
 }
 
+const DELETE_FUSE_LOG_COOLDOWN_MS = 10 * 60_000;
+
+/**
+ * 包装反向删片日志记录器：对同一账号下重复触发的「挂载暗哨异常」错误做 10 分钟降频，避免系统日志被刷屏。
+ */
+export function createThrottledDeleteWatcherLogger(
+  accountId: string,
+  nowMs: number,
+  cooldownMs: number = DELETE_FUSE_LOG_COOLDOWN_MS,
+  baseLogger?: StrmLoggerPort,
+): StrmLoggerPort {
+  const targetLogger = baseLogger ?? createStrmLogger(accountId);
+  return {
+    log(event: StrmLogEvent) {
+      if (
+        event.stage === "delete" &&
+        event.level === "error" &&
+        event.message.includes("挂载暗哨异常")
+      ) {
+        const state = getRuntimeState();
+        const prev = state.deleteFuseLogDedupe.get(accountId);
+        if (prev && prev.reason === event.message && nowMs - prev.atMs < cooldownMs) {
+          return;
+        }
+        state.deleteFuseLogDedupe.set(accountId, { reason: event.message, atMs: nowMs });
+      }
+      targetLogger.log(event);
+    },
+  };
+}
+
 async function createAccountDeleteWatcher(
   accountId: string,
   pool: Pool,
@@ -4408,6 +4476,7 @@ async function createAccountDeleteWatcher(
   strmRoot: string,
   settings: StrmSettingsRecord,
   mappings: readonly StrmDirectoryMapping[],
+  loggerOverride?: StrmLoggerPort,
 ): Promise<LocalDeleteWatcher> {
   const storePort = createPostgresStrmStorePortAdapter(store, accountId, { queryExecutor: pool });
   const openlistClient = settings.openlistBaseUrl.trim()
@@ -4418,7 +4487,7 @@ async function createAccountDeleteWatcher(
     store: storePort,
     ...(openlistClient ? { openlist: createStrmOpenListPortAdapter(openlistClient) } : {}),
     cloudDelete: createNativeCloudDeletePort(pool, mappings),
-    logger: createStrmLogger(accountId),
+    logger: loggerOverride ?? createStrmLogger(accountId),
   });
   applySharedCleanupMarkersToWatcher(accountId, watcher);
   return watcher;
@@ -4716,42 +4785,72 @@ export async function listEnabledStrmAccountIds(poolOverride?: Pool): Promise<st
 export async function runStrmWorkerAccountTick(
   accountId: string,
   now: Date = new Date(),
+  deps?: {
+    store?: StrmStore;
+    pool?: Pool;
+    strmRoot?: string;
+    watcherFactory?: (
+      accountId: string,
+      pool: Pool,
+      store: StrmStore,
+      strmRoot: string,
+      settings: StrmSettingsRecord,
+      mappings: readonly StrmDirectoryMapping[],
+      logger: StrmLoggerPort,
+    ) => Promise<Pick<LocalDeleteWatcher, "scanLocalDeletions">>;
+    notifyAlert?: typeof emitStrmAlertNotification;
+  },
 ): Promise<void> {
   if (isRehearsalMode() || isDemoMode()) return;
 
-  const strmRoot = await resolveConfiguredStrmRoot();
-  const pool = getLibraryPool();
-  const store = getStrmStore(pool);
+  const strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot());
+  const pool = deps?.pool ?? getLibraryPool();
+  const store = deps?.store ?? getStrmStore(pool);
   const [settings, mappings] = await Promise.all([
     store.findSettings(accountId),
     store.listMappings(accountId),
   ]);
   if (!settings || !settings.enabled) return;
 
-  // 1. 本地删片扫描与 15 秒延迟复核
-  if (settings.deleteSyncMode !== "off") {
-    const watcher = await createAccountDeleteWatcher(accountId, pool, store, strmRoot, settings, mappings);
+  const hasEnabledMappings = mappings.some((m) => m.enabled);
+
+  // 1. 本地删片扫描与 15 秒延迟复核（尚未配置任何启用映射时跳过，避免无意义暗哨报错刷屏）
+  if (settings.deleteSyncMode !== "off" && hasEnabledMappings) {
+    const throttledLogger = createThrottledDeleteWatcherLogger(accountId, now.getTime());
+    const watcher = await (deps?.watcherFactory ?? createAccountDeleteWatcher)(
+      accountId,
+      pool,
+      store,
+      strmRoot,
+      settings,
+      mappings,
+      throttledLogger,
+    );
     const summary = await watcher.scanLocalDeletions(
       toStrmEngineSettings(settings),
       mappings.map(toStrmEngineMapping),
     );
+    const notify = deps?.notifyAlert ?? emitStrmAlertNotification;
 
     if (summary.fuseTripped) {
-      await emitStrmAlertNotification({
+      await notify({
         accountId,
         dedupeKey: `local_delete_fuse:${summary.fuseReason ?? "tripped"}`,
         kind: "strm_delete_fuse_tripped",
         title: "STRM 本地删片巡检触发防误删熔断",
         body: summary.fuseReason || "检测到异常批量删片或挂载暗哨异常，已自动锁死云端删片。",
       });
-    } else if (summary.movedToApproval > 0) {
-      await emitStrmAlertNotification({
-        accountId,
-        dedupeKey: `local_delete_approval:${formatLocalDateKey(now)}:${summary.movedToApproval}`,
-        kind: "strm_delete_pending_approval",
-        title: `STRM 检测到 ${summary.movedToApproval} 条本地删片待审批`,
-        body: "本地 .strm 文件已通过防改名复核，请前往「片库工具 → STRM 与刮削 → 删片审批」决定是否删除网盘原文件。",
-      });
+    } else {
+      getRuntimeState().deleteFuseLogDedupe.delete(accountId);
+      if (summary.movedToApproval > 0) {
+        await notify({
+          accountId,
+          dedupeKey: `local_delete_approval:${formatLocalDateKey(now)}:${summary.movedToApproval}`,
+          kind: "strm_delete_pending_approval",
+          title: `STRM 检测到 ${summary.movedToApproval} 条本地删片待审批`,
+          body: "本地 .strm 文件已通过防改名复核，请前往「片库工具 → STRM 与刮削 → 删片审批」决定是否删除网盘原文件。",
+        });
+      }
     }
   }
 
@@ -4760,7 +4859,7 @@ export async function runStrmWorkerAccountTick(
   const lastRunDateKey = state.dailyReconcileLastDate.get(accountId);
   if (
     settings.openlistBaseUrl.trim() &&
-    mappings.some((m) => m.enabled) &&
+    hasEnabledMappings &&
     !state.activeJobs.has(accountId) &&
     shouldRunDailyReconcile(settings, now, lastRunDateKey)
   ) {

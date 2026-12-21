@@ -28,6 +28,7 @@ import {
   autoAlignStrmMappings,
   buildApiStrmSettingsView,
   createStrmMapping,
+  createThrottledDeleteWatcherLogger,
   deleteStrmMapping,
   extractEmbyWebhookSecret,
   getStrmOverview,
@@ -35,6 +36,7 @@ import {
   resolveConfiguredStrmRoot,
   resolveConfiguredStrmRootInfo,
   resolveStrmConflict,
+  runStrmWorkerAccountTick,
   saveStrmRootDirSetting,
   saveStrmSettings,
   updateStrmMapping,
@@ -1268,5 +1270,146 @@ describe("strm-runtime", () => {
       ),
     ).rejects.toMatchObject({ name: StrmRuntimeError.name, status: 400 });
     expect(kv.has(STRM_LOCAL_ROOT_SETTING_KEY)).toBe(false);
+  });
+
+  it("智能对齐读取 OpenList 凭证失效目录时透传真实脱敏报错并给出中文排查指引", async () => {
+    const store = createInMemoryStrmStore();
+    const accountId = "acct_align_auth_err";
+    await saveStrmSettings(
+      accountId,
+      {
+        enabled: true,
+        openlistBaseUrl: "http://openlist:5244",
+        urlEncodingMode: "segment",
+      },
+      { store, strmRoot: tempRoot },
+    );
+
+    const storage: ConnectedStorage = {
+      id: "st_gy_err",
+      accountId,
+      provider: "guangya",
+      providerUid: "uid_gy_err",
+      label: "光鸭云盘",
+      payload: {},
+      rootCid: "root_gy",
+      moviesCid: "cid_movies",
+      tvCid: null,
+      animeCid: null,
+      status: "active",
+      frozenReason: null,
+      frozenAt: null,
+      createdAt: "2026-12-21T00:00:00.000Z",
+    };
+
+    const fakeOpenList: OpenListClient = {
+      testConnection: vi.fn(),
+      listDirectory: vi.fn(async (targetPath: string) => {
+        if (targetPath === "/GY") {
+          throw new OpenListError(
+            "API_ERROR",
+            'OpenList 接口返回错误（code=500）：failed get objs: refresh token failed: {"error":"invalid_grant","message":"The refresh token is incorrect or expired"}',
+            { statusCode: 200, apiCode: 500 },
+          );
+        }
+        return {
+          path: targetPath,
+          items: [],
+          total: 0,
+          page: 1,
+          perPage: 200,
+          provider: "mock",
+        };
+      }),
+      getFileInfo: vi.fn(),
+      downloadFile: vi.fn(),
+      uploadFile: vi.fn(),
+      removeFiles: vi.fn(),
+    };
+
+    let caught: unknown;
+    try {
+      await autoAlignStrmMappings(
+        accountId,
+        { connectedStorageId: "st_gy_err", openlistMountRoot: "/GY", apply: false },
+        {
+          store,
+          strmRoot: tempRoot,
+          openlistClient: fakeOpenList,
+          listStorages: async () => [storage],
+          loadScanRoots: async () => [],
+          loadOrganizedSamples: async () => new Map(),
+        },
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(StrmRuntimeError);
+    const err = caught as StrmRuntimeError;
+    expect(err.status).toBe(502);
+    expect(err.message).toContain("登录凭证已过期或失效");
+    expect(err.message).toContain("OpenList 后台");
+    expect(err.message).toContain("invalid_grant");
+    expect(err.message).not.toContain("请确认 OpenList 已连通且该挂载路径存在");
+  });
+
+  it("后台 Worker 在无启用映射时跳过暗哨扫描，且相同暗哨错误日志 10 分钟内仅记录一次", async () => {
+    const store = createInMemoryStrmStore();
+    const accountId = "acct_worker_throttle";
+    await saveStrmSettings(
+      accountId,
+      {
+        enabled: true,
+        openlistBaseUrl: "http://openlist:5244",
+        deleteSyncMode: "approval",
+      },
+      { store, strmRoot: tempRoot },
+    );
+
+    const fakePool = { query: vi.fn() } as unknown as import("pg").Pool;
+    const scanMock = vi.fn(async () => ({
+      skipped: false,
+      fuseTripped: false,
+      newlyObserved: 0,
+      canceledAsRename: 0,
+      canceledAsRestored: 0,
+      movedToApproval: 0,
+      deletedCloud: 0,
+      trippedEvents: 0,
+      failedDeletes: 0,
+    }));
+    const watcherFactory = vi.fn(async () => ({ scanLocalDeletions: scanMock }));
+
+    // 尚未配置任何启用映射时，不得触发本地删片暗哨巡检
+    await runStrmWorkerAccountTick(accountId, new Date("2026-12-21T08:00:00.000Z"), {
+      store,
+      pool: fakePool,
+      strmRoot: tempRoot,
+      watcherFactory,
+    });
+    expect(watcherFactory).not.toHaveBeenCalled();
+    expect(scanMock).not.toHaveBeenCalled();
+
+    // 验证暗哨错误日志 10 分钟冷却降频
+    const emitted: string[] = [];
+    const baseLogger = {
+      log(event: { message: string }) {
+        emitted.push(event.message);
+      },
+    };
+    const fuseEvent = {
+      stage: "delete" as const,
+      level: "error" as const,
+      message: "挂载暗哨异常，已全域熔断：STRM 根目录不存在或挂载已断开",
+    };
+
+    const t0 = Date.parse("2026-12-21T08:00:00.000Z");
+    createThrottledDeleteWatcherLogger(accountId, t0, 10 * 60_000, baseLogger).log(fuseEvent);
+    createThrottledDeleteWatcherLogger(accountId, t0 + 20_000, 10 * 60_000, baseLogger).log(fuseEvent);
+    expect(emitted).toHaveLength(1);
+
+    createThrottledDeleteWatcherLogger(accountId, t0 + 10 * 60_000 + 1, 10 * 60_000, baseLogger).log(fuseEvent);
+    expect(emitted).toHaveLength(2);
   });
 });
