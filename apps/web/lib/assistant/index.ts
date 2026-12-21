@@ -1,6 +1,7 @@
 export {
   clearAssistantSession,
   listAssistantHistory,
+  redactChatSecretsForStorage,
   runAssistantTurn,
   DEFAULT_ASSISTANT_MAX_STEPS,
   DEFAULT_ASSISTANT_TIMEOUT_MS,
@@ -49,10 +50,22 @@ export {
 
 export {
   buildAssistantSystemPrompt,
+  buildSetupAssistantSystemPrompt,
   sanitizeConnectedStorages,
+  type AssistantMode,
   type AssistantPromptDeps,
   type SanitizedStorageSummary,
 } from "./prompts";
+
+export {
+  SETUP_TOOL_NAMES,
+  createSetupAssistantTools,
+  type CommonMountProbeResult,
+  type CreateSetupToolsInput,
+  type MediaServerProbeResult,
+  type SetupToolName,
+  type SetupToolsDeps,
+} from "./setup-tools";
 
 export {
   ASSISTANT_TOOL_NAMES,

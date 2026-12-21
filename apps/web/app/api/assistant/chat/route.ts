@@ -3,6 +3,7 @@ import {
   clearAssistantSession,
   listAssistantHistory,
   runAssistantTurn,
+  type AssistantMode,
 } from "../../../../lib/assistant";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { LibraryApiError, libraryAccount, readJson } from "../../../../lib/library-api";
@@ -14,8 +15,19 @@ import {
 } from "../../../../lib/workflow-runtime";
 
 const DEFAULT_WEB_CONVERSATION_ID = "web-default";
-const MAX_ASSISTANT_MESSAGE_CHARS = 4_000;
+const SETUP_WEB_CONVERSATION_ID = "web-setup";
+const MAX_ASSISTANT_MESSAGE_CHARS = 12_000;
 const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/u;
+
+function resolveAssistantMode(rawMode: unknown, conversationId: string): AssistantMode {
+  if (rawMode === undefined || rawMode === null || rawMode === "") {
+    return conversationId === SETUP_WEB_CONVERSATION_ID ? "setup" : "general";
+  }
+  if (rawMode === "general" || rawMode === "setup") {
+    return rawMode;
+  }
+  throw new LibraryApiError(400, "智能体模式参数无效。");
+}
 
 function resolveConversationId(raw: unknown): string {
   if (raw === undefined || raw === null || raw === "") {
@@ -109,8 +121,9 @@ export async function POST(request: NextRequest) {
 
   try {
     const accountId = await libraryAccount(request, true);
-    const body = await readJson(request, 32_000);
+    const body = await readJson(request, 48_000);
     const conversationId = resolveConversationId(body.conversationId);
+    const mode = resolveAssistantMode(body.mode, conversationId);
     const rawMessage =
       typeof body.message === "string"
         ? body.message
@@ -132,6 +145,7 @@ export async function POST(request: NextRequest) {
       accountId,
       channel: "web",
       conversationId,
+      mode,
       text: trimmed,
     });
 

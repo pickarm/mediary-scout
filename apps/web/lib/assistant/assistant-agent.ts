@@ -5,12 +5,18 @@ import {
 } from "@media-track/workflow";
 import { generateText, stepCountIs, type LanguageModel, type ToolSet } from "ai";
 import { recognizeUserLink } from "../messaging/link-import";
+import { redactSensitiveString } from "../system-log-redact";
 import {
   getAccountScopedSettings,
   getWorkflowRepository,
   resolveAgentModelConfig,
 } from "../workflow-runtime";
-import { buildAssistantSystemPrompt, type AssistantPromptDeps } from "./prompts";
+import {
+  buildAssistantSystemPrompt,
+  buildSetupAssistantSystemPrompt,
+  type AssistantMode,
+  type AssistantPromptDeps,
+} from "./prompts";
 import {
   getDefaultAssistantSessionStore,
   type AssistantChannel,
@@ -18,6 +24,7 @@ import {
   type AssistantSessionStore,
   type AssistantToolReceipt,
 } from "./session-store";
+import { createSetupAssistantTools, type SetupToolsDeps } from "./setup-tools";
 import { createAssistantTools, type AssistantToolsDeps } from "./tools";
 
 export const DEFAULT_ASSISTANT_TIMEOUT_MS = 90_000;
@@ -27,6 +34,7 @@ export interface RunAssistantTurnInput {
   accountId: string;
   channel: AssistantChannel;
   conversationId: string;
+  mode?: AssistantMode;
   text: string;
   modelOverride?: unknown; // LanguageModel
   onImmediateAck?: (ackText: string) => Promise<void> | void;
@@ -51,6 +59,33 @@ export interface AssistantRuntimeDeps {
   generateTextFn?: GenerateTextInvoker;
   promptDeps?: AssistantPromptDeps;
   toolsDeps?: AssistantToolsDeps;
+  setupToolsDeps?: SetupToolsDeps;
+}
+
+/**
+ * 在写入对话数据库存档前，彻底脱敏用户在配置模式中粘贴的令牌、API Key、密码或 Cookie。
+ * 仅作用于持久化文本，不影响本轮向大模型与工具发起的真实配置请求。
+ */
+export function redactChatSecretsForStorage(
+  text: string,
+  capturedSecrets: readonly string[] = [],
+): string {
+  let sanitized = text;
+  const uniqueSecrets = Array.from(
+    new Set(capturedSecrets.map((s) => s.trim()).filter((s) => s.length >= 6)),
+  ).sort((a, b) => b.length - a.length);
+
+  for (const secret of uniqueSecrets) {
+    sanitized = sanitized.split(secret).join("[已安全保存的凭证]");
+  }
+
+  sanitized = sanitized
+    .replace(/\bopenlist-[A-Za-z0-9._~+/=-]{8,}/giu, "openlist-[已脱敏]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/giu, "Bearer [已脱敏]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/gu, "sk-[已脱敏]")
+    .replace(/\bdbcl2\s*=\s*"?[^";\s]+"?/giu, "dbcl2=[已脱敏]");
+
+  return redactSensitiveString(sanitized, 12_000);
 }
 
 type ModelResolution =
@@ -286,6 +321,43 @@ async function runWebRuleFallback(input: {
   };
 }
 
+async function runSetupRuleFallback(input: {
+  tools: ToolSet;
+  reasonText: string;
+}): Promise<{ reply: string; receipts: AssistantToolReceipt[] }> {
+  const receipts: AssistantToolReceipt[] = [];
+  const audit = await runToolDirectly(input.tools, "audit_system_setup", {
+    probeOpenList: true,
+    probeDriveMounts: true,
+    probeMediaServers: true,
+  });
+  receipts.push({
+    toolName: "audit_system_setup",
+    summary: typeof audit.summary === "string" ? audit.summary : "已完成配置只读体检",
+    isWrite: false,
+    ok: Boolean(audit.ok),
+  });
+  const checklist = Array.isArray(audit.checklist)
+    ? (audit.checklist as Array<{
+        label?: string;
+        status?: "ok" | "warning" | "missing";
+        summary?: string;
+        howToGet?: string;
+      }>)
+    : [];
+  const lines = [
+    `当前暂无法启动 AI 对话式自动代配（${input.reasonText}），已先为您完成一次基础只读体检：`,
+    ...checklist.map((item) => {
+      const icon = item.status === "ok" ? "✅" : item.status === "warning" ? "⚠️" : "❌";
+      const guide = item.status !== "ok" && item.howToGet ? `\n   指引：${item.howToGet}` : "";
+      return `${icon} ${item.label ?? "检查项"}：${item.summary ?? "-"}${guide}`;
+    }),
+    "",
+    "在「设置 → 资源与服务」配置好 AI 模型后，回到这里就能直接粘贴令牌或容器配置让我一步一步帮您自动配齐。",
+  ];
+  return { reply: lines.join("\n"), receipts };
+}
+
 /**
  * 统一智能体单轮执行入口（多端共用，单会话串行排队，自动记忆/工具编排与优雅降级）。
  */
@@ -298,6 +370,7 @@ export async function runAssistantTurn(
   const env = deps.env ?? process.env;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_ASSISTANT_TIMEOUT_MS;
   const invokeGenerateText = deps.generateTextFn ?? generateText;
+  const mode: AssistantMode = input.mode === "setup" ? "setup" : "general";
 
   const trimmedText = input.text.trim();
   const sessionKey = {
@@ -305,6 +378,14 @@ export async function runAssistantTurn(
     channel: input.channel,
     conversationId: input.conversationId,
   };
+  const capturedSecrets: string[] = [];
+  const onSecretInput = (secret: string) => {
+    capturedSecrets.push(secret);
+  };
+  const formatStorageText = (content: string) =>
+    mode === "setup" || capturedSecrets.length > 0
+      ? redactChatSecretsForStorage(content, capturedSecrets)
+      : content;
 
   return store.enqueueSessionTurn(sessionKey, async () => {
     const runFallback = async (reasonText: string): Promise<RunAssistantTurnResult> => {
@@ -315,6 +396,22 @@ export async function runAssistantTurn(
         // 显式注入了外部降级处理器（如 IM worker 重试队列）时，直接透传异常，
         // 绝不将失败占位消息写入会话历史，防止重试期间反复污染上下文。
         reply = await input.fallbackHandle();
+      } else if (mode === "setup") {
+        const setupFallbackTools = createSetupAssistantTools({
+          accountId: input.accountId,
+          onSecretInput,
+          deps: { repository, env, ...deps.setupToolsDeps },
+        });
+        try {
+          const out = await runSetupRuleFallback({
+            tools: setupFallbackTools,
+            reasonText,
+          });
+          reply = out.reply;
+          receipts = out.receipts;
+        } catch (error) {
+          reply = `配置体检兜底失败：${error instanceof Error ? error.message : String(error)}`;
+        }
       } else {
         const fallbackTools = createAssistantTools({
           accountId: input.accountId,
@@ -334,12 +431,13 @@ export async function runAssistantTurn(
         }
       }
 
+      const safeReply = formatStorageText(reply);
       let sessionId = `fallback_${input.accountId}_${input.conversationId}`;
       try {
         const saved = await store.appendTurnMessages({
           ...sessionKey,
-          userContent: trimmedText,
-          assistantContent: reply,
+          userContent: formatStorageText(trimmedText),
+          assistantContent: safeReply,
           toolCalls: receipts,
         });
         sessionId = saved.id;
@@ -348,7 +446,7 @@ export async function runAssistantTurn(
       }
 
       return {
-        reply,
+        reply: mode === "setup" ? safeReply : reply,
         usedFallback: true,
         sessionId,
         toolCallsCount: receipts.length,
@@ -379,27 +477,50 @@ export async function runAssistantTurn(
       .getSessionSnapshot(sessionKey)
       .catch(() => ({ sessionId: null, summary: null, messages: [] as AssistantMessageView[] }));
 
-    const systemPrompt = await buildAssistantSystemPrompt(
-      {
-        accountId: input.accountId,
-        channel: input.channel,
-        summary: snapshot.summary,
-      },
-      {
-        repository,
-        ...deps.promptDeps,
-      },
-    );
+    const systemPrompt =
+      mode === "setup"
+        ? await buildSetupAssistantSystemPrompt(
+            {
+              accountId: input.accountId,
+              channel: input.channel,
+              summary: snapshot.summary,
+            },
+            {
+              repository,
+              ...deps.promptDeps,
+            },
+          )
+        : await buildAssistantSystemPrompt(
+            {
+              accountId: input.accountId,
+              channel: input.channel,
+              summary: snapshot.summary,
+            },
+            {
+              repository,
+              ...deps.promptDeps,
+            },
+          );
 
     const receipts: AssistantToolReceipt[] = [];
-    const tools = createAssistantTools({
-      accountId: input.accountId,
-      channel: input.channel,
-      onToolReceipt: (receipt) => {
-        receipts.push(receipt);
-      },
-      deps: { repository, ...deps.toolsDeps },
-    });
+    const tools =
+      mode === "setup"
+        ? createSetupAssistantTools({
+            accountId: input.accountId,
+            onToolReceipt: (receipt) => {
+              receipts.push(receipt);
+            },
+            onSecretInput,
+            deps: { repository, env, ...deps.setupToolsDeps },
+          })
+        : createAssistantTools({
+            accountId: input.accountId,
+            channel: input.channel,
+            onToolReceipt: (receipt) => {
+              receipts.push(receipt);
+            },
+            deps: { repository, ...deps.toolsDeps },
+          });
 
     const historyMessages = snapshot.messages.map((m) => ({
       role: m.role,
@@ -424,13 +545,14 @@ export async function runAssistantTurn(
         : 0;
       const toolCallsCount = Math.max(stepToolCalls, receipts.length);
       const reply = (result.text ?? "").trim() || summarizeReceipts(receipts);
+      const safeReply = formatStorageText(reply);
 
       let sessionId = snapshot.sessionId ?? `session_${input.accountId}_${input.conversationId}`;
       try {
         const saved = await store.appendTurnMessages({
           ...sessionKey,
-          userContent: trimmedText,
-          assistantContent: reply,
+          userContent: formatStorageText(trimmedText),
+          assistantContent: safeReply,
           toolCalls: receipts,
         });
         sessionId = saved.id;
@@ -439,7 +561,7 @@ export async function runAssistantTurn(
       }
 
       return {
-        reply,
+        reply: mode === "setup" ? safeReply : reply,
         usedFallback: false,
         sessionId,
         toolCallsCount,

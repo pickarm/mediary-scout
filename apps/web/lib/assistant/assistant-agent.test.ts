@@ -4,9 +4,11 @@ import { describe, expect, it, vi } from "vitest";
 import {
   clearAssistantSession,
   listAssistantHistory,
+  redactChatSecretsForStorage,
   runAssistantTurn,
   type GenerateTextInvoker,
 } from "./assistant-agent";
+import { SETUP_TOOL_NAMES } from "./setup-tools";
 import { AssistantSessionStore, InMemoryAssistantSessionPersistence } from "./session-store";
 
 const fakeEnv = (adapter: string): NodeJS.ProcessEnv => ({
@@ -511,5 +513,89 @@ describe("Web 助手 API 路由安全与 Demo 降级（/api/assistant/chat）", 
       if (prevPgUrl === undefined) delete process.env.MEDIA_TRACK_POSTGRES_URL;
       else process.env.MEDIA_TRACK_POSTGRES_URL = prevPgUrl;
     }
+  });
+
+  it("mode=setup 时使用专职配置管家提示词与工具集，并对落库存档里的明文令牌彻底脱敏", async () => {
+    const store = new AssistantSessionStore({
+      persistence: new InMemoryAssistantSessionPersistence(),
+    });
+    const kv = new Map<string, string>([
+      ["llm_base_url", "https://example.com/v1"],
+      ["llm_model_id", "gpt-4o-mini"],
+      ["llm_api_key", "sk-test-setup-key"],
+    ]);
+    const repo = {
+      getSetting: vi.fn(async (key: string) => kv.get(key) ?? null),
+      getAccountSetting: vi.fn(async (_acct: string, key: string) => kv.get(key) ?? null),
+      setAccountSetting: vi.fn(async (_acct: string, key: string, value: string) => {
+        kv.set(key, value);
+      }),
+      listConnectedStorages: vi.fn(async () => []),
+      listAgentMemories: vi.fn(async () => []),
+      getAccountById: vi.fn(async () => null),
+    } as unknown as WorkflowRepository;
+    const rawOpenlistToken = "openlist-abc123456789xyz";
+    const rawEmbyKey = "myembyapikey987654321";
+
+    let capturedSystem = "";
+    let capturedToolNames: string[] = [];
+    const generateTextFn = vi.fn(async (opts: { system: string; tools: Record<string, unknown> }) => {
+      capturedSystem = opts.system;
+      capturedToolNames = Object.keys(opts.tools).sort();
+      const mediaTool = opts.tools.configure_media_server as {
+        execute: (args: Record<string, unknown>, ctx: { toolCallId: string; messages: [] }) => Promise<unknown>;
+      };
+      await mediaTool.execute(
+        { channel: "emby", url: "http://emby:8096", apiKeyOrToken: rawEmbyKey, testAfterSave: false },
+        { toolCallId: "tc_1", messages: [] },
+      );
+      return {
+        text: `已完成配置，Emby 密钥 ${rawEmbyKey} 与令牌 ${rawOpenlistToken} 均已生效。`,
+        steps: [],
+      };
+    }) as unknown as GenerateTextInvoker;
+
+    const result = await runAssistantTurn(
+      {
+        accountId: "acct_setup",
+        channel: "web",
+        conversationId: "web-setup",
+        mode: "setup",
+        text: `帮我配置 OpenList 令牌 ${rawOpenlistToken} 和 Emby 密钥 ${rawEmbyKey}`,
+      },
+      {
+        sessionStore: store,
+        repository: repo,
+        env: fakeEnv("vercel-ai"),
+        generateTextFn,
+        setupToolsDeps: {
+          isDemo: () => false,
+          isRehearsal: () => false,
+          isMultiUser: () => false,
+        },
+      },
+    );
+
+    expect(result.usedFallback).toBe(false);
+    expect(capturedSystem).toContain("专职系统配置管家");
+    expect(capturedToolNames).toEqual([...SETUP_TOOL_NAMES].sort());
+    expect(capturedToolNames).not.toContain("acquire_media");
+    expect(capturedToolNames).not.toContain("delete_media_files");
+
+    // 响应与存档中均不得保留任何明文凭据
+    expect(result.reply).not.toContain(rawOpenlistToken);
+    expect(result.reply).not.toContain(rawEmbyKey);
+    const history = await listAssistantHistory(
+      { accountId: "acct_setup", channel: "web", conversationId: "web-setup" },
+      { sessionStore: store },
+    );
+    const savedDump = JSON.stringify(history.messages);
+    expect(savedDump).not.toContain(rawOpenlistToken);
+    expect(savedDump).not.toContain(rawEmbyKey);
+
+    // 直接校验纯脱敏函数
+    const scrubbed = redactChatSecretsForStorage(`token=${rawEmbyKey} openlist-zzzzzzzz9999`, [rawEmbyKey]);
+    expect(scrubbed).not.toContain(rawEmbyKey);
+    expect(scrubbed).not.toContain("openlist-zzzzzzzz9999");
   });
 });

@@ -22,7 +22,11 @@ import {
 
 type AssistantChannel = "web" | "weixin" | "feishu" | "telegram";
 type AssistantChannelFilter = AssistantChannel | "all";
-type AssistantViewMode = "chat" | "archive";
+type AssistantViewMode = "chat" | "setup" | "archive";
+type AssistantChatMode = "general" | "setup";
+
+const DEFAULT_WEB_CONVERSATION_ID = "web-default";
+const SETUP_WEB_CONVERSATION_ID = "web-setup";
 
 interface ChatToolReceipt {
   toolName: string;
@@ -105,6 +109,25 @@ const QUICK_PROMPTS: readonly { label: string; prompt: string }[] = [
   { label: "帮某部电影洗版换中文字幕", prompt: "帮某部电影洗版换中文字幕" },
 ];
 
+const SETUP_QUICK_PROMPTS: readonly { label: string; prompt: string }[] = [
+  {
+    label: "一键全盘体检所有配置",
+    prompt: "请先帮我全面体检当前系统的所有配置，告诉我哪些已经配好、哪些有异常、哪些还没配，以及下一步该怎么做。",
+  },
+  {
+    label: "一条龙配好 OpenList + STRM + Emby",
+    prompt: "帮我一条龙配好 OpenList、本地 STRM 目录、网盘目录对齐和 Emby 媒体库刷新，告诉我需要给你提供什么信息。",
+  },
+  {
+    label: "贴容器配置帮我算路径",
+    prompt: "我想把巡影、OpenList 和 Emby 的容器挂载配置贴给你，请告诉我你需要看哪些信息，帮我算出并填好所有路径。",
+  },
+  {
+    label: "检查资源检索与偏好设置",
+    prompt: "请帮我检查 TMDB、PanSou、Prowlarr、选源偏好和豆瓣想看配置是否完整可用。",
+  },
+];
+
 const TOOL_LABELS: Readonly<Record<string, string>> = {
   search_media: "影视搜索",
   query_library: "媒体库查询",
@@ -124,6 +147,13 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   manage_strm_and_emby: "STRM 与 Emby 操控",
   manage_library_files: "网盘文件与去重管理",
   inspect_system_logs: "排查系统日志",
+  audit_system_setup: "全盘配置体检",
+  configure_strm_root: "配置本地 STRM 目录",
+  configure_openlist: "配置并测试 OpenList",
+  align_and_manage_strm_mappings: "对齐与管理目录映射",
+  configure_strm_rules: "配置刮削与防误删规则",
+  configure_media_server: "配置并测试媒体服务器",
+  configure_core_services: "配置核心服务与偏好",
 };
 
 const CHANNEL_FILTERS: readonly { value: AssistantChannelFilter; label: string }[] = [
@@ -185,8 +215,11 @@ function formatMessageTime(iso: string, includeYear = false): string {
 }
 
 function formatConversationLabel(channel: AssistantChannel, conversationId: string): string {
-  if (channel === "web" && conversationId === "web-default") {
+  if (channel === "web" && conversationId === DEFAULT_WEB_CONVERSATION_ID) {
     return "网页默认会话";
+  }
+  if (channel === "web" && conversationId === SETUP_WEB_CONVERSATION_ID) {
+    return "帮我配置（配置管家）";
   }
   if (conversationId.length <= 20) {
     return conversationId;
@@ -368,8 +401,13 @@ function ToolReceiptsDetails({
 
 export function AssistantChat() {
   const [viewMode, setViewMode] = useState<AssistantViewMode>("chat");
+  const activeChatMode: AssistantChatMode = viewMode === "setup" ? "setup" : "general";
+  const activeConversationId =
+    activeChatMode === "setup" ? SETUP_WEB_CONVERSATION_ID : DEFAULT_WEB_CONVERSATION_ID;
+  const activeConversationIdRef = useRef<string>(activeConversationId);
+  activeConversationIdRef.current = activeConversationId;
 
-  // 当前对话状态
+  // 当前对话 / 配置管家状态（按 activeConversationId 自动隔离切换）
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [summary, setSummary] = useState<string | null>(null);
   const [isDemo, setIsDemo] = useState(false);
@@ -404,14 +442,23 @@ export function AssistantChat() {
   }, [selectedSessionId]);
 
   useEffect(() => {
-    let active = true;
+    if (viewMode === "archive") return;
+    const controller = new AbortController();
+    const targetConvId = activeConversationId;
     const loadHistory = async () => {
       setLoadingHistory(true);
       setErrorMessage(null);
+      setStatusNote(null);
+      setMessages([]);
+      setSummary(null);
+      setInputText("");
       try {
-        const res = await fetch("/api/assistant/chat", { cache: "no-store" });
+        const res = await fetch(
+          `/api/assistant/chat?conversationId=${encodeURIComponent(targetConvId)}`,
+          { cache: "no-store", signal: controller.signal },
+        );
         const data = (await res.json().catch(() => ({}))) as GetHistoryResponse;
-        if (!active) return;
+        if (controller.signal.aborted || activeConversationIdRef.current !== targetConvId) return;
         if (!res.ok) {
           throw new Error(data.error ?? `加载对话历史失败（状态码 ${res.status}）`);
         }
@@ -419,20 +466,20 @@ export function AssistantChat() {
         setSummary(typeof data.summary === "string" && data.summary.trim() ? data.summary : null);
         setIsDemo(Boolean(data.isDemo));
       } catch (error) {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setErrorMessage(error instanceof Error ? error.message : "加载对话历史失败，请稍后重试。");
       } finally {
-        if (active) setLoadingHistory(false);
+        if (!controller.signal.aborted) setLoadingHistory(false);
       }
     };
     void loadHistory();
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, []);
+  }, [activeConversationId, viewMode]);
 
   useEffect(() => {
-    if (viewMode === "chat") {
+    if (viewMode === "chat" || viewMode === "setup") {
       listEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }
   }, [messages.length, sending, viewMode]);
@@ -536,6 +583,8 @@ export function AssistantChat() {
   const sendMessage = async (rawText: string) => {
     const trimmed = rawText.trim();
     if (!trimmed || sending || clearing || isDemo) return;
+    const targetConvId = activeConversationId;
+    const targetMode = activeChatMode;
 
     setSending(true);
     setErrorMessage(null);
@@ -554,11 +603,20 @@ export function AssistantChat() {
       const res = await fetch("/api/assistant/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: trimmed }),
+        body: JSON.stringify({
+          conversationId: targetConvId,
+          mode: targetMode,
+          message: trimmed,
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as PostChatResponse;
       if (!res.ok) {
         throw new Error(data.error ?? `发送失败（状态码 ${res.status}）`);
+      }
+
+      if (activeConversationIdRef.current !== targetConvId) {
+        setArchiveReloadNonce((n) => n + 1);
+        return;
       }
 
       const assistantReply: ChatMessageItem = {
@@ -574,9 +632,11 @@ export function AssistantChat() {
       setMessages((prev) => [...prev, assistantReply]);
       setArchiveReloadNonce((n) => n + 1);
     } catch (error) {
-      setMessages((prev) => prev.filter((item) => item.id !== optimisticUser.id));
-      setInputText(trimmed);
-      setErrorMessage(error instanceof Error ? error.message : "发送指令失败，请稍后重试。");
+      if (activeConversationIdRef.current === targetConvId) {
+        setMessages((prev) => prev.filter((item) => item.id !== optimisticUser.id));
+        setInputText(trimmed);
+        setErrorMessage(error instanceof Error ? error.message : "发送指令失败，请稍后重试。");
+      }
     } finally {
       setSending(false);
     }
@@ -584,21 +644,29 @@ export function AssistantChat() {
 
   const clearConversation = async () => {
     if (sending || clearing || isDemo) return;
+    const targetConvId = activeConversationId;
     setClearing(true);
     setErrorMessage(null);
     setStatusNote(null);
     try {
-      const res = await fetch("/api/assistant/chat", { method: "DELETE" });
+      const res = await fetch(
+        `/api/assistant/chat?conversationId=${encodeURIComponent(targetConvId)}`,
+        { method: "DELETE" },
+      );
       const data = (await res.json().catch(() => ({}))) as { cleared?: boolean; error?: string };
       if (!res.ok) {
         throw new Error(data.error ?? `清空对话失败（状态码 ${res.status}）`);
       }
-      setMessages([]);
-      setSummary(null);
+      if (activeConversationIdRef.current === targetConvId) {
+        setMessages([]);
+        setSummary(null);
+        setStatusNote("已开启新对话，旧记录已归档至「全渠道对话存档」，随时可回看。");
+      }
       setArchiveReloadNonce((n) => n + 1);
-      setStatusNote("已开启新对话，旧记录已归档至「全渠道对话存档」，随时可回看。");
     } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "清空对话失败，请稍后重试。");
+      if (activeConversationIdRef.current === targetConvId) {
+        setErrorMessage(error instanceof Error ? error.message : "清空对话失败，请稍后重试。");
+      }
     } finally {
       setClearing(false);
     }
@@ -650,6 +718,8 @@ export function AssistantChat() {
   };
 
   const controlsDisabled = sending || clearing || isDemo;
+  const activePrompts = viewMode === "setup" ? SETUP_QUICK_PROMPTS : QUICK_PROMPTS;
+  const isChatLikeView = viewMode === "chat" || viewMode === "setup";
   const totalPages = Math.max(1, Math.ceil(archiveTotal / ARCHIVE_PAGE_SIZE));
   const activeSessionDetail = selectedSessionId
     ? (sessions.find((item) => item.id === selectedSessionId) ?? null)
@@ -699,9 +769,10 @@ export function AssistantChat() {
               aria-selected={viewMode === "chat"}
               className={`filter-pill${viewMode === "chat" ? " is-active" : ""}`}
               onClick={() => setViewMode("chat")}
+              disabled={sending || clearing}
               style={{
                 border: "none",
-                cursor: "pointer",
+                cursor: sending || clearing ? "not-allowed" : "pointer",
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 6,
@@ -713,12 +784,31 @@ export function AssistantChat() {
             <button
               type="button"
               role="tab"
+              aria-selected={viewMode === "setup"}
+              className={`filter-pill${viewMode === "setup" ? " is-active" : ""}`}
+              onClick={() => setViewMode("setup")}
+              disabled={sending || clearing}
+              style={{
+                border: "none",
+                cursor: sending || clearing ? "not-allowed" : "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <Wrench size={13} aria-hidden />
+              帮我配置
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={viewMode === "archive"}
               className={`filter-pill${viewMode === "archive" ? " is-active" : ""}`}
               onClick={() => setViewMode("archive")}
+              disabled={sending || clearing}
               style={{
                 border: "none",
-                cursor: "pointer",
+                cursor: sending || clearing ? "not-allowed" : "pointer",
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 6,
@@ -729,7 +819,7 @@ export function AssistantChat() {
             </button>
           </div>
 
-          {viewMode === "chat" ? (
+          {isChatLikeView ? (
             <button
               type="button"
               className="ghost-button danger"
@@ -757,8 +847,25 @@ export function AssistantChat() {
         />
       ) : null}
 
-      {viewMode === "chat" ? (
+      {isChatLikeView ? (
         <>
+          {viewMode === "setup" ? (
+            <div
+              style={{
+                padding: "10px 14px",
+                borderRadius: "var(--radius-card)",
+                background: "rgba(30, 215, 96, 0.08)",
+                border: "1px solid rgba(30, 215, 96, 0.28)",
+                fontSize: 13,
+                color: "var(--text-soft)",
+                lineHeight: 1.55,
+              }}
+            >
+              <strong style={{ color: "var(--accent)" }}>专职配置管家模式：</strong>
+              只负责全盘体检、路径换算、教您获取令牌并直接代您写入配置与实测验收。您可直接粘贴
+              docker-compose.yml / 容器挂载信息、OpenList 令牌或 Emby API 密钥，敏感凭证写入存档前会自动脱敏。
+            </div>
+          ) : null}
           {errorMessage ? <StatusBanner tone="error" message={errorMessage} /> : null}
           {statusNote ? <StatusBanner tone="success" message={statusNote} /> : null}
 
@@ -814,15 +921,23 @@ export function AssistantChat() {
               </div>
             ) : messages.length === 0 ? (
               <div className="quiet-state compact" style={{ gap: 14 }}>
-                <Sparkles size={24} style={{ color: "var(--accent)" }} aria-hidden />
-                <strong>开始与巡影智能体对话</strong>
-                <p style={{ maxWidth: 480 }}>
-                  你可以直接输入自然语言指令、粘贴 115 / 夸克 / 光鸭 / 天翼 / UC / 123 分享链接或磁力链接，或点击下方常用指令快速开始：
+                {viewMode === "setup" ? (
+                  <Wrench size={24} style={{ color: "var(--accent)" }} aria-hidden />
+                ) : (
+                  <Sparkles size={24} style={{ color: "var(--accent)" }} aria-hidden />
+                )}
+                <strong>
+                  {viewMode === "setup" ? "开始让配置管家帮你体检与代配" : "开始与巡影智能体对话"}
+                </strong>
+                <p style={{ maxWidth: 520 }}>
+                  {viewMode === "setup"
+                    ? "点击下方「一键全盘体检所有配置」，我会自动检查网盘、OpenList、STRM、Emby、TMDB 与 PanSou 状态，并一步一步教您拿令牌、直接帮您填好测通："
+                    : "你可以直接输入自然语言指令、粘贴 115 / 夸克 / 光鸭 / 天翼 / UC / 123 分享链接或磁力链接，或点击下方常用指令快速开始："}
                 </p>
                 <div
                   style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" }}
                 >
-                  {QUICK_PROMPTS.map((item) => (
+                  {activePrompts.map((item) => (
                     <button
                       key={item.label}
                       type="button"
@@ -865,7 +980,7 @@ export function AssistantChat() {
                       ) : (
                         <Bot size={13} style={{ color: "var(--accent)" }} aria-hidden />
                       )}
-                      <span>{isUser ? "我" : "AI 助手"}</span>
+                      <span>{isUser ? "我" : viewMode === "setup" ? "配置管家" : "AI 助手"}</span>
                       {timeLabel ? <span>· {timeLabel}</span> : null}
                     </div>
 
@@ -926,7 +1041,11 @@ export function AssistantChat() {
                 }}
               >
                 <LoaderCircle size={14} className="spin" aria-hidden />
-                <span>智能体正在思考并调用工具处理中…</span>
+                <span>
+                  {viewMode === "setup"
+                    ? "配置管家正在体检与写入配置…"
+                    : "智能体正在思考并调用工具处理中…"}
+                </span>
               </div>
             ) : null}
 
@@ -935,7 +1054,7 @@ export function AssistantChat() {
 
           {messages.length > 0 ? (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {QUICK_PROMPTS.map((item) => (
+              {activePrompts.map((item) => (
                 <button
                   key={item.label}
                   type="button"
@@ -971,13 +1090,15 @@ export function AssistantChat() {
               onKeyDown={handleKeyDown}
               disabled={controlsDisabled}
               rows={2}
-              maxLength={4000}
+              maxLength={12000}
               placeholder={
                 isDemo
                   ? "演示模式下不可发送消息"
-                  : "输入指令或粘贴分享链接 / 磁力链接（回车发送，Shift+回车换行）"
+                  : viewMode === "setup"
+                    ? "输入配置需求，或直接粘贴 OpenList 令牌、Emby 密钥、docker-compose.yml 容器配置（敏感凭证落库存档时自动脱敏）"
+                    : "输入指令或粘贴分享链接 / 磁力链接（回车发送，Shift+回车换行）"
               }
-              aria-label="向 AI 助手发送消息"
+              aria-label={viewMode === "setup" ? "向配置管家发送消息" : "向 AI 助手发送消息"}
               style={{
                 flex: 1,
                 minHeight: 44,

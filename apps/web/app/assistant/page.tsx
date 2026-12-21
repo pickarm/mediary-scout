@@ -56,7 +56,7 @@ async function AssistantSurface({ searchParams }: { searchParams: Promise<{ w?: 
         <div className="section-heading library-heading">
           <div>
             <h1>AI 助手</h1>
-            <p>统一智能体对话工作台：查库补缺、追更搜片、任务排障、豆瓣同步与链接直转</p>
+            <p>统一智能体对话工作台：查库补缺、追更搜片、任务排障、链接直转与专职 AI 配置管家</p>
           </div>
         </div>
         <AssistantChat />
