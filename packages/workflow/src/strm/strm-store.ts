@@ -136,6 +136,16 @@ export interface StrmStore {
     opts?: { seasonNumber?: number | null; status?: StrmEntryStatus },
   ): Promise<StrmEntryRecord[]>;
   upsertEntry(entry: StrmEntryRecord): Promise<StrmEntryRecord>;
+  relocateEntry?(
+    accountId: string,
+    entryId: string,
+    patch: {
+      localStrmPath: string;
+      openlistPath: string;
+      strmHash: string;
+      updatedAt?: string;
+    },
+  ): Promise<StrmEntryRecord | null>;
   updateEntryStatus(
     accountId: string,
     entryId: string,
@@ -1153,6 +1163,38 @@ export class PostgresStrmStore implements StrmStore {
       throw new Error("保存 STRM 账本条目后未返回数据行。");
     }
     return mapEntryRow(row);
+  }
+
+  async relocateEntry(
+    accountId: string,
+    entryId: string,
+    patch: {
+      localStrmPath: string;
+      openlistPath: string;
+      strmHash: string;
+      updatedAt?: string;
+    },
+  ): Promise<StrmEntryRecord | null> {
+    await this.ensureSchema();
+    const res = await this.db.query<StrmEntryRow>(
+      `UPDATE strm_entries
+       SET local_strm_path = $3,
+           openlist_path = $4,
+           strm_hash = $5,
+           updated_at = $6
+       WHERE account_id = $1 AND id = $2
+       RETURNING *`,
+      [
+        accountId,
+        entryId,
+        patch.localStrmPath,
+        patch.openlistPath,
+        patch.strmHash,
+        patch.updatedAt ?? new Date().toISOString(),
+      ],
+    );
+    const row = res.rows[0];
+    return row ? mapEntryRow(row) : null;
   }
 
   async updateEntryStatus(

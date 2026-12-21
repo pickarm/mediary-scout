@@ -52,6 +52,7 @@ export async function PUT(request: NextRequest): Promise<Response> {
       envDefaultStrmRoot: status.envDefaultStrmRoot,
       sentinelHealthy: status.sentinelHealthy,
       sentinelMessage: status.sentinelMessage,
+      ...(status.pathChangeOffer ? { pathChangeOffer: status.pathChangeOffer } : {}),
       canEdit: true,
     });
   } catch (error) {

@@ -4,6 +4,14 @@ import { useEffect, useState } from "react";
 import { Check, FolderCog, LoaderCircle, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { useRouter } from "../lib/use-router";
 
+interface StrmPathChangeOffer {
+  kind: "root_change" | "mapping_local_change" | "openlist_url_change" | "emby_prefix_change";
+  title: string;
+  summary: string;
+  fromPath?: string;
+  toPath?: string;
+}
+
 interface StrmRootApiResponse {
   ok: boolean;
   error?: string;
@@ -13,6 +21,7 @@ interface StrmRootApiResponse {
   envDefaultStrmRoot?: string;
   sentinelHealthy?: boolean;
   sentinelMessage?: string;
+  pathChangeOffer?: StrmPathChangeOffer | null;
   canEdit?: boolean;
 }
 
@@ -48,6 +57,8 @@ export function StrmRootConfigForm({
   const [sentinelMessage, setSentinelMessage] = useState(initialSentinelMessage);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [pathOffer, setPathOffer] = useState<StrmPathChangeOffer | null>(null);
+  const [syncingOffer, setSyncingOffer] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -86,6 +97,7 @@ export function StrmRootConfigForm({
     else setSaving(true);
     setNotice(null);
     setError(null);
+    setPathOffer(null);
 
     try {
       const res = await fetch("/api/settings/strm-root", {
@@ -104,6 +116,9 @@ export function StrmRootConfigForm({
       if (data.envDefaultStrmRoot) setDefaultRoot(data.envDefaultStrmRoot);
       if (typeof data.sentinelHealthy === "boolean") setSentinelHealthy(data.sentinelHealthy);
       if (typeof data.sentinelMessage === "string") setSentinelMessage(data.sentinelMessage);
+      if (data.pathChangeOffer && data.pathChangeOffer.fromPath) {
+        setPathOffer(data.pathChangeOffer);
+      }
       setNotice(
         isReset
           ? `已恢复默认目录（${data.strmRoot || defaultRoot}），后续 STRM 生成与巡检将立即生效。`
@@ -115,6 +130,39 @@ export function StrmRootConfigForm({
     } finally {
       setSaving(false);
       setResetting(false);
+    }
+  };
+
+  const handleConfirmRootSync = async () => {
+    if (!pathOffer?.fromPath || syncingOffer) return;
+    setSyncingOffer(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/strm/path-sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "migrate_root",
+          fromPath: pathOffer.fromPath,
+          toPath: pathOffer.toPath || effectiveRoot,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        summary?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setError(data.error || "同步复制旧目录文件失败，请检查目录读写权限后重试。");
+        return;
+      }
+      setPathOffer(null);
+      setNotice(data.summary || "旧目录中的刮削与 STRM 文件已同步复制到新目录。");
+      router.refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "网络异常，同步文件失败。");
+    } finally {
+      setSyncingOffer(false);
     }
   };
 
@@ -222,6 +270,54 @@ export function StrmRootConfigForm({
           </p>
         ) : null}
       </div>
+
+      {pathOffer ? (
+        <div
+          role="status"
+          data-testid="strm-root-path-offer"
+          style={{
+            marginTop: 12,
+            padding: "12px 14px",
+            borderRadius: 10,
+            border: "1px solid rgba(255, 164, 43, 0.45)",
+            background: "rgba(255, 164, 43, 0.08)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div>
+            <strong style={{ fontSize: 13.5, color: "var(--warning)" }}>{pathOffer.title}</strong>
+            <p className="panel-note" style={{ marginTop: 4, color: "var(--text-soft)" }}>
+              {pathOffer.summary}
+            </p>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <button
+              type="button"
+              className="primary-button"
+              data-testid="btn-strm-root-sync-confirm"
+              disabled={syncingOffer}
+              onClick={() => void handleConfirmRootSync()}
+            >
+              {syncingOffer ? (
+                <LoaderCircle size={14} className="spin" aria-hidden />
+              ) : (
+                <Check size={14} aria-hidden />
+              )}
+              {syncingOffer ? "正在安全复制…" : "一键同步复制到新目录"}
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={syncingOffer}
+              onClick={() => setPathOffer(null)}
+            >
+              暂不同步
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {notice ? (
         <p className="panel-note" role="status" style={{ marginTop: 10, color: "var(--accent)" }}>

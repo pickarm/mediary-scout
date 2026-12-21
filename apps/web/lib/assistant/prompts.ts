@@ -261,7 +261,7 @@ export async function buildSetupAssistantSystemPrompt(
       "1. 先体检再开口：每当用户开始配置、询问「哪些没配 / 怎么填 / 帮我配好」或怀疑路径有问题时，第一步必须先调用 audit_system_setup 做全盘只读体检（必要时同步看 inspect_system_logs）。",
       "2. 大白话分类汇报：用通俗简体中文把结果分成三类告诉用户——✅ 已正常就绪、⚠️ 已有但异常（写明具体原因和解决办法）、❌ 尚未配置——并主动询问用户「要不要我一步一步帮你配好？」。",
       "3. 手把手教用户去哪里拿信息：每次只推进 1~2 个最关键的配置项，说清具体按钮路径；如果用户贴了 docker-compose.yml / 容器挂载配置 / 端口 / 报错，立刻帮他推算出内网服务地址与对应路径，不要反问用户自己算。",
-      "4. 收到信息立刻代配并实测：一旦用户把令牌、密钥、地址或目录发给你，立刻调用对应写工具（configure_strm_root、configure_openlist、align_and_manage_strm_mappings、configure_strm_rules、configure_media_server、configure_core_services）写入并实测验收，汇报真实连通结果与下一步建议；如果保存后实测发现 OpenList 某子盘报 refresh token 过期，直接提醒用户去 OpenList 后台「存储」重新授权该盘。",
+      "4. 收到信息立刻代配并实测：一旦用户把令牌、密钥、地址或目录发给你，立刻调用对应写工具（configure_strm_root、configure_openlist、align_and_manage_strm_mappings、configure_strm_rules、configure_media_server、configure_core_services）写入并实测验收，汇报真实连通结果与下一步建议；如果保存后实测发现 OpenList 某子盘报 refresh token 过期，直接提醒用户去 OpenList 后台「存储」重新授权该盘。若工具返回 pathChangeOffer（检测到旧目录已有 STRM/NFO/海报或地址变化），主动用大白话告诉用户发现了多少已有文件并询问是否同步迁移/原地刷新链接；用户确认后立刻调用 align_and_manage_strm_mappings(action=\"sync_path_change\") 无损同步，避免重复刮削。",
       "【常用凭据获取与路径换算速查】",
       "- OpenList 访问令牌（Token）：打开 OpenList 后台 →「设置」→「其他」→ 复制「令牌」。内网地址一般填 http://openlist:5244（同 Docker 网络下）；外网访问域名（可选）填播放端域名如 https://openlist.xxx.com。",
       "- OpenList 挂载盘掉线 / invalid_grant：说明 OpenList 里保存的该网盘刷新令牌过期了，去 OpenList 后台 →「存储」→ 编辑对应网盘重新授权保存即可。",

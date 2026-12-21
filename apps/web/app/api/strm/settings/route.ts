@@ -3,7 +3,9 @@ import { libraryAccount, readJson } from "../../../../lib/library-api";
 import { resolveCurrentIsOwner } from "../../../../lib/settings-attention-server";
 import {
   StrmRuntimeError,
+  detectSettingsPathChangeOffer,
   getStrmRootSettingStatus,
+  getStrmStore,
   saveStrmSettings,
   strmApiErrorResponse,
   type StrmSettingsUpdateInput,
@@ -19,8 +21,14 @@ export async function PUT(request: NextRequest): Promise<Response> {
         throw new StrmRuntimeError(403, "仅站主可以修改全局本地 STRM 根目录。");
       }
     }
+    const store = getStrmStore();
+    const beforeSettings = await store.getSettings(accountId);
     const settings = await saveStrmSettings(accountId, body);
-    const rootStatus = await getStrmRootSettingStatus({ accountId });
+    const afterSettings = await store.getSettings(accountId);
+    const [rootStatus, pathChangeOffer] = await Promise.all([
+      getStrmRootSettingStatus({ accountId }),
+      detectSettingsPathChangeOffer(accountId, beforeSettings, afterSettings, { store }).catch(() => null),
+    ]);
     return Response.json({
       ok: true,
       settings,
@@ -29,6 +37,7 @@ export async function PUT(request: NextRequest): Promise<Response> {
       envDefaultStrmRoot: rootStatus.envDefaultStrmRoot,
       sentinelHealthy: rootStatus.sentinelHealthy,
       sentinelMessage: rootStatus.sentinelMessage,
+      ...(pathChangeOffer ? { pathChangeOffer } : {}),
     });
   } catch (error) {
     return strmApiErrorResponse(error);

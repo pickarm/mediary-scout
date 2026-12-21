@@ -380,6 +380,10 @@
   gap: 4px;
 }
 
+.terminalWrap {
+  position: relative;
+}
+
 .terminal {
   height: 240px;
   overflow-y: auto;
@@ -390,6 +394,31 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.floatingJumpBottom {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(30, 215, 96, 0.55);
+  background: color-mix(in srgb, var(--bg-raised) 88%, #000000);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(6px);
+}
+
+.floatingJumpBottom:hover {
+  background: rgba(30, 215, 96, 0.16);
 }
 
 .terminalEmpty {

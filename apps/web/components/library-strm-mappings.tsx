@@ -36,9 +36,10 @@ import {
   getErrorMessage,
   normalizeLocalSubpath,
   normalizeOpenlistPath,
-  saveStrmSettings,
+  saveStrmSettingsDetailed,
+  syncStrmPathChange,
   testOpenlistConnection,
-  updateStrmMapping,
+  updateStrmMappingDetailed,
   validateLocalSubpath,
   type StrmAutoAlignMatchStrategy,
   type StrmAutoAlignResult,
@@ -48,6 +49,8 @@ import {
   type StrmOpenlistAuthMode,
   type StrmOpenlistBrowseItem,
   type StrmOpenlistTestResult,
+  type StrmPathChangeOffer,
+  type StrmPathSyncRequest,
   type StrmSettingsView,
   type StrmUrlEncodingMode,
 } from "./library-strm-client";
@@ -169,6 +172,8 @@ export function LibraryStrmMappings({
   const [mappingNotice, setMappingNotice] = useState<string | null>(null);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
+  const [pathChangeOffer, setPathChangeOffer] = useState<StrmPathChangeOffer | null>(null);
+  const [syncingPathOffer, setSyncingPathOffer] = useState(false);
 
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browserTarget, setBrowserTarget] = useState<"mapping" | "align">("mapping");
@@ -423,7 +428,7 @@ export function LibraryStrmMappings({
     setConnError(null);
     setConnNotice(null);
     try {
-      const updated = await saveStrmSettings({
+      const { settings: updated, pathChangeOffer: offer } = await saveStrmSettingsDetailed({
         enabled,
         openlistBaseUrl: trimmedUrl,
         openlistAuthMode,
@@ -438,6 +443,9 @@ export function LibraryStrmMappings({
       syncConnectionFromSettings(updated);
       onSettingsSaved(updated);
       setConnNotice("OpenList 连接配置已保存。");
+      if (offer) {
+        setPathChangeOffer(offer);
+      }
     } catch (cause) {
       setConnError(getErrorMessage(cause, "保存 OpenList 连接配置失败。"));
     } finally {
@@ -496,8 +504,11 @@ export function LibraryStrmMappings({
     setMappingNotice(null);
     try {
       if (draft.id) {
-        await updateStrmMapping(draft.id, payload);
+        const { pathChangeOffer: offer } = await updateStrmMappingDetailed(draft.id, payload);
         setMappingNotice(`已更新目录映射：${payload.openlistPath} → ${payload.localSubpath}`);
+        if (offer) {
+          setPathChangeOffer(offer);
+        }
       } else {
         await createStrmMapping(payload);
         setMappingNotice(`已新增目录映射：${payload.openlistPath} → ${payload.localSubpath}`);
@@ -516,7 +527,7 @@ export function LibraryStrmMappings({
     setMappingError(null);
     setMappingNotice(null);
     try {
-      await updateStrmMapping(mapping.id, { enabled: !mapping.enabled });
+      await updateStrmMappingDetailed(mapping.id, { enabled: !mapping.enabled });
       await onMappingsMutated();
     } catch (cause) {
       setMappingError(getErrorMessage(cause, "切换映射开关失败。"));
@@ -555,6 +566,62 @@ export function LibraryStrmMappings({
     if (breadcrumbSegments.length <= 1) return "/";
     return breadcrumbSegments[breadcrumbSegments.length - 2]?.path ?? "/";
   }, [breadcrumbSegments]);
+
+  const handleConfirmPathChangeSync = async () => {
+    if (!pathChangeOffer || syncingPathOffer) return;
+    let payload: StrmPathSyncRequest | null = null;
+    if (
+      pathChangeOffer.kind === "mapping_local_change"
+      && pathChangeOffer.mappingId
+      && pathChangeOffer.fromPath
+    ) {
+      payload = {
+        action: "migrate_mapping_local",
+        mappingId: pathChangeOffer.mappingId,
+        fromLocalSubpath: pathChangeOffer.fromPath,
+        ...(pathChangeOffer.toPath ? { toLocalSubpath: pathChangeOffer.toPath } : {}),
+        ...(pathChangeOffer.fromOpenlistPath
+          ? { fromOpenlistPath: pathChangeOffer.fromOpenlistPath }
+          : {}),
+        ...(pathChangeOffer.toOpenlistPath
+          ? { toOpenlistPath: pathChangeOffer.toOpenlistPath }
+          : {}),
+      };
+    } else if (pathChangeOffer.kind === "openlist_url_change") {
+      payload = {
+        action: "rewrite_openlist_urls",
+        ...(pathChangeOffer.mappingId ? { mappingId: pathChangeOffer.mappingId } : {}),
+        ...(pathChangeOffer.fromOpenlistPath
+          ? { fromOpenlistPath: pathChangeOffer.fromOpenlistPath }
+          : {}),
+        ...(pathChangeOffer.toOpenlistPath
+          ? { toOpenlistPath: pathChangeOffer.toOpenlistPath }
+          : {}),
+      };
+    } else if (pathChangeOffer.kind === "emby_prefix_change" && pathChangeOffer.mappingId) {
+      payload = {
+        action: "refresh_emby_prefix",
+        mappingId: pathChangeOffer.mappingId,
+      };
+    }
+    if (!payload) {
+      setPathChangeOffer(null);
+      return;
+    }
+
+    setSyncingPathOffer(true);
+    setMappingError(null);
+    try {
+      const result = await syncStrmPathChange(payload);
+      setPathChangeOffer(null);
+      setMappingNotice(result.summary);
+      await onMappingsMutated();
+    } catch (cause) {
+      setMappingError(getErrorMessage(cause, "执行路径同步失败，请稍后重试。"));
+    } finally {
+      setSyncingPathOffer(false);
+    }
+  };
 
   return (
     <div className={styles.root}>
@@ -819,6 +886,62 @@ export function LibraryStrmMappings({
             </button>
           </div>
         </div>
+
+        {pathChangeOffer && (
+          <div
+            role="status"
+            data-testid="strm-mapping-path-offer"
+            style={{
+              padding: "12px 14px",
+              borderRadius: 10,
+              border: "1px solid rgba(255, 164, 43, 0.45)",
+              background: "rgba(255, 164, 43, 0.08)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              marginBottom: 12,
+            }}
+          >
+            <div>
+              <strong style={{ fontSize: 13.5, color: "var(--warning)" }}>
+                {pathChangeOffer.title}
+              </strong>
+              <p style={{ marginTop: 4, fontSize: 12.5, color: "var(--text-soft)" }}>
+                {pathChangeOffer.summary}
+              </p>
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <button
+                type="button"
+                className={`primary-button ${styles.compactButton}`}
+                data-testid="btn-strm-mapping-sync-confirm"
+                disabled={syncingPathOffer}
+                onClick={() => void handleConfirmPathChangeSync()}
+              >
+                {syncingPathOffer ? (
+                  <Loader2 size={14} className={styles.spin} />
+                ) : (
+                  <CheckCircle2 size={14} />
+                )}
+                {syncingPathOffer
+                  ? "正在同步…"
+                  : pathChangeOffer.kind === "mapping_local_change"
+                    ? "一键复制同步到新目录"
+                    : pathChangeOffer.kind === "openlist_url_change"
+                      ? "原地刷新 .strm 链接"
+                      : "立即通知 Emby 刷新"}
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={syncingPathOffer}
+                onClick={() => setPathChangeOffer(null)}
+              >
+                暂不同步
+              </button>
+            </div>
+          </div>
+        )}
 
         {alignOpen && (
           <div className={styles.editorBox} data-testid="strm-auto-align-panel">

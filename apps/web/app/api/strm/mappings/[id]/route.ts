@@ -2,6 +2,8 @@ import type { NextRequest } from "next/server";
 import { libraryAccount, LibraryApiError, readJson } from "../../../../../lib/library-api";
 import {
   deleteStrmMapping,
+  detectMappingPathChangeOffer,
+  getStrmStore,
   strmApiErrorResponse,
   updateStrmMapping,
   type StrmMappingUpdateInput,
@@ -24,8 +26,19 @@ export async function PATCH(
     const { id } = await context.params;
     const mappingId = requireIdParam(id);
     const body = (await readJson(request, 32_000)) as unknown as StrmMappingUpdateInput;
+    const store = getStrmStore();
+    const before = await store.getMapping(accountId, mappingId);
     const mapping = await updateStrmMapping(accountId, mappingId, body);
-    return Response.json({ ok: true, mapping });
+    const after = before ? await store.getMapping(accountId, mappingId) : null;
+    const pathChangeOffer =
+      before && after
+        ? await detectMappingPathChangeOffer(accountId, before, after, { store }).catch(() => null)
+        : null;
+    return Response.json({
+      ok: true,
+      mapping,
+      ...(pathChangeOffer ? { pathChangeOffer } : {}),
+    });
   } catch (error) {
     return strmApiErrorResponse(error);
   }

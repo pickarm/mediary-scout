@@ -21,6 +21,7 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
+import { useSmartLogScroll } from "./use-smart-log-scroll";
 import type { SafeLibraryStorage } from "./library-scan-client";
 import {
   MAX_VISIBLE_STRM_LOGS,
@@ -98,7 +99,6 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
     "connecting",
   );
   const [logFilter, setLogFilter] = useState<StrmLogFilter>("all");
-  const [autoScroll, setAutoScroll] = useState(true);
   const [logsCollapsed, setLogsCollapsed] = useState(false);
 
   const [pendingAction, setPendingAction] = useState<StrmRunAction | null>(null);
@@ -106,7 +106,6 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const terminalRef = useRef<HTMLDivElement | null>(null);
   const lastSeqRef = useRef(0);
   const clearedSeqRef = useRef(0);
   const wasActiveRef = useRef(false);
@@ -375,32 +374,20 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
 
   const lastVisibleLogSeq = filteredLogs[filteredLogs.length - 1]?.seq ?? 0;
 
-  useEffect(() => {
-    if (!autoScroll || logsCollapsed) return;
-    const node = terminalRef.current;
-    if (node) {
-      node.scrollTop = node.scrollHeight;
-    }
-  }, [filteredLogs.length, lastVisibleLogSeq, autoScroll, logsCollapsed]);
-
-  const handleTerminalScroll = () => {
-    const node = terminalRef.current;
-    if (!node) return;
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-    if (distance > 36 && autoScroll) {
-      setAutoScroll(false);
-    } else if (distance <= 12 && !autoScroll) {
-      setAutoScroll(true);
-    }
-  };
-
-  const jumpToBottom = () => {
-    setAutoScroll(true);
-    const node = terminalRef.current;
-    if (node) {
-      node.scrollTop = node.scrollHeight;
-    }
-  };
+  const {
+    containerRef: terminalRef,
+    isFollowing: autoScroll,
+    unreadCount: unreadLogCount,
+    setFollowing: setAutoScroll,
+    handleScroll: handleTerminalScroll,
+    jumpToBottom,
+  } = useSmartLogScroll<HTMLDivElement>({
+    latestKey: lastVisibleLogSeq,
+    totalCount: filteredLogs.length,
+    enabled: !logsCollapsed,
+    defaultFollowing: true,
+    resetKey: logFilter,
+  });
 
   const handleClearLogs = () => {
     clearedSeqRef.current = Math.max(clearedSeqRef.current, lastSeqRef.current);
@@ -900,36 +887,50 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
               </div>
             </div>
 
-            <div
-              ref={terminalRef}
-              className={styles.terminal}
-              onScroll={handleTerminalScroll}
-              data-testid="strm-log-terminal"
-              role="log"
-              aria-live="polite"
-            >
-              {filteredLogs.length === 0 ? (
-                <div className={styles.terminalEmpty}>
-                  暂无匹配日志；点击「一键存量生成与补缺刮削」或触发同步、刮削、反向删片后，这里会实时刷出每一步细节。
-                </div>
-              ) : (
-                filteredLogs.map((entry) => (
-                  <div key={entry.seq} className={styles.logRow}>
-                    <span className={styles.logTime}>[{formatClock(entry.timestamp)}]</span>
-                    <span className={`${styles.logStage} ${styles[`stage_${entry.stage}`] ?? ""}`}>
-                      {STAGE_LABELS[entry.stage]}
-                    </span>
-                    <LogLevelIcon level={entry.level} />
-                    <span
-                      className={`${styles.logMessage} ${styles[`level_${entry.level}`] ?? ""}`}
-                      title={
-                        entry.fileName ? `${entry.fileName} — ${entry.message}` : entry.message
-                      }
-                    >
-                      {entry.fileName ? `[${entry.fileName}] ${entry.message}` : entry.message}
-                    </span>
+            <div className={styles.terminalWrap}>
+              <div
+                ref={terminalRef}
+                className={styles.terminal}
+                onScroll={handleTerminalScroll}
+                data-testid="strm-log-terminal"
+                role="log"
+                aria-live="polite"
+              >
+                {filteredLogs.length === 0 ? (
+                  <div className={styles.terminalEmpty}>
+                    暂无匹配日志；点击「一键存量生成与补缺刮削」或触发同步、刮削、反向删片后，这里会实时刷出每一步细节。
                   </div>
-                ))
+                ) : (
+                  filteredLogs.map((entry) => (
+                    <div key={entry.seq} className={styles.logRow}>
+                      <span className={styles.logTime}>[{formatClock(entry.timestamp)}]</span>
+                      <span className={`${styles.logStage} ${styles[`stage_${entry.stage}`] ?? ""}`}>
+                        {STAGE_LABELS[entry.stage]}
+                      </span>
+                      <LogLevelIcon level={entry.level} />
+                      <span
+                        className={`${styles.logMessage} ${styles[`level_${entry.level}`] ?? ""}`}
+                        title={
+                          entry.fileName ? `${entry.fileName} — ${entry.message}` : entry.message
+                        }
+                      >
+                        {entry.fileName ? `[${entry.fileName}] ${entry.message}` : entry.message}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+              {!autoScroll && filteredLogs.length > 0 && (
+                <button
+                  type="button"
+                  className={styles.floatingJumpBottom}
+                  data-testid="btn-strm-floating-bottom"
+                  onClick={jumpToBottom}
+                >
+                  <ArrowDown size={13} />
+                  回到底部
+                  {unreadLogCount > 0 ? `（+${unreadLogCount > 99 ? "99+" : unreadLogCount} 条新日志）` : ""}
+                </button>
               )}
             </div>
           </div>

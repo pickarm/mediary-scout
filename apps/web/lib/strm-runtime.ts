@@ -118,6 +118,16 @@ import { getLibraryPool } from "./library-runtime";
 import { sendMessagingNotifications } from "./messaging/proactive-notify";
 import { redactSensitiveString } from "./system-log-redact";
 import {
+  buildMappingChangeOffer,
+  buildOpenlistSettingsChangeOffer,
+  buildRootChangeOffer,
+  executeStrmPathSync,
+  listAllStrmEntriesPaged,
+  type StrmPathChangeOffer,
+  type StrmPathSyncRequest,
+  type StrmPathSyncResult,
+} from "./strm-path-migration";
+import {
   getAccountScopedSettings,
   getLibraryStorageExecutor,
   getTmdbAccesses,
@@ -141,7 +151,10 @@ export interface ResolvedStrmRootInfo {
 export interface StrmRootSettingStatus extends ResolvedStrmRootInfo {
   sentinelHealthy: boolean;
   sentinelMessage: string;
+  pathChangeOffer?: StrmPathChangeOffer | null;
 }
+
+export type { StrmPathChangeOffer, StrmPathSyncRequest, StrmPathSyncResult };
 
 const STRM_ROOT_CACHE_TTL_MS = 15_000;
 const FORBIDDEN_EXACT_UNIX_ROOTS = new Set([
@@ -823,6 +836,7 @@ export async function saveStrmRootDirSetting(
   }
 
   const repo = deps?.repository ?? getWorkflowRepository();
+  const previousInfo = await resolveConfiguredStrmRootInfo(repo);
   if (validated) {
     await repo.setSetting(STRM_LOCAL_ROOT_SETTING_KEY, validated);
   } else {
@@ -844,6 +858,10 @@ export async function saveStrmRootDirSetting(
 
   const entriesActive = await resolveActiveEntryCountSafe(deps);
   const sentinel = await inspectMountSentinel(effectiveRoot, entriesActive, entriesActive === 0);
+  const pathChangeOffer =
+    !isRehearsalMode() && !isDemoMode() && previousInfo.strmRoot !== effectiveRoot
+      ? await buildRootChangeOffer(previousInfo.strmRoot, effectiveRoot).catch(() => null)
+      : null;
   return {
     strmRoot: effectiveRoot,
     source,
@@ -851,6 +869,7 @@ export async function saveStrmRootDirSetting(
     envDefaultStrmRoot,
     sentinelHealthy: sentinel.healthy,
     sentinelMessage: sentinel.message,
+    ...(pathChangeOffer ? { pathChangeOffer } : {}),
   };
 }
 
@@ -1873,6 +1892,83 @@ export async function createStrmMapping(
 }
 
 /** 更新已有目录映射（支持局部 PATCH 更新）。 */
+export async function detectSettingsPathChangeOffer(
+  accountId: string,
+  before: StrmSettingsRecord,
+  after: StrmSettingsRecord,
+  deps?: { store?: StrmStore },
+): Promise<StrmPathChangeOffer | null> {
+  if (isDemoMode() || isRehearsalMode()) return null;
+  const store = deps?.store ?? getStrmStore();
+  const entries = await listAllStrmEntriesPaged(store, accountId, { status: "active" });
+  return buildOpenlistSettingsChangeOffer({
+    before,
+    after,
+    entriesCount: entries.length,
+  });
+}
+
+export async function detectMappingPathChangeOffer(
+  accountId: string,
+  before: StrmDirectoryMapping,
+  after: StrmDirectoryMapping,
+  deps?: { store?: StrmStore; strmRoot?: string },
+): Promise<StrmPathChangeOffer | null> {
+  if (isDemoMode() || isRehearsalMode()) return null;
+  const store = deps?.store ?? getStrmStore();
+  const strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot());
+  const entries = await listAllStrmEntriesPaged(store, accountId, { mappingId: after.id });
+  return buildMappingChangeOffer({
+    strmRoot,
+    before,
+    after,
+    entriesCount: entries.length,
+  });
+}
+
+/**
+ * 执行路径变更后的本地文件/链接/台账无损同步（保留原文件、避免重刮）。
+ */
+export async function runStrmPathSync(
+  accountId: string,
+  req: StrmPathSyncRequest,
+  deps?: {
+    store?: StrmStore;
+    strmRoot?: string;
+    repository?: Pick<WorkflowRepository, "getSetting">;
+  },
+): Promise<StrmPathSyncResult> {
+  if (isDemoMode()) {
+    throw new StrmRuntimeError(403, "演示模式只读，无法执行路径同步。");
+  }
+  if (isRehearsalMode()) {
+    throw new StrmRuntimeError(403, "演练隔离模式禁止写入本地 STRM 目录或修改台账。");
+  }
+  const store = deps?.store ?? getStrmStore();
+  const strmRoot = deps?.strmRoot ?? (await resolveConfiguredStrmRoot(deps?.repository));
+  const repo = deps?.repository ?? getAccountScopedSettings(accountId, getWorkflowRepository());
+  const logger = createStrmLogger(accountId);
+  try {
+    return await executeStrmPathSync(accountId, req, {
+      store,
+      strmRoot,
+      validateRootInput: validateStrmRootDirInput,
+      assertWritableRoot: assertStrmRootDirectoryWritable,
+      refreshServers: refreshConfiguredMediaServers,
+      settingsRepository: repo,
+      onLog: (level, message) => {
+        logger.log({ stage: "sync", level, message });
+      },
+    });
+  } catch (error) {
+    if (error instanceof StrmRuntimeError) throw error;
+    throw new StrmRuntimeError(
+      400,
+      error instanceof Error ? error.message : "路径同步执行失败。",
+    );
+  }
+}
+
 export async function updateStrmMapping(
   accountId: string,
   mappingId: string,

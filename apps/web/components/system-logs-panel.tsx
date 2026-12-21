@@ -4,6 +4,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
   CheckCheck,
   Copy,
   Download,
@@ -13,6 +14,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import { useSmartLogScroll } from "./use-smart-log-scroll";
 import {
   SYSTEM_LOG_CATEGORY_LABELS,
   type SystemLogCategory,
@@ -39,7 +41,6 @@ const AUTO_REFRESH_INTERVAL_MS = 5_000;
 const META_REFRESH_INTERVAL_MS = 15_000;
 const META_POLL_DEDUPE_MS = 10_000;
 const SEARCH_DEBOUNCE_MS = 250;
-const NEAR_BOTTOM_THRESHOLD_PX = 48;
 
 const CATEGORY_LABELS = SYSTEM_LOG_CATEGORY_LABELS;
 
@@ -415,7 +416,7 @@ export function SystemLogsPanel({
   const [levelFilter, setLevelFilter] = useState<"" | SystemLogLevel>("");
   const [keyword, setKeyword] = useState("");
   const [debouncedKeyword, setDebouncedKeyword] = useState("");
-  const [autoScroll, setAutoScroll] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
   const [selectedDownloadFile, setSelectedDownloadFile] = useState("");
 
   const [loading, setLoading] = useState(true);
@@ -426,16 +427,11 @@ export function SystemLogsPanel({
   const [errorMeta, setErrorMeta] = useState<SystemErrorMetaResponse | null>(initialErrorMeta);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [lastUpdatedAt, setLastUpdatedAt] = useState<string | null>(null);
-  const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
 
-  const viewportRef = useRef<HTMLDivElement | null>(null);
   const logsRequestSeqRef = useRef(0);
   const logsAbortRef = useRef<AbortController | null>(null);
   const metaEpochRef = useRef(0);
   const metaAbortRef = useRef<AbortController | null>(null);
-  const isNearBottomRef = useRef(true);
-  const prevFingerprintRef = useRef("");
-  const prevAutoScrollRef = useRef(false);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
@@ -660,60 +656,20 @@ export function SystemLogsPanel({
     return `${visibleEntries.length}:${firstId}:${lastId}`;
   }, [visibleEntries]);
 
-  const scrollToBottom = useCallback(() => {
-    const node = viewportRef.current;
-    if (!node) return;
-    isNearBottomRef.current = true;
-    setHasUnseenBelow(false);
-    node.scrollTop = node.scrollHeight;
-  }, []);
-
-  const handleViewportScroll = useCallback(() => {
-    const node = viewportRef.current;
-    if (!node) return;
-    const distance = node.scrollHeight - node.scrollTop - node.clientHeight;
-    const nearBottom = distance <= NEAR_BOTTOM_THRESHOLD_PX;
-    isNearBottomRef.current = nearBottom;
-    if (nearBottom) {
-      setHasUnseenBelow(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const justEnabled = autoScroll && !prevAutoScrollRef.current;
-    prevAutoScrollRef.current = autoScroll;
-    if (!autoScroll) {
-      prevFingerprintRef.current = listFingerprint;
-      setHasUnseenBelow(false);
-      return;
-    }
-
-    const fingerprintChanged = listFingerprint !== prevFingerprintRef.current;
-    prevFingerprintRef.current = listFingerprint;
-    if (!justEnabled && !fingerprintChanged) return;
-
-    const node = viewportRef.current;
-    if (!node) return;
-
-    if (justEnabled) {
-      isNearBottomRef.current = true;
-      setHasUnseenBelow(false);
-      const frame = window.requestAnimationFrame(() => {
-        node.scrollTop = node.scrollHeight;
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }
-
-    if (isNearBottomRef.current) {
-      setHasUnseenBelow(false);
-      const frame = window.requestAnimationFrame(() => {
-        node.scrollTop = node.scrollHeight;
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }
-
-    setHasUnseenBelow(true);
-  }, [autoScroll, listFingerprint]);
+  const {
+    containerRef: viewportRef,
+    isFollowing,
+    unreadCount: unseenBelowCount,
+    handleScroll: handleViewportScroll,
+    jumpToBottom: scrollToBottom,
+  } = useSmartLogScroll<HTMLDivElement>({
+    latestKey: listFingerprint,
+    totalCount: visibleEntries.length,
+    enabled: autoScroll && visibleEntries.length > 0,
+    defaultFollowing: true,
+    resetKey: `${scope}:${date}:${category}:${levelFilter}:${autoScroll ? "1" : "0"}`,
+  });
+  const hasUnseenBelow = autoScroll && !isFollowing;
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -819,10 +775,9 @@ export function SystemLogsPanel({
               const next = !autoScroll;
               setAutoScroll(next);
               if (next) {
-                isNearBottomRef.current = true;
-                setHasUnseenBelow(false);
+                scrollToBottom();
                 void loadLogs({ silent: true, withMeta: true });
-                flashNotice("已开启自动滚动刷新（每 5 秒同步并仅在底部时跟随）");
+                flashNotice("已开启自动滚动刷新（默认跟随到底部，往上拖自动暂停）");
               }
             }}
           >
@@ -1096,12 +1051,13 @@ export function SystemLogsPanel({
                 : "当前筛选条件下暂无操作日志。"}
         </div>
       ) : (
-        <div
-          ref={viewportRef}
-          className={styles.streamViewport}
-          data-testid="system-logs-viewport"
-          onScroll={handleViewportScroll}
-        >
+        <div className={styles.streamViewportWrap}>
+          <div
+            ref={viewportRef}
+            className={styles.streamViewport}
+            data-testid="system-logs-viewport"
+            onScroll={handleViewportScroll}
+          >
           {visibleEntries.map((entry) => {
             const levelMeta = LEVEL_META[entry.level] ?? LEVEL_META.info;
             const categoryLabel = CATEGORY_LABELS[entry.category] ?? String(entry.category ?? "系统后台");
@@ -1174,6 +1130,19 @@ export function SystemLogsPanel({
               </article>
             );
           })}
+          </div>
+          {autoScroll && !isFollowing && visibleEntries.length > 0 ? (
+            <button
+              type="button"
+              className={styles.floatingJumpBottom}
+              data-testid="btn-system-logs-floating-bottom"
+              onClick={scrollToBottom}
+            >
+              <ArrowDown size={13} aria-hidden />
+              回到底部
+              {unseenBelowCount > 0 ? `（+${unseenBelowCount > 99 ? "99+" : unseenBelowCount} 条新日志）` : ""}
+            </button>
+          ) : null}
         </div>
       )}
     </section>

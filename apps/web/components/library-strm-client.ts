@@ -759,6 +759,116 @@ export async function saveStrmSettings(
   return normalizeStrmSettingsView(nextSettings);
 }
 
+export interface StrmLocalArtifactStats {
+  strmCount: number;
+  nfoCount: number;
+  imageCount: number;
+  subtitleCount: number;
+  otherCount: number;
+  totalFiles: number;
+  totalBytes: number;
+  truncated: boolean;
+}
+
+export interface StrmPathChangeOffer {
+  kind: "root_change" | "mapping_local_change" | "openlist_url_change" | "emby_prefix_change";
+  title: string;
+  summary: string;
+  fromPath?: string;
+  toPath?: string;
+  mappingId?: string;
+  fromOpenlistPath?: string;
+  toOpenlistPath?: string;
+  embyPathPrefix?: string;
+  stats?: StrmLocalArtifactStats;
+  affectedEntriesCount?: number;
+}
+
+export type StrmPathSyncRequest =
+  | {
+      action: "migrate_root";
+      fromPath: string;
+      toPath?: string;
+      overwriteExisting?: boolean;
+    }
+  | {
+      action: "migrate_mapping_local";
+      mappingId: string;
+      fromLocalSubpath: string;
+      toLocalSubpath?: string;
+      fromOpenlistPath?: string;
+      toOpenlistPath?: string;
+      overwriteExisting?: boolean;
+    }
+  | {
+      action: "rewrite_openlist_urls";
+      mappingId?: string;
+      fromOpenlistPath?: string;
+      toOpenlistPath?: string;
+    }
+  | {
+      action: "refresh_emby_prefix";
+      mappingId: string;
+    };
+
+export interface StrmPathSyncResult {
+  ok: true;
+  action: StrmPathSyncRequest["action"];
+  summary: string;
+  copiedFiles: number;
+  skippedFiles: number;
+  failedFiles: number;
+  rewrittenStrmCount: number;
+  updatedEntryCount: number;
+  updatedScrapeRecords: number;
+  totalBytes: number;
+  embyRefreshed?: boolean;
+  warnings: string[];
+}
+
+export async function saveStrmSettingsDetailed(
+  payload: StrmSettingsUpdatePayload,
+  signal?: AbortSignal,
+): Promise<{ settings: StrmSettingsView; pathChangeOffer?: StrmPathChangeOffer | null }> {
+  const cleaned = prepareStrmSettingsUpdatePayload(payload);
+  const raw = await requestJson<unknown>("/api/strm/settings", {
+    method: "PUT",
+    ...(signal ? { signal } : {}),
+    body: JSON.stringify(cleaned),
+  });
+  if (!isRecord(raw)) {
+    throw new StrmPayloadError("保存配置后服务器返回了无效响应。");
+  }
+  assertOkEnvelope(raw, "保存 STRM 配置失败。");
+  const nextSettings = raw.settings ?? raw.item ?? raw;
+  if (!isRecord(nextSettings)) {
+    throw new StrmPayloadError("保存配置后服务器缺少有效配置数据。");
+  }
+  const offer = isRecord(raw.pathChangeOffer)
+    ? (raw.pathChangeOffer as unknown as StrmPathChangeOffer)
+    : null;
+  return {
+    settings: normalizeStrmSettingsView(nextSettings),
+    pathChangeOffer: offer,
+  };
+}
+
+export async function syncStrmPathChange(
+  payload: StrmPathSyncRequest,
+  signal?: AbortSignal,
+): Promise<StrmPathSyncResult> {
+  const raw = await requestJson<unknown>("/api/strm/path-sync", {
+    method: "POST",
+    ...(signal ? { signal } : {}),
+    body: JSON.stringify(payload),
+  });
+  if (!isRecord(raw)) {
+    throw new StrmPayloadError("路径同步响应无效。");
+  }
+  assertOkEnvelope(raw, "路径同步执行失败。");
+  return raw as unknown as StrmPathSyncResult;
+}
+
 export async function testOpenlistConnection(
   payload: StrmOpenlistTestPayload = {},
   signal?: AbortSignal,
@@ -942,6 +1052,30 @@ export async function updateStrmMapping(
     throw new StrmPayloadError("更新目录映射缺少有效记录标识。");
   }
   return item;
+}
+
+export async function updateStrmMappingDetailed(
+  id: string,
+  payload: Partial<StrmMappingPayload>,
+  signal?: AbortSignal,
+): Promise<{ mapping: StrmMappingView; pathChangeOffer?: StrmPathChangeOffer | null }> {
+  const raw = await requestJson<unknown>(`/api/strm/mappings/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    ...(signal ? { signal } : {}),
+    body: JSON.stringify(payload),
+  });
+  if (!isRecord(raw)) {
+    throw new StrmPayloadError("更新目录映射响应无效。");
+  }
+  assertOkEnvelope(raw, "更新目录映射失败。");
+  const item = normalizeMappingView(raw.mapping ?? raw.item ?? raw);
+  if (!item) {
+    throw new StrmPayloadError("更新目录映射缺少有效记录标识。");
+  }
+  const offer = isRecord(raw.pathChangeOffer)
+    ? (raw.pathChangeOffer as unknown as StrmPathChangeOffer)
+    : null;
+  return { mapping: item, pathChangeOffer: offer };
 }
 
 export async function deleteStrmMapping(id: string, signal?: AbortSignal): Promise<void> {

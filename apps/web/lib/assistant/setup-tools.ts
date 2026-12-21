@@ -34,13 +34,19 @@ import {
   browseOpenListDirectory,
   createStrmMapping,
   deleteStrmMapping,
+  detectMappingPathChangeOffer,
+  detectSettingsPathChangeOffer,
   getStrmOverview,
   getStrmRootSettingStatus,
+  getStrmStore,
+  runStrmPathSync,
   saveStrmRootDirSetting,
   saveStrmSettings,
   startStrmJob,
   testOpenListConnection,
   updateStrmMapping,
+  type StrmPathChangeOffer,
+  type StrmPathSyncRequest,
   type StrmRunAction,
 } from "../strm-runtime";
 import { redactSensitiveString } from "../system-log-redact";
@@ -853,11 +859,14 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
         });
         return {
           ok: true,
-          summary: `本地 STRM 根目录已设为 ${status.strmRoot}（${status.sentinelHealthy ? "读写暗哨正常" : status.sentinelMessage}）`,
+          summary: status.pathChangeOffer
+            ? `本地 STRM 根目录已设为 ${status.strmRoot}。${status.pathChangeOffer.summary}`
+            : `本地 STRM 根目录已设为 ${status.strmRoot}（${status.sentinelHealthy ? "读写暗哨正常" : status.sentinelMessage}）`,
           strmRoot: status.strmRoot,
           source: status.source,
           sentinelHealthy: status.sentinelHealthy,
           sentinelMessage: status.sentinelMessage,
+          ...(status.pathChangeOffer ? { pathChangeOffer: status.pathChangeOffer } : {}),
         };
       }),
   });
@@ -881,6 +890,10 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
       captureSecret(args.openlistPassword);
       return executeWithReceipt("configure_openlist", true, async () => {
         const repository = resolveRepo();
+        const strmStoreForDetect = deps.strmStore ?? (deps.saveStrmSettingsFn ? null : getStrmStore());
+        const beforeSettings = strmStoreForDetect
+          ? await strmStoreForDetect.getSettings(input.accountId).catch(() => null)
+          : null;
         const saved = await saveStrmSettingsFn(
           input.accountId,
           {
@@ -898,6 +911,18 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
             ...(deps.strmStore ? { store: deps.strmStore } : {}),
           },
         );
+        let pathChangeOffer: StrmPathChangeOffer | null = null;
+        if (strmStoreForDetect && beforeSettings) {
+          const afterSettings = await strmStoreForDetect.getSettings(input.accountId).catch(() => null);
+          if (afterSettings) {
+            pathChangeOffer = await detectSettingsPathChangeOffer(
+              input.accountId,
+              beforeSettings,
+              afterSettings,
+              { store: strmStoreForDetect },
+            ).catch(() => null);
+          }
+        }
 
         let probeResult: { ok: boolean; message: string; rootCount?: number } | null = null;
         let mountChecks: Array<{ path: string; ok: boolean; childCount?: number; message: string }> =
@@ -947,6 +972,7 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
           probe: probeResult,
           rootItems,
           mountChecks,
+          ...(pathChangeOffer ? { pathChangeOffer } : {}),
         };
       });
     },
@@ -954,7 +980,7 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
 
   const alignAndManageMappingsTool = tool({
     description:
-      "浏览 OpenList 目录、自动探测对齐巡影网盘与 OpenList 挂载目录（支持只预览或一键批量应用），或新增/修改/删除单条 STRM 目录映射。",
+      "浏览 OpenList 目录、自动探测对齐巡影网盘与 OpenList 挂载目录（支持只预览或一键批量应用）、新增/修改/删除单条 STRM 目录映射，或在路径变更后执行无损复制迁移/原地重写 .strm 链接/刷新 Emby。",
     inputSchema: z.object({
       action: z
         .enum([
@@ -964,8 +990,18 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
           "create_mapping",
           "update_mapping",
           "delete_mapping",
+          "sync_path_change",
         ])
         .describe("操作类型"),
+      syncAction: z
+        .enum(["migrate_root", "migrate_mapping_local", "rewrite_openlist_urls", "refresh_emby_prefix"])
+        .optional()
+        .describe("action=sync_path_change 时的同步动作类型"),
+      fromPath: z.string().max(1000).optional().describe("migrate_root 或 migrate_mapping_local 的旧路径"),
+      toPath: z.string().max(1000).optional().describe("可选新路径"),
+      fromOpenlistPath: z.string().max(1000).optional().describe("可选旧 OpenList 路径前缀"),
+      toOpenlistPath: z.string().max(1000).optional().describe("可选新 OpenList 路径前缀"),
+      overwriteExisting: z.boolean().optional().describe("复制文件时是否覆盖已存在的同名文件，默认 false"),
       path: z.string().max(1000).optional().describe("browse_openlist 时的目标路径，默认 /"),
       refresh: z.boolean().optional().describe("browse_openlist 时是否强制刷新 OpenList 缓存"),
       connectedStorageId: z.string().max(200).optional().describe("网盘连接 ID"),
@@ -988,7 +1024,8 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
         args.action === "apply_align" ||
         args.action === "create_mapping" ||
         args.action === "update_mapping" ||
-        args.action === "delete_mapping";
+        args.action === "delete_mapping" ||
+        args.action === "sync_path_change";
       return executeWithReceipt("align_and_manage_strm_mappings", isWrite, async () => {
         if (args.action === "browse_openlist") {
           const res = await browseOpenList(input.accountId, args.path || "/", {
@@ -1072,6 +1109,10 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
           if (!args.mappingId?.trim()) {
             return { ok: false, summary: "缺少 mappingId", error: "更新映射需要提供 mappingId。" };
           }
+          const strmStoreForDetect = deps.strmStore ?? (deps.updateMappingFn ? null : getStrmStore());
+          const beforeMapping = strmStoreForDetect
+            ? await strmStoreForDetect.getMapping(input.accountId, args.mappingId.trim()).catch(() => null)
+            : null;
           const updated = await updateMappingFn(
             input.accountId,
             args.mappingId.trim(),
@@ -1091,10 +1132,92 @@ export function createSetupAssistantTools(input: CreateSetupToolsInput): ToolSet
             },
             { ...(deps.strmStore ? { store: deps.strmStore } : {}) },
           );
+          let pathChangeOffer: StrmPathChangeOffer | null = null;
+          if (strmStoreForDetect && beforeMapping) {
+            const afterMapping = await strmStoreForDetect
+              .getMapping(input.accountId, args.mappingId.trim())
+              .catch(() => null);
+            if (afterMapping) {
+              pathChangeOffer = await detectMappingPathChangeOffer(
+                input.accountId,
+                beforeMapping,
+                afterMapping,
+                { store: strmStoreForDetect },
+              ).catch(() => null);
+            }
+          }
           return {
             ok: true,
-            summary: `已更新目录映射：${updated.openlistPath} → ${updated.localSubpath}`,
+            summary: pathChangeOffer
+              ? `已更新目录映射：${updated.openlistPath} → ${updated.localSubpath}。${pathChangeOffer.summary}`
+              : `已更新目录映射：${updated.openlistPath} → ${updated.localSubpath}`,
             mapping: updated,
+            ...(pathChangeOffer ? { pathChangeOffer } : {}),
+          };
+        }
+
+        if (args.action === "sync_path_change") {
+          if (!args.syncAction) {
+            return {
+              ok: false,
+              summary: "缺少 syncAction 参数",
+              error: "sync_path_change 需要指定 syncAction（migrate_root / migrate_mapping_local / rewrite_openlist_urls / refresh_emby_prefix）。",
+            };
+          }
+          let req: StrmPathSyncRequest;
+          if (args.syncAction === "migrate_root") {
+            const repository = resolveRepo();
+            const isOwner = await resolveIsOwner(input.accountId, repository, isMultiUser);
+            if (!isOwner) {
+              return {
+                ok: false,
+                summary: "权限不足：仅站主可迁移全局 STRM 根目录",
+                error: "仅站主可以迁移全局本地 STRM 根目录文件。",
+              };
+            }
+            if (!args.fromPath?.trim()) {
+              return { ok: false, summary: "缺少旧目录路径 fromPath", error: "请提供旧根目录路径 fromPath。" };
+            }
+            req = {
+              action: "migrate_root",
+              fromPath: args.fromPath.trim(),
+              ...(args.toPath?.trim() ? { toPath: args.toPath.trim() } : {}),
+              ...(args.overwriteExisting !== undefined ? { overwriteExisting: args.overwriteExisting } : {}),
+            };
+          } else if (args.syncAction === "migrate_mapping_local") {
+            if (!args.mappingId?.trim() || !args.fromPath?.trim()) {
+              return { ok: false, summary: "缺少 mappingId 或 fromPath", error: "migrate_mapping_local 需要提供 mappingId 与旧子目录 fromPath。" };
+            }
+            req = {
+              action: "migrate_mapping_local",
+              mappingId: args.mappingId.trim(),
+              fromLocalSubpath: args.fromPath.trim(),
+              ...(args.toPath?.trim() ? { toLocalSubpath: args.toPath.trim() } : {}),
+              ...(args.fromOpenlistPath?.trim() ? { fromOpenlistPath: args.fromOpenlistPath.trim() } : {}),
+              ...(args.toOpenlistPath?.trim() ? { toOpenlistPath: args.toOpenlistPath.trim() } : {}),
+              ...(args.overwriteExisting !== undefined ? { overwriteExisting: args.overwriteExisting } : {}),
+            };
+          } else if (args.syncAction === "rewrite_openlist_urls") {
+            req = {
+              action: "rewrite_openlist_urls",
+              ...(args.mappingId?.trim() ? { mappingId: args.mappingId.trim() } : {}),
+              ...(args.fromOpenlistPath?.trim() ? { fromOpenlistPath: args.fromOpenlistPath.trim() } : {}),
+              ...(args.toOpenlistPath?.trim() ? { toOpenlistPath: args.toOpenlistPath.trim() } : {}),
+            };
+          } else {
+            if (!args.mappingId?.trim()) {
+              return { ok: false, summary: "缺少 mappingId", error: "refresh_emby_prefix 需要提供 mappingId。" };
+            }
+            req = { action: "refresh_emby_prefix", mappingId: args.mappingId.trim() };
+          }
+          const synced = await runStrmPathSync(input.accountId, req, {
+            ...(deps.strmStore ? { store: deps.strmStore } : {}),
+            repository: resolveRepo(),
+          });
+          return {
+            ok: true,
+            summary: synced.summary,
+            result: synced,
           };
         }
 
