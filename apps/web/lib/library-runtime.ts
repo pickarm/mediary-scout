@@ -146,6 +146,8 @@ export async function getLibraryServices(scope: ScanScope): Promise<{
   const reader = createLibraryDirectoryReader(scope, storage.provider);
   let scanner = scanners.get(key);
   if (!scanner || scannerCredentialFingerprints.get(key) !== fingerprint) {
+    cachedGuangYaClients.delete(key);
+    cachedStorageExecutors.delete(key);
     const scanConcurrency = getStorageBrand(storage.provider).provider === "guangya" ? 1 : 3;
     scanner = new LibraryScanner({ store, reader, concurrency: scanConcurrency });
     scanners.set(key, scanner);
@@ -157,22 +159,61 @@ export async function getLibraryServices(scope: ScanScope): Promise<{
   return { pool: pg, scanStore: store, scanner, reader, client, storage: { id: storage.id, accountId: storage.accountId, provider: storage.provider, providerUid: storage.providerUid, label: storage.label, status: storage.status, moviesCid: storage.moviesCid, tvCid: storage.tvCid } };
 }
 
+const DIRECTORY_READER_CACHE_TTL_MS = 5_000;
+const cachedGuangYaClients = new Map<string, { client: GuangYaClient; expiresAt: number }>();
+const cachedStorageExecutors = new Map<
+  string,
+  { executor: Awaited<ReturnType<typeof getLibraryStorageExecutor>>; expiresAt: number }
+>();
+
+function isAuthOrFrozenError(error: unknown): boolean {
+  if (error instanceof LibraryRuntimeError) return true;
+  const msg = error instanceof Error ? error.message : String(error);
+  return /(?:401|403|unauthorized|forbidden|frozen|token|凭证|冻结|过期|失效)/i.test(msg);
+}
+
 function createLibraryDirectoryReader(scope: ScanScope, provider: string): DirectoryReader {
   if (!isRegisteredStorageProvider(provider)) throw new LibraryRuntimeError("storage_not_found", "网盘品牌不受支持。");
+  const cacheKey = `${scope.accountId}\0${scope.connectedStorageId}`;
   if (getStorageBrand(provider).provider === "guangya") {
     return {
       async listPage(input) {
-        // Re-resolve on every remote page so freeze or rebind cannot reuse a stale client.
-        const { client } = await getLibraryGuangYaClient(scope.accountId, scope.connectedStorageId);
-        return createGuangYaDirectoryReader(client).listPage(input);
+        const now = Date.now();
+        let entry = cachedGuangYaClients.get(cacheKey);
+        if (!entry || entry.expiresAt <= now) {
+          const { client } = await getLibraryGuangYaClient(scope.accountId, scope.connectedStorageId);
+          entry = { client, expiresAt: now + DIRECTORY_READER_CACHE_TTL_MS };
+          cachedGuangYaClients.set(cacheKey, entry);
+        }
+        try {
+          return await createGuangYaDirectoryReader(entry.client).listPage(input);
+        } catch (error) {
+          if (isAuthOrFrozenError(error)) {
+            cachedGuangYaClients.delete(cacheKey);
+          }
+          throw error;
+        }
       },
     };
   }
   return {
     async listPage(input) {
-      await resolveStorage(scope);
-      const executor = await getLibraryStorageExecutor(scope.accountId, scope.connectedStorageId);
-      return createStorageDirectoryReader(executor).listPage(input);
+      const now = Date.now();
+      let entry = cachedStorageExecutors.get(cacheKey);
+      if (!entry || entry.expiresAt <= now) {
+        await resolveStorage(scope);
+        const executor = await getLibraryStorageExecutor(scope.accountId, scope.connectedStorageId);
+        entry = { executor, expiresAt: now + DIRECTORY_READER_CACHE_TTL_MS };
+        cachedStorageExecutors.set(cacheKey, entry);
+      }
+      try {
+        return await createStorageDirectoryReader(entry.executor).listPage(input);
+      } catch (error) {
+        if (isAuthOrFrozenError(error)) {
+          cachedStorageExecutors.delete(cacheKey);
+        }
+        throw error;
+      }
     },
   };
 }

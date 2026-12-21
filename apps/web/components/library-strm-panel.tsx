@@ -395,7 +395,11 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
   };
 
   const triggerRunAction = useCallback(
-    async (action: StrmRunAction, mappingId?: string) => {
+    async (
+      action: StrmRunAction,
+      mappingId?: string,
+      options?: { forceRefreshIndex?: boolean },
+    ) => {
       setPendingAction(action);
       setActionError(null);
       setActionNotice(null);
@@ -405,7 +409,10 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
         setLiveActivity(null);
       }
       try {
-        const result = await runStrmAction(action, mappingId ? { mappingId } : {});
+        const result = await runStrmAction(action, {
+          ...(mappingId ? { mappingId } : {}),
+          ...(options?.forceRefreshIndex ? { forceRefreshIndex: true } : {}),
+        });
         if (result.runningJob !== undefined) {
           setRunningJob(result.runningJob);
           wasActiveRef.current = Boolean(result.runningJob?.active);
@@ -667,9 +674,22 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
                 data-testid="btn-strm-run-reconcile"
                 onClick={() => void triggerRunAction("reconcile")}
                 disabled={isJobActive || pendingAction !== null || overview.counts.mappingsEnabled === 0}
+                title="默认复用本地目录索引极速跳过未变动目录，仅穿透检查有变动的目录"
               >
                 <RefreshCw size={13} />
                 校对云端变动
+              </button>
+
+              <button
+                type="button"
+                className="secondary-button"
+                data-testid="btn-strm-run-force-reconcile"
+                onClick={() => void triggerRunAction("reconcile", undefined, { forceRefreshIndex: true })}
+                disabled={isJobActive || pendingAction !== null || overview.counts.mappingsEnabled === 0}
+                title="跳过本地目录索引，强制穿透 OpenList 重查全部目录（仅当怀疑网盘变动未同步时使用）"
+              >
+                <RefreshCw size={13} />
+                穿透重扫目录
               </button>
 
               <button

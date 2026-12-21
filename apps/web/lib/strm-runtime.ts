@@ -433,6 +433,7 @@ export class StrmRuntimeError extends Error {
 interface ActiveStrmJobState {
   accountId: string;
   mode: Exclude<StrmRunAction, "stop">;
+  forceRefreshIndex?: boolean;
   controller: AbortController;
   done: number;
   total: number;
@@ -3018,6 +3019,7 @@ interface IndexedMediaMeta {
 
 interface StorageMediaIndexCache {
   byRelPathLower: Map<string, IndexedMediaMeta>;
+  byLastTwoSegmentsLower: Map<string, IndexedMediaMeta>;
   byFileNameLower: Map<string, IndexedMediaMeta>;
 }
 
@@ -3089,6 +3091,7 @@ async function loadStorageMediaIndex(
   connectedStorageId: string,
 ): Promise<StorageMediaIndexCache> {
   const byRelPathLower = new Map<string, IndexedMediaMeta>();
+  const byLastTwoSegmentsLower = new Map<string, IndexedMediaMeta>();
   const byFileNameLower = new Map<string, IndexedMediaMeta>();
 
   const [orgResult, acqResult] = await Promise.all([
@@ -3170,7 +3173,16 @@ async function loadStorageMediaIndex(
       organizedRelativePath: row.organized_relative_path,
     };
     const relKey = row.organized_relative_path.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
-    if (relKey) byRelPathLower.set(relKey, meta);
+    if (relKey) {
+      byRelPathLower.set(relKey, meta);
+      const parts = relKey.split("/").filter(Boolean);
+      if (parts.length >= 2) {
+        const lastTwo = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+        if (!byLastTwoSegmentsLower.has(lastTwo)) {
+          byLastTwoSegmentsLower.set(lastTwo, meta);
+        }
+      }
+    }
     const nameKey = row.organized_name.trim().toLowerCase();
     if (nameKey && !byFileNameLower.has(nameKey)) {
       byFileNameLower.set(nameKey, meta);
@@ -3202,7 +3214,7 @@ async function loadStorageMediaIndex(
     });
   }
 
-  return { byRelPathLower, byFileNameLower };
+  return { byRelPathLower, byLastTwoSegmentsLower, byFileNameLower };
 }
 
 function lookupMediaIndexMatch(
@@ -3222,12 +3234,22 @@ function lookupMediaIndexMatch(
   const byExactRel = index.byRelPathLower.get(relLower);
   if (byExactRel) return byExactRel;
 
-  // 允许映射前缀多一层（如电影根目录或媒体库总目录）时按后缀段匹配
-  for (const [indexedRel, meta] of index.byRelPathLower) {
-    if (relLower.endsWith(`/${indexedRel}`)) {
-      return meta;
-    }
+  // 允许映射前缀多一层（如电影根目录或媒体库总目录）时按路径尾段 O(深度) 哈希匹配，避免 O(N) 扫全表
+  let slashIdx = relLower.indexOf("/");
+  while (slashIdx >= 0 && slashIdx + 1 < relLower.length) {
+    const suffix = relLower.slice(slashIdx + 1);
+    const hit = index.byRelPathLower.get(suffix);
+    if (hit) return hit;
+    slashIdx = relLower.indexOf("/", slashIdx + 1);
   }
+
+  const parts = relLower.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    const lastTwo = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    const byTail = index.byLastTwoSegmentsLower.get(lastTwo);
+    if (byTail) return byTail;
+  }
+
   return index.byFileNameLower.get(fileName.trim().toLowerCase()) ?? null;
 }
 
@@ -3956,7 +3978,7 @@ async function backfillRemoteFileIdsAfterReconcile(
 /** 启动或停止账号级 STRM 同步与刮削任务（同账号严格防重入并发控制）。 */
 export async function startStrmJob(
   accountId: string,
-  input: { action: StrmRunAction; mappingId?: string },
+  input: { action: StrmRunAction; mappingId?: string; forceRefreshIndex?: boolean },
 ): Promise<{ ok: true; message: string; runningJob: StrmRunningJobView | null }> {
   const state = getRuntimeState();
   const existing = state.activeJobs.get(accountId);
@@ -4012,6 +4034,7 @@ export async function startStrmJob(
   const job: ActiveStrmJobState = {
     accountId,
     mode: input.action,
+    forceRefreshIndex: Boolean(input.forceRefreshIndex),
     controller: new AbortController(),
     done: 0,
     total: 0,
@@ -4170,7 +4193,7 @@ async function executeStrmJobInBackground(
           message: `开始扫描映射「${mapping.storageLabel}」(${mapping.openlistPath} → ${mapping.localSubpath})`,
         });
         const res = await engine.reconcileMapping(engineSettings, mapping, {
-          refresh: false,
+          refresh: Boolean(job.forceRefreshIndex),
           signal: controller.signal,
           mappingLabelsById,
         });
@@ -4192,7 +4215,7 @@ async function executeStrmJobInBackground(
         logger.log({
           stage: "sync",
           level: res.circuitBreakerTripped || res.listErrors.length > 0 ? "warn" : "success",
-          message: `映射「${mapping.storageLabel}」完成：扫描 ${res.scannedVideos}，新写 ${res.writtenCount}，未变 ${res.unchangedCount}，字幕 ${res.copiedSubtitlesCount}，冲突挂起 ${res.conflictsSuspended}，清理失效 ${res.deletedCount}`,
+          message: `映射「${mapping.storageLabel}」完成：目录实查 ${res.remoteDirsListed} / 命中索引 ${res.indexedDirsReused}，视频 ${res.scannedVideos}（极速跳过 ${res.fastSkippedVideos}，新写 ${res.writtenCount}，未变 ${res.unchangedCount}，字幕 ${res.copiedSubtitlesCount}，冲突挂起 ${res.conflictsSuspended}，清理失效 ${res.deletedCount}）`,
         });
       }
     }

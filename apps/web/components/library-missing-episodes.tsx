@@ -34,6 +34,7 @@ export function LibraryMissingEpisodes({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const [batchRunning, setBatchRunning] = useState(false);
   const generation = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
 
@@ -65,7 +66,7 @@ export function LibraryMissingEpisodes({
   }, [storageId, filter, refreshTrigger, load]);
 
   const toggleAutoAcquire = async (item: MissingEpisodeSeasonItem, nextValue: boolean) => {
-    if (!storageId || frozen || busyIds.has(item.trackedSeasonId)) return;
+    if (!storageId || frozen || batchRunning || busyIds.has(item.trackedSeasonId)) return;
     setBusyIds((prev) => new Set(prev).add(item.trackedSeasonId));
     setError(null);
     setNotice(null);
@@ -94,6 +95,55 @@ export function LibraryMissingEpisodes({
       });
     }
   };
+
+  const handleBatchAutoAcquire = async (nextValue: boolean) => {
+    if (!storageId || frozen || batchRunning || !data) return;
+    const targets = data.items.filter((entry) => entry.autoAcquire !== nextValue);
+    if (targets.length === 0) return;
+    const scopeGen = generation.current;
+    const signal = controllerRef.current?.signal;
+    const actionLabel = nextValue ? "开启" : "关闭";
+
+    setBatchRunning(true);
+    setError(null);
+    setNotice(`正在批量${actionLabel}自动补缺 0 / ${targets.length}…`);
+
+    let succeeded = 0;
+    let failed = 0;
+    let firstError: string | null = null;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (generation.current !== scopeGen || signal?.aborted) break;
+      const item = targets[i]!;
+      try {
+        await setSeasonAutoAcquire(storageId, item.trackedSeasonId, nextValue, signal);
+        succeeded += 1;
+      } catch (cause) {
+        failed += 1;
+        if (!firstError) firstError = cause instanceof Error ? cause.message : "未知错误";
+      }
+      if (generation.current === scopeGen && !signal?.aborted) {
+        setNotice(`正在批量${actionLabel}自动补缺 ${i + 1} / ${targets.length}…`);
+      }
+    }
+
+    if (generation.current !== scopeGen || signal?.aborted) {
+      setBatchRunning(false);
+      return;
+    }
+
+    setBatchRunning(false);
+    await load(storageId, filter);
+    if (failed > 0) {
+      setError(`批量${actionLabel}自动补缺完成：成功 ${succeeded} 季，失败 ${failed} 季（首个原因：${firstError}）。`);
+    }
+    if (succeeded > 0) {
+      setNotice(`已批量${actionLabel} ${succeeded} 季的自动补缺。`);
+    }
+  };
+
+  const offItemsCount = data ? data.items.filter((entry) => !entry.autoAcquire).length : 0;
+  const onItemsCount = data ? data.items.filter((entry) => entry.autoAcquire).length : 0;
 
   return (
     <section className={`panel ${styles.panel}`} aria-labelledby="missing-episodes-title" data-testid="missing-panel">
@@ -132,6 +182,7 @@ export function LibraryMissingEpisodes({
                   className={filter === entry.value ? styles.filterActive : ""}
                   aria-pressed={filter === entry.value}
                   onClick={() => setFilter(entry.value)}
+                  disabled={batchRunning}
                 >
                   {entry.label}
                   {data && entry.value === "all" ? ` (${data.summary.totalSeasons})` : ""}
@@ -140,6 +191,28 @@ export function LibraryMissingEpisodes({
                 </button>
               ))}
             </div>
+            {data && data.items.length > 0 && (
+              <div className={styles.batchActions}>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  data-testid="btn-missing-batch-enable"
+                  onClick={() => void handleBatchAutoAcquire(true)}
+                  disabled={frozen || batchRunning || loading || offItemsCount === 0}
+                >
+                  全部开启自动补缺（{offItemsCount} 季）
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  data-testid="btn-missing-batch-disable"
+                  onClick={() => void handleBatchAutoAcquire(false)}
+                  disabled={frozen || batchRunning || loading || onItemsCount === 0}
+                >
+                  全部关闭自动补缺（{onItemsCount} 季）
+                </button>
+              </div>
+            )}
           </div>
 
           {error && (
@@ -216,7 +289,7 @@ export function LibraryMissingEpisodes({
                           type="checkbox"
                           data-testid={`toggle-missing-auto-${item.trackedSeasonId}`}
                           checked={item.autoAcquire}
-                          disabled={frozen || isBusy}
+                          disabled={frozen || batchRunning || isBusy}
                           onChange={(event) => void toggleAutoAcquire(item, event.target.checked)}
                         />
                         <span>自动补缺</span>

@@ -23,6 +23,29 @@ function formatBytes(bytes: number | null): string {
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(2)} ${units[index]}`;
 }
 
+const INCLUDE_SUBTITLES_PREF_KEY = "mediary.library.duplicates.includeSubtitles";
+
+function readStoredIncludeSubtitles(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    const raw = window.localStorage.getItem(INCLUDE_SUBTITLES_PREF_KEY);
+    if (raw === "false") return false;
+    if (raw === "true") return true;
+  } catch {
+    // 隐私模式或存储受限时静默回退默认值
+  }
+  return true;
+}
+
+function writeStoredIncludeSubtitles(value: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(INCLUDE_SUBTITLES_PREF_KEY, value ? "true" : "false");
+  } catch {
+    // 隐私模式或存储受限时忽略持久化失败
+  }
+}
+
 export function LibraryQualityDuplicates({
   storageId,
   frozen,
@@ -44,6 +67,10 @@ export function LibraryQualityDuplicates({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setIncludeSubtitles(readStoredIncludeSubtitles());
+  }, []);
 
   const generationRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
@@ -234,7 +261,11 @@ export function LibraryQualityDuplicates({
                 <input
                   type="checkbox"
                   checked={includeSubtitles}
-                  onChange={(event) => setIncludeSubtitles(event.target.checked)}
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setIncludeSubtitles(checked);
+                    writeStoredIncludeSubtitles(checked);
+                  }}
                 />
                 同时删除对应低画质外挂字幕
               </label>

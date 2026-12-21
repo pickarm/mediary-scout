@@ -25,6 +25,8 @@ import {
   type StrmDeleteEventSource,
   type StrmDeleteEventStatus,
   type StrmDeleteSyncMode,
+  type StrmDirectoryIndexEntry,
+  type StrmDirectoryIndexRecord,
   type StrmDirectoryMapping,
   type StrmEntryCloudUploadStatus,
   type StrmEntryRecord,
@@ -156,6 +158,24 @@ export interface StrmStore {
     entryIds: readonly string[],
     status: StrmEntryStatus,
     updatedAt?: string,
+  ): Promise<number>;
+  touchEntriesLastSeen?(
+    accountId: string,
+    entryIds: readonly string[],
+    lastSeenAt: string,
+  ): Promise<number>;
+  listDirectoryIndex?(
+    accountId: string,
+    mappingId: string,
+  ): Promise<StrmDirectoryIndexRecord[]>;
+  upsertDirectoryIndexBatch?(
+    accountId: string,
+    mappingId: string,
+    records: readonly Omit<StrmDirectoryIndexRecord, "accountId" | "mappingId">[],
+  ): Promise<void>;
+  deleteDirectoryIndexByMapping?(
+    accountId: string,
+    mappingId: string,
   ): Promise<number>;
   deleteEntry(accountId: string, entryId: string): Promise<boolean>;
 
@@ -356,6 +376,18 @@ const STRM_SCHEMA_DDL = `
     ON strm_delete_events (account_id, entry_id);
   CREATE INDEX IF NOT EXISTS idx_strm_delete_events_account_path
     ON strm_delete_events (account_id, local_strm_path, status);
+
+  CREATE TABLE IF NOT EXISTS strm_directory_index (
+    account_id text NOT NULL,
+    mapping_id text NOT NULL,
+    dir_path text NOT NULL,
+    dir_modified text NOT NULL DEFAULT '',
+    entries_json jsonb NOT NULL DEFAULT '[]'::jsonb,
+    indexed_at text NOT NULL,
+    PRIMARY KEY (account_id, mapping_id, dir_path)
+  );
+  CREATE INDEX IF NOT EXISTS idx_strm_directory_index_mapping
+    ON strm_directory_index (account_id, mapping_id, indexed_at DESC);
 `;
 
 function resolveEnvMasterSecret(explicitMasterSecret?: string): string {
@@ -981,7 +1013,11 @@ export class PostgresStrmStore implements StrmStore {
        WHERE account_id = $1 AND id = $2`,
       [accountId, mappingId],
     );
-    return (res.rowCount ?? 0) > 0;
+    const deleted = (res.rowCount ?? 0) > 0;
+    if (deleted) {
+      await this.deleteDirectoryIndexByMapping(accountId, mappingId).catch(() => 0);
+    }
+    return deleted;
   }
 
   // ==================== strm_entries ====================
@@ -1255,6 +1291,109 @@ export class PostgresStrmStore implements StrmStore {
        SET status = $3, updated_at = $4
        WHERE account_id = $1 AND id = ANY($2::text[])`,
       [accountId, [...entryIds], status, updatedAt],
+    );
+    return res.rowCount ?? 0;
+  }
+
+  async touchEntriesLastSeen(
+    accountId: string,
+    entryIds: readonly string[],
+    lastSeenAt: string,
+  ): Promise<number> {
+    await this.ensureSchema();
+    if (entryIds.length === 0) {
+      return 0;
+    }
+    let updated = 0;
+    const chunkSize = 1_000;
+    for (let i = 0; i < entryIds.length; i += chunkSize) {
+      const chunk = entryIds.slice(i, i + chunkSize);
+      const res = await this.db.query(
+        `UPDATE strm_entries
+         SET last_seen_at = $3, updated_at = $3
+         WHERE account_id = $1 AND id = ANY($2::text[])`,
+        [accountId, chunk, lastSeenAt],
+      );
+      updated += res.rowCount ?? 0;
+    }
+    return updated;
+  }
+
+  // ==================== strm_directory_index ====================
+
+  async listDirectoryIndex(
+    accountId: string,
+    mappingId: string,
+  ): Promise<StrmDirectoryIndexRecord[]> {
+    await this.ensureSchema();
+    const res = await this.db.query<{
+      account_id: string;
+      mapping_id: string;
+      dir_path: string;
+      dir_modified: string;
+      entries_json: unknown;
+      indexed_at: string;
+    }>(
+      `SELECT account_id, mapping_id, dir_path, dir_modified, entries_json, indexed_at
+       FROM strm_directory_index
+       WHERE account_id = $1 AND mapping_id = $2`,
+      [accountId, mappingId],
+    );
+    return res.rows.map((row) => ({
+      accountId: row.account_id,
+      mappingId: row.mapping_id,
+      dirPath: row.dir_path,
+      dirModified: row.dir_modified,
+      entries: parseDirectoryIndexEntries(row.entries_json),
+      indexedAt: row.indexed_at,
+    }));
+  }
+
+  async upsertDirectoryIndexBatch(
+    accountId: string,
+    mappingId: string,
+    records: readonly Omit<StrmDirectoryIndexRecord, "accountId" | "mappingId">[],
+  ): Promise<void> {
+    await this.ensureSchema();
+    if (records.length === 0) return;
+    const batchSize = 200;
+    for (let offset = 0; offset < records.length; offset += batchSize) {
+      const slice = records.slice(offset, offset + batchSize);
+      const valuesSql: string[] = [];
+      const params: unknown[] = [];
+      for (const rec of slice) {
+        const base = params.length;
+        valuesSql.push(
+          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}::jsonb, $${base + 6})`,
+        );
+        params.push(
+          accountId,
+          mappingId,
+          rec.dirPath,
+          rec.dirModified,
+          JSON.stringify(rec.entries),
+          rec.indexedAt,
+        );
+      }
+      await this.db.query(
+        `INSERT INTO strm_directory_index (
+           account_id, mapping_id, dir_path, dir_modified, entries_json, indexed_at
+         ) VALUES ${valuesSql.join(", ")}
+         ON CONFLICT (account_id, mapping_id, dir_path) DO UPDATE SET
+           dir_modified = EXCLUDED.dir_modified,
+           entries_json = EXCLUDED.entries_json,
+           indexed_at = EXCLUDED.indexed_at`,
+        params,
+      );
+    }
+  }
+
+  async deleteDirectoryIndexByMapping(accountId: string, mappingId: string): Promise<number> {
+    await this.ensureSchema();
+    const res = await this.db.query(
+      `DELETE FROM strm_directory_index
+       WHERE account_id = $1 AND mapping_id = $2`,
+      [accountId, mappingId],
     );
     return res.rowCount ?? 0;
   }
@@ -1805,6 +1944,34 @@ function parseJsonObject(raw: unknown): Record<string, unknown> {
     }
   }
   return {};
+}
+
+function parseDirectoryIndexEntries(raw: unknown): StrmDirectoryIndexEntry[] {
+  let value: unknown = raw;
+  if (typeof value === "string" && value.trim()) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(value)) return [];
+  const entries: StrmDirectoryIndexEntry[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.name !== "string" || !obj.name) continue;
+    const sizeNum = Number(obj.size ?? 0);
+    const entry: StrmDirectoryIndexEntry = {
+      name: obj.name,
+      isDir: Boolean(obj.isDir),
+      size: Number.isFinite(sizeNum) && sizeNum >= 0 ? sizeNum : 0,
+    };
+    if (typeof obj.modified === "string" && obj.modified) entry.modified = obj.modified;
+    if (typeof obj.sign === "string" && obj.sign) entry.sign = obj.sign;
+    entries.push(entry);
+  }
+  return entries;
 }
 
 function parseStringArray(raw: unknown): string[] {

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type {
   StrmEngineConflict,
   StrmEngineDeleteEvent,
+  StrmEngineDirectoryIndex,
   StrmEngineEntry,
   StrmEngineMapping,
   StrmEngineSettings,
@@ -27,6 +28,9 @@ class InMemoryStrmStore implements StrmStorePort {
   entries = new Map<string, StrmEngineEntry>();
   conflicts = new Map<string, StrmEngineConflict>();
   deleteEvents = new Map<string, StrmEngineDeleteEvent>();
+  dirIndexes = new Map<string, StrmEngineDirectoryIndex>();
+  upsertEntryCalls = 0;
+  touchLastSeenCalls = 0;
   private seq = 0;
 
   async listEntriesByMapping(
@@ -76,6 +80,7 @@ class InMemoryStrmStore implements StrmStorePort {
   }
 
   async upsertEntry(input: UpsertStrmEntryInput): Promise<StrmEngineEntry> {
+    this.upsertEntryCalls += 1;
     const existing = [...this.entries.values()].find(
       (e) => e.accountId === input.accountId && e.localStrmPath === input.localStrmPath,
     );
@@ -98,6 +103,42 @@ class InMemoryStrmStore implements StrmStorePort {
       if (existing && existing.accountId === accountId) {
         this.entries.set(id, { ...existing, status });
       }
+    }
+  }
+
+  async touchEntriesLastSeen(
+    accountId: string,
+    entryIds: readonly string[],
+    lastSeenAt: string,
+  ): Promise<void> {
+    this.touchLastSeenCalls += 1;
+    for (const id of entryIds) {
+      const existing = this.entries.get(id);
+      if (existing && existing.accountId === accountId) {
+        this.entries.set(id, { ...existing, lastSeenAt });
+      }
+    }
+  }
+
+  async listDirectoryIndex(
+    accountId: string,
+    mappingId: string,
+  ): Promise<StrmEngineDirectoryIndex[]> {
+    const prefix = `${accountId}\0${mappingId}\0`;
+    const out: StrmEngineDirectoryIndex[] = [];
+    for (const [k, v] of this.dirIndexes) {
+      if (k.startsWith(prefix)) out.push(v);
+    }
+    return out;
+  }
+
+  async upsertDirectoryIndexBatch(
+    accountId: string,
+    mappingId: string,
+    records: readonly StrmEngineDirectoryIndex[],
+  ): Promise<void> {
+    for (const rec of records) {
+      this.dirIndexes.set(`${accountId}\0${mappingId}\0${rec.dirPath}`, rec);
     }
   }
 
@@ -759,5 +800,161 @@ describe("strm/strm-sync-engine", () => {
     expect(shouldRunDailyReconcile(baseSettings, at3am, null)).toBe(true);
     expect(shouldRunDailyReconcile(baseSettings, at3am, "2026-05-10")).toBe(false);
     expect(shouldRunDailyReconcile({ ...baseSettings, dailyReconcileEnabled: false }, at3am, null)).toBe(false);
+  });
+
+  it("reuses persisted directory index and skips unchanged videos via fast-path", async () => {
+    const root = await createTempDir("strm-fast-");
+    const store = new InMemoryStrmStore();
+    const listCalls: string[] = [];
+    const dirs: Record<string, StrmOpenListItem[]> = {
+      "/quark/Movies": [
+        { name: "Dune (2021)", isDir: true, size: 0, modified: "2026-12-01T00:00:00Z" },
+        { name: "Interstellar (2014)", isDir: true, size: 0, modified: "2026-12-01T00:00:00Z" },
+      ],
+      "/quark/Movies/Dune (2021)": [
+        { name: "Dune.2021.2160p.mkv", isDir: false, size: 1000, sign: "s1" },
+      ],
+      "/quark/Movies/Interstellar (2014)": [
+        { name: "Interstellar.2014.2160p.mkv", isDir: false, size: 2000, sign: "s2" },
+      ],
+    };
+    const openlist: StrmOpenListPort = {
+      async listDirectory(remotePath) {
+        listCalls.push(remotePath);
+        return { items: dirs[remotePath] ?? [] };
+      },
+      async downloadFile() {
+        return new Uint8Array();
+      },
+      async uploadFile() {},
+      async removeFiles() {},
+    };
+    const mapping: StrmEngineMapping = {
+      id: "map_idx_1",
+      accountId: "acct_default",
+      connectedStorageId: "st_q",
+      storageLabel: "夸克",
+      remoteRootId: "r_q",
+      remoteRootPath: "/Movies",
+      openlistPath: "/quark/Movies",
+      localSubpath: "Movies",
+      mediaKind: "movie",
+      copySubtitles: false,
+      uploadScrapedToCloud: false,
+      enabled: true,
+    };
+
+    const nowTime = new Date("2026-12-21T10:00:00Z");
+    const engine = new StrmSyncEngine({
+      strmRoot: root,
+      store,
+      openlist,
+      minDirListIntervalMs: 0,
+      now: () => nowTime,
+      sleep: async () => {},
+    });
+
+    // 首次同步：全量实查 3 个目录，写入 2 个 STRM 并建立目录索引
+    const first = await engine.reconcileMapping(baseSettings, mapping);
+    expect(first.remoteDirsListed).toBe(3);
+    expect(first.indexedDirsReused).toBe(0);
+    expect(first.writtenCount).toBe(2);
+    expect(listCalls).toHaveLength(3);
+    expect(store.upsertEntryCalls).toBe(2);
+
+    // 二次同步：顶层目录必查，但两个子目录 modified 未变 → 0 次云端请求，且 2 个视频命中 Fast-Path
+    listCalls.length = 0;
+    store.upsertEntryCalls = 0;
+    const second = await engine.reconcileMapping(baseSettings, mapping);
+    expect(listCalls).toEqual(["/quark/Movies"]);
+    expect(second.remoteDirsListed).toBe(1);
+    expect(second.indexedDirsReused).toBe(2);
+    expect(second.fastSkippedVideos).toBe(2);
+    expect(second.unchangedCount).toBe(2);
+    expect(second.deletedCount).toBe(0);
+    expect(store.upsertEntryCalls).toBe(0);
+    expect(store.touchLastSeenCalls).toBe(1);
+
+    // 仅 Dune 子目录 modified 变化（新增续作），Interstellar 未变 → 只穿透 Dune，Interstellar 仍命中索引
+    dirs["/quark/Movies"] = [
+      { name: "Dune (2021)", isDir: true, size: 0, modified: "2026-12-02T00:00:00Z" },
+      { name: "Interstellar (2014)", isDir: true, size: 0, modified: "2026-12-01T00:00:00Z" },
+    ];
+    dirs["/quark/Movies/Dune (2021)"] = [
+      { name: "Dune.2021.2160p.mkv", isDir: false, size: 1000, sign: "s1" },
+      { name: "Dune.Part.Two.2024.2160p.mkv", isDir: false, size: 3000, sign: "s3" },
+    ];
+    listCalls.length = 0;
+    const third = await engine.reconcileMapping(baseSettings, mapping);
+    expect(listCalls.sort()).toEqual(["/quark/Movies", "/quark/Movies/Dune (2021)"]);
+    expect(third.remoteDirsListed).toBe(2);
+    expect(third.indexedDirsReused).toBe(1);
+    expect(third.writtenCount).toBe(1);
+    expect(third.fastSkippedVideos).toBe(2);
+
+    // refresh: true 时强制穿透全部目录忽略索引
+    listCalls.length = 0;
+    const forced = await engine.reconcileMapping(baseSettings, mapping, { refresh: true });
+    expect(forced.remoteDirsListed).toBe(3);
+    expect(forced.indexedDirsReused).toBe(0);
+    expect(listCalls).toHaveLength(3);
+  });
+
+  it("backs off and retries when OpenList directory listing hits 429 rate limit", async () => {
+    const root = await createTempDir("strm-fast-");
+    const store = new InMemoryStrmStore();
+    const logs: StrmLogEvent[] = [];
+    const sleeps: number[] = [];
+    let attempts = 0;
+
+    const openlist: StrmOpenListPort = {
+      async listDirectory() {
+        attempts += 1;
+        if (attempts <= 2) {
+          const err = Object.assign(new Error("HTTP 429 Too Many Requests"), { statusCode: 429 });
+          throw err;
+        }
+        return {
+          items: [{ name: "Retry.Movie.2026.mkv", isDir: false, size: 500, sign: "ok" }],
+        };
+      },
+      async downloadFile() {
+        return new Uint8Array();
+      },
+      async uploadFile() {},
+      async removeFiles() {},
+    };
+    const mapping: StrmEngineMapping = {
+      id: "map_rl_1",
+      accountId: "acct_default",
+      connectedStorageId: "st_q",
+      storageLabel: "夸克",
+      remoteRootId: "r_q",
+      remoteRootPath: "/Movies",
+      openlistPath: "/quark/Movies",
+      localSubpath: "Movies",
+      mediaKind: "movie",
+      copySubtitles: false,
+      uploadScrapedToCloud: false,
+      enabled: true,
+    };
+
+    const engine = new StrmSyncEngine({
+      strmRoot: root,
+      store,
+      openlist,
+      logger: { log: (ev) => logs.push(ev) },
+      minDirListIntervalMs: 0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    const res = await engine.reconcileMapping(baseSettings, mapping);
+    expect(attempts).toBe(3);
+    expect(res.listErrors).toHaveLength(0);
+    expect(res.writtenCount).toBe(1);
+    expect(sleeps.some((ms) => ms >= 1500)).toBe(true);
+    expect(logs.some((ev) => ev.level === "warn" && ev.message.includes("限流"))).toBe(true);
   });
 });

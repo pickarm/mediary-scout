@@ -122,6 +122,7 @@ export interface ScannerOptions {
   maxDepth?: number;
   leaseDurationMs?: number;
   concurrency?: number;
+  sleep?: (ms: number) => Promise<void>;
   idFactory?: () => string;
   now?: () => string;
 }
@@ -136,6 +137,26 @@ const DEFAULT_MAX_PAGES = 10_000;
 const DEFAULT_MAX_DIRECTORIES = 100_000;
 const DEFAULT_MAX_DEPTH = 256;
 const DEFAULT_LEASE_DURATION_MS = 120_000;
+const SCAN_RATE_LIMIT_BACKOFF_MS = [1500, 3500] as const;
+const SCAN_RATE_LIMIT_RE = /(?:429|too\s+many\s+requests|rate[\s_-]*limit|slow\s+down|qps|频繁|限流|风控)/i;
+
+function isScanRateLimitError(error: unknown): boolean {
+  if (!error) return false;
+  if (typeof error === "object") {
+    const statusCode = (error as { statusCode?: unknown; status?: unknown }).statusCode;
+    const status = (error as { status?: unknown }).status;
+    if (statusCode === 429 || status === 429) return true;
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  return SCAN_RATE_LIMIT_RE.test(msg);
+}
+
+function defaultScanSleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 /** Read-only, checkpointed traversal. It never invokes any write operation on the provider. */
 export class LibraryScanner {
@@ -147,6 +168,7 @@ export class LibraryScanner {
   private readonly maxDepth: number;
   private readonly leaseDurationMs: number;
   private readonly concurrency: number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly idFactory: () => string;
   private readonly now: () => string;
   private readonly active = new Map<string, Promise<void>>();
@@ -160,6 +182,7 @@ export class LibraryScanner {
     this.maxDepth = boundedInteger(options.maxDepth ?? DEFAULT_MAX_DEPTH, 1, 4096, "maxDepth");
     this.leaseDurationMs = boundedInteger(options.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS, 1_000, 3_600_000, "leaseDurationMs");
     this.concurrency = boundedInteger(options.concurrency ?? 1, 1, 4, "concurrency");
+    this.sleepFn = options.sleep ?? defaultScanSleep;
     this.idFactory = options.idFactory ?? (() => globalThis.crypto.randomUUID());
     this.now = options.now ?? (() => new Date().toISOString());
   }
@@ -295,13 +318,39 @@ export class LibraryScanner {
             done: task.directoriesDone,
             total: Math.max(task.directoriesDiscovered, 1),
           });
-          const page = await this.reader.listPage({
-            directoryId: directory.directoryId,
-            directoryPath: directory.path,
-            page: directory.nextPage,
-            pageSize: this.pageSize,
-            ...(directory.nextCursor !== undefined ? { cursor: directory.nextCursor } : {}),
-          });
+          let page: DirectoryPage | null = null;
+          for (let attempt = 0; attempt <= SCAN_RATE_LIMIT_BACKOFF_MS.length; attempt += 1) {
+            try {
+              page = await this.reader.listPage({
+                directoryId: directory.directoryId,
+                directoryPath: directory.path,
+                page: directory.nextPage,
+                pageSize: this.pageSize,
+                ...(directory.nextCursor !== undefined ? { cursor: directory.nextCursor } : {}),
+              });
+              break;
+            } catch (readErr) {
+              if (attempt >= SCAN_RATE_LIMIT_BACKOFF_MS.length || !isScanRateLimitError(readErr)) {
+                throw readErr;
+              }
+              const latestTask = await this.requireTask(scope, taskId);
+              if (latestTask.status !== "running") return;
+              const backoffMs = SCAN_RATE_LIMIT_BACKOFF_MS[attempt]!;
+              emitLibraryTaskLog({
+                accountId: scope.accountId,
+                connectedStorageId: scope.connectedStorageId,
+                stage: "scan",
+                level: "warn",
+                taskId,
+                fileName: directory.path,
+                message: `检测到网盘限流，自动退避 ${(backoffMs / 1000).toFixed(1)} 秒后重试：${directory.path}（第 ${directory.nextPage + 1} 页）`,
+              });
+              await this.sleepFn(backoffMs);
+              const afterSleepTask = await this.requireTask(scope, taskId);
+              if (afterSleepTask.status !== "running") return;
+            }
+          }
+          if (!page) throw new Error("扫描分页未返回有效结果");
           validatePage(directory, page);
           const children = page.items.filter((fact) => fact.isDirectory).map((fact) => ({
             directoryId: fact.fileId,

@@ -1253,6 +1253,64 @@
   border-top: 1px solid var(--divider);
 }
 
+.globalPolicyBar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--bg-raised);
+}
+
+.globalPolicyRow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.batchToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+}
+
+.batchSummary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.policyHintLine {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.selectCheck {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  flex: none;
+  cursor: pointer;
+}
+
+.batchProgressBar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--info) 36%, var(--divider));
+  background: color-mix(in srgb, var(--info) 10%, var(--bg-raised));
+  font-size: 12.5px;
+  color: var(--info);
+}
+
 /* 删片审计卡片 */
 .deleteCard {
   display: flex;

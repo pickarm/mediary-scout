@@ -46,6 +46,7 @@ export {
   type StrmEngineConflict,
   type StrmEngineConflictSide,
   type StrmEngineDeleteEvent,
+  type StrmEngineDirectoryIndex,
   type StrmEngineEntry,
   type StrmEngineMapping,
   type StrmEngineSettings,
@@ -460,6 +461,27 @@ export function createPostgresStrmStorePortAdapter(
     async markEntriesStatus(accountId, entryIds, status) {
       if (entryIds.length === 0) return;
       await store.markEntriesStatusByIds(resolveAccountId(accountId), entryIds, status, now().toISOString());
+    },
+
+    async touchEntriesLastSeen(accountId, entryIds, lastSeenAt) {
+      if (entryIds.length === 0 || !store.touchEntriesLastSeen) return;
+      await store.touchEntriesLastSeen(resolveAccountId(accountId), entryIds, lastSeenAt);
+    },
+
+    async listDirectoryIndex(accountId, mappingId) {
+      if (!store.listDirectoryIndex) return [];
+      const rows = await store.listDirectoryIndex(resolveAccountId(accountId), mappingId);
+      return rows.map((row) => ({
+        dirPath: row.dirPath,
+        dirModified: row.dirModified,
+        entries: row.entries,
+        indexedAt: row.indexedAt,
+      }));
+    },
+
+    async upsertDirectoryIndexBatch(accountId, mappingId, records) {
+      if (records.length === 0 || !store.upsertDirectoryIndexBatch) return;
+      await store.upsertDirectoryIndexBatch(resolveAccountId(accountId), mappingId, records);
     },
 
     async updateEntryCloudUploadStatus(accountId, entryId, status) {

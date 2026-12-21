@@ -298,6 +298,25 @@ export interface StrmOverviewCounts {
   pendingDeletes: number;
 }
 
+/** OpenList 目录索引中的单个子节点快照。 */
+export interface StrmDirectoryIndexEntry {
+  name: string;
+  isDir: boolean;
+  size: number;
+  modified?: string;
+  sign?: string;
+}
+
+/** 持久化 OpenList 目录索引记录（对应 `strm_directory_index` 表）。 */
+export interface StrmDirectoryIndexRecord {
+  accountId: string;
+  mappingId: string;
+  dirPath: string;
+  dirModified: string;
+  entries: StrmDirectoryIndexEntry[];
+  indexedAt: string;
+}
+
 /** OpenList 标准目录项。 */
 export interface OpenListFileItem {
   name: string;

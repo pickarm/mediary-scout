@@ -435,6 +435,15 @@
       ],
       "group": "strm",
       "required": false
+    },
+    {
+      "id": "strm_directory_index",
+      "table": "strm_directory_index",
+      "columns": [
+        "account_id", "mapping_id", "dir_path", "dir_modified", "entries_json", "indexed_at"
+      ],
+      "group": "strm",
+      "required": false
     }
   ],
   "gate": {

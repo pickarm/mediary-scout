@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import {
@@ -26,6 +27,7 @@ import {
   type StrmDeleteEventRecord,
   type StrmDeleteEventStatus,
 } from "./library-strm-client";
+import { pickBetterConflictResolution } from "./library-strm-conflict-helpers";
 import styles from "./library-strm-panel.module.css";
 
 export type StrmConflictsSection = "conflicts" | "deletes";
@@ -36,6 +38,20 @@ export interface LibraryStrmConflictsProps {
   sentinelHealthy: boolean;
   onCountsMutated?: () => Promise<void> | void;
 }
+
+const DELETE_DISCARDED_PREF_KEY = "mediary.strm.conflict.deleteDiscardedCloud";
+const SKIP_SINGLE_CONFIRM_PREF_KEY = "mediary.strm.conflict.skipSingleConfirm";
+
+type BatchConflictMode = "smart" | StrmConflictResolution;
+type BatchDeleteAction = "approve_delete_cloud" | "reject_restore_local";
+
+const BATCH_CONFLICT_LABEL: Record<BatchConflictMode, string> = {
+  smart: "智能一键全部留优",
+  keep_existing: "全部保留已有版本",
+  keep_incoming: "全部换用新版本",
+  keep_both: "全部双版本共存",
+  ignore: "全部忽略",
+};
 
 const CONFLICT_STATUS_META: Record<StrmConflictStatus, { label: string; className: string }> = {
   pending: { label: "待裁决", className: styles.tagWarn ?? "" },
@@ -54,6 +70,31 @@ const DELETE_STATUS_META: Record<StrmDeleteEventStatus, { label: string; classNa
   failed: { label: "执行失败", className: styles.tagDanger ?? "" },
 };
 
+function readStoredBoolean(key: string, fallback: boolean): boolean {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // 隐私模式或存储受限时静默回退默认值
+  }
+  return fallback;
+}
+
+function writeStoredBoolean(key: string, value: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(key, value ? "true" : "false");
+  } catch {
+    // 隐私模式或存储受限时忽略持久化失败
+  }
+}
+
+function isActionableDeleteStatus(status: StrmDeleteEventStatus): boolean {
+  return status === "pending_approval" || status === "tripped" || status === "failed";
+}
+
 function formatMediaTitle(record: StrmConflictRecord): string {
   const yearPart = record.year ? ` (${record.year})` : "";
   if (record.mediaType === "tv") {
@@ -63,6 +104,11 @@ function formatMediaTitle(record: StrmConflictRecord): string {
     return ep ? `${record.title}${yearPart} · ${ep}` : `${record.title}${yearPart}`;
   }
   return `${record.title}${yearPart}`;
+}
+
+function formatTitlePreview(titles: readonly string[]): string {
+  const head = titles.slice(0, 3).map((title) => `《${title}》`).join("、");
+  return titles.length > 3 ? `${head} 等共 ${titles.length} 条` : `${head}（共 ${titles.length} 条）`;
 }
 
 export function LibraryStrmConflicts({
@@ -80,17 +126,68 @@ export function LibraryStrmConflicts({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [deleteCloudFlags, setDeleteCloudFlags] = useState<Record<string, boolean>>({});
+  // 全局跨盘冲突策略（SSR 初始 false，客户端挂载后再读取 localStorage 防止水合不一致）
+  const [deleteDiscardedPref, setDeleteDiscardedPref] = useState(false);
+  const [skipSingleConfirm, setSkipSingleConfirm] = useState(false);
+
   const [confirmConflict, setConfirmConflict] = useState<{
     id: string;
     resolution: "keep_existing" | "keep_incoming";
     discardedSide: StrmConflictSide;
   } | null>(null);
+  const [confirmBatchConflict, setConfirmBatchConflict] = useState<BatchConflictMode | null>(null);
+
+  const [selectedDeleteIds, setSelectedDeleteIds] = useState<Set<string>>(() => new Set());
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState<BatchDeleteAction | null>(null);
+
   const [actingIds, setActingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    done: number;
+    total: number;
+    label: string;
+  } | null>(null);
 
   const genRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    setDeleteDiscardedPref(readStoredBoolean(DELETE_DISCARDED_PREF_KEY, false));
+    setSkipSingleConfirm(readStoredBoolean(SKIP_SINGLE_CONFIRM_PREF_KEY, false));
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const effectiveGlobalDelete = deleteDiscardedPref && sentinelHealthy;
+
+  const pendingConflicts = useMemo(
+    () => conflicts.filter((item) => item.status === "pending"),
+    [conflicts],
+  );
+
+  const smartBreakdown = useMemo(() => {
+    let keepExisting = 0;
+    let keepIncoming = 0;
+    for (const conflict of pendingConflicts) {
+      if (pickBetterConflictResolution(conflict) === "keep_incoming") keepIncoming += 1;
+      else keepExisting += 1;
+    }
+    return { keepExisting, keepIncoming };
+  }, [pendingConflicts]);
+
+  const actionableDeletes = useMemo(
+    () => deleteEvents.filter((event) => isActionableDeleteStatus(event.status)),
+    [deleteEvents],
+  );
+
+  const batchDeleteTargets = useMemo(() => {
+    if (selectedDeleteIds.size === 0) return actionableDeletes;
+    return actionableDeletes.filter((event) => selectedDeleteIds.has(event.id));
+  }, [actionableDeletes, selectedDeleteIds]);
 
   const markActing = (id: string, active: boolean) => {
     setActingIds((prev) => {
@@ -110,7 +207,9 @@ export function LibraryStrmConflicts({
     setLoading(true);
     setError(null);
     setConfirmConflict(null);
+    setConfirmBatchConflict(null);
     setConfirmDeleteId(null);
+    setConfirmBatchDelete(null);
 
     try {
       if (activeSection === "conflicts") {
@@ -121,6 +220,16 @@ export function LibraryStrmConflicts({
         const list = await loadStrmDeleteEvents(deleteFilter, controller.signal);
         if (genRef.current !== gen || controller.signal.aborted) return;
         setDeleteEvents(list);
+        const validIds = new Set(
+          list.filter((item) => isActionableDeleteStatus(item.status)).map((item) => item.id),
+        );
+        setSelectedDeleteIds((prev) => {
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (validIds.has(id)) next.add(id);
+          }
+          return next;
+        });
       }
     } catch (cause) {
       if (genRef.current !== gen || controller.signal.aborted) return;
@@ -139,6 +248,7 @@ export function LibraryStrmConflicts({
 
   useEffect(() => {
     setNotice(null);
+    setSelectedDeleteIds(new Set());
   }, [activeSection, conflictFilter, deleteFilter]);
 
   useEffect(() => {
@@ -147,6 +257,19 @@ export function LibraryStrmConflicts({
       controllerRef.current?.abort();
     };
   }, [fetchCurrentList, refreshTrigger]);
+
+  const handleToggleGlobalDelete = (checked: boolean) => {
+    setDeleteDiscardedPref(checked);
+    writeStoredBoolean(DELETE_DISCARDED_PREF_KEY, checked);
+    setConfirmBatchConflict(null);
+    if (!checked) setConfirmConflict(null);
+  };
+
+  const handleToggleSkipSingleConfirm = (checked: boolean) => {
+    setSkipSingleConfirm(checked);
+    writeStoredBoolean(SKIP_SINGLE_CONFIRM_PREF_KEY, checked);
+    if (checked) setConfirmConflict(null);
+  };
 
   const executeResolveConflict = async (
     conflict: StrmConflictRecord,
@@ -182,20 +305,84 @@ export function LibraryStrmConflicts({
   };
 
   const handleClickResolve = (conflict: StrmConflictRecord, resolution: StrmConflictResolution) => {
-    const wantsCloudDelete = Boolean(deleteCloudFlags[conflict.id]) && sentinelHealthy;
-    if (wantsCloudDelete && (resolution === "keep_existing" || resolution === "keep_incoming")) {
+    if (batchBusy) return;
+    const isSingleKeep = resolution === "keep_existing" || resolution === "keep_incoming";
+    const wantsCloudDelete = effectiveGlobalDelete && isSingleKeep;
+    if (wantsCloudDelete && !skipSingleConfirm) {
       const discardedSide =
         resolution === "keep_existing" ? conflict.incomingSide : conflict.existingSide;
       setConfirmConflict({ id: conflict.id, resolution, discardedSide });
       return;
     }
-    void executeResolveConflict(conflict, resolution, false);
+    void executeResolveConflict(conflict, resolution, wantsCloudDelete);
+  };
+
+  const executeBatchResolveConflicts = async (mode: BatchConflictMode) => {
+    if (batchBusy || pendingConflicts.length === 0) return;
+    const targets = [...pendingConflicts];
+    const isSingleKeepMode = mode === "smart" || mode === "keep_existing" || mode === "keep_incoming";
+    const deleteCloud = effectiveGlobalDelete && isSingleKeepMode;
+    const label = BATCH_CONFLICT_LABEL[mode];
+
+    setConfirmBatchConflict(null);
+    setConfirmConflict(null);
+    setBatchBusy(true);
+    setError(null);
+    setNotice(null);
+    setBatchProgress({ done: 0, total: targets.length, label });
+
+    let succeeded = 0;
+    let failed = 0;
+    let keptExistingCount = 0;
+    let keptIncomingCount = 0;
+    let firstError: string | null = null;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (!mountedRef.current) break;
+      const conflict = targets[i]!;
+      const resolution: StrmConflictResolution =
+        mode === "smart" ? pickBetterConflictResolution(conflict) : mode;
+      try {
+        await resolveStrmConflict(conflict.id, {
+          resolution,
+          deleteDiscardedCloud: deleteCloud,
+        });
+        succeeded += 1;
+        if (resolution === "keep_existing") keptExistingCount += 1;
+        else if (resolution === "keep_incoming") keptIncomingCount += 1;
+      } catch (cause) {
+        failed += 1;
+        if (!firstError) firstError = getErrorMessage(cause, "未知错误");
+      }
+      if (mountedRef.current) {
+        setBatchProgress({ done: i + 1, total: targets.length, label });
+      }
+    }
+
+    if (!mountedRef.current) return;
+    setBatchBusy(false);
+    setBatchProgress(null);
+    await fetchCurrentList();
+    await onCountsMutated?.();
+
+    const detail =
+      mode === "smart"
+        ? `（保留已有 ${keptExistingCount} 条、换用新版 ${keptIncomingCount} 条）`
+        : "";
+    const cloudHint = deleteCloud ? "，已顺带请求将舍弃版移入网盘回收站" : "";
+    if (failed > 0) {
+      setError(`批量裁决完成：成功 ${succeeded} 条，失败 ${failed} 条（首个原因：${firstError}）。`);
+    }
+    if (succeeded > 0) {
+      setNotice(`已${label}：成功处理 ${succeeded} 条${detail}${cloudHint}。`);
+    }
   };
 
   const handleDeleteEventAction = async (
     event: StrmDeleteEventRecord,
-    action: "approve_delete_cloud" | "reject_restore_local",
+    action: BatchDeleteAction,
   ) => {
+    if (batchBusy) return;
     markActing(event.id, true);
     setError(null);
     setNotice(null);
@@ -224,6 +411,90 @@ export function LibraryStrmConflicts({
     }
   };
 
+  const executeBatchDeleteAction = async (action: BatchDeleteAction) => {
+    if (batchBusy || batchDeleteTargets.length === 0) return;
+    if (action === "approve_delete_cloud" && !sentinelHealthy) return;
+    const targets = [...batchDeleteTargets];
+    const label =
+      action === "approve_delete_cloud" ? "批量批准删云端" : "批量驳回并恢复本地 STRM";
+
+    setConfirmBatchDelete(null);
+    setConfirmDeleteId(null);
+    setBatchBusy(true);
+    setError(null);
+    setNotice(null);
+    setBatchProgress({ done: 0, total: targets.length, label });
+
+    let succeeded = 0;
+    let failed = 0;
+    let firstError: string | null = null;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (!mountedRef.current) break;
+      const event = targets[i]!;
+      try {
+        await actOnStrmDeleteEvent(event.id, action);
+        succeeded += 1;
+      } catch (cause) {
+        failed += 1;
+        if (!firstError) firstError = getErrorMessage(cause, "未知错误");
+      }
+      if (mountedRef.current) {
+        setBatchProgress({ done: i + 1, total: targets.length, label });
+      }
+    }
+
+    if (!mountedRef.current) return;
+    setBatchBusy(false);
+    setBatchProgress(null);
+    setSelectedDeleteIds(new Set());
+    await fetchCurrentList();
+    await onCountsMutated?.();
+
+    if (failed > 0) {
+      setError(`${label}完成：成功 ${succeeded} 条，失败 ${failed} 条（首个原因：${firstError}）。`);
+    }
+    if (succeeded > 0) {
+      setNotice(
+        action === "approve_delete_cloud"
+          ? `已批量批准删除 ${succeeded} 条网盘原文件（移入回收站）。`
+          : `已批量驳回并恢复 ${succeeded} 条本地 STRM 文件。`,
+      );
+    }
+  };
+
+  const toggleDeleteSelection = (eventId: string) => {
+    setConfirmBatchDelete(null);
+    setSelectedDeleteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(eventId)) next.delete(eventId);
+      else next.add(eventId);
+      return next;
+    });
+  };
+
+  const selectAllActionableDeletes = () => {
+    setConfirmBatchDelete(null);
+    setSelectedDeleteIds(new Set(actionableDeletes.map((event) => event.id)));
+  };
+
+  const clearDeleteSelection = () => {
+    setConfirmBatchDelete(null);
+    setSelectedDeleteIds(new Set());
+  };
+
+  const deleteScopeLabel =
+    selectedDeleteIds.size > 0
+      ? `已选 ${batchDeleteTargets.length} 条`
+      : `全部 ${batchDeleteTargets.length} 条`;
+
+  const isAnyBusy = batchBusy || actingIds.size > 0;
+  const batchConflictDeletesCloud =
+    effectiveGlobalDelete
+    && (confirmBatchConflict === "smart"
+      || confirmBatchConflict === "keep_existing"
+      || confirmBatchConflict === "keep_incoming");
+
   return (
     <section className={styles.panel} aria-labelledby="strm-conflicts-title">
       <div className={styles.sectionHeader}>
@@ -235,8 +506,8 @@ export function LibraryStrmConflicts({
           </h3>
           <p>
             {activeSection === "conflicts"
-              ? "不同网盘里同时存了同一部电影或同一集时，巡影绝不盲目覆盖，而是把双方画质、体积和来源并排摆出来等你拍板。"
-              : "查看本地目录巡检与 Emby Webhook 捕捉到的删片记录；批准后才会把网盘原文件移入回收站，手滑误删可一键恢复本地 STRM。"}
+              ? "不同网盘里同时存了同一部电影或同一集时，巡影绝不盲目覆盖。先在上方设好全局策略，即可一键全部留优或批量裁决。"
+              : "查看本地目录巡检与 Emby Webhook 捕捉到的删片记录；支持勾选或一键批量批准删云端，手滑误删可一键全部恢复本地 STRM。"}
           </p>
         </div>
 
@@ -248,6 +519,7 @@ export function LibraryStrmConflicts({
                 data-testid="strm-conflict-filter-pending"
                 className={`${styles.filterButton} ${conflictFilter === "pending" ? styles.filterButtonActive : ""}`}
                 onClick={() => setConflictFilter("pending")}
+                disabled={batchBusy}
               >
                 仅待处理
               </button>
@@ -256,6 +528,7 @@ export function LibraryStrmConflicts({
                 data-testid="strm-conflict-filter-all"
                 className={`${styles.filterButton} ${conflictFilter === "all" ? styles.filterButtonActive : ""}`}
                 onClick={() => setConflictFilter("all")}
+                disabled={batchBusy}
               >
                 全部记录
               </button>
@@ -267,6 +540,7 @@ export function LibraryStrmConflicts({
                 data-testid="strm-delete-filter-pending"
                 className={`${styles.filterButton} ${deleteFilter === "pending" ? styles.filterButtonActive : ""}`}
                 onClick={() => setDeleteFilter("pending")}
+                disabled={batchBusy}
               >
                 仅待审批
               </button>
@@ -275,6 +549,7 @@ export function LibraryStrmConflicts({
                 data-testid="strm-delete-filter-all"
                 className={`${styles.filterButton} ${deleteFilter === "all" ? styles.filterButtonActive : ""}`}
                 onClick={() => setDeleteFilter("all")}
+                disabled={batchBusy}
               >
                 全部审计历史
               </button>
@@ -285,7 +560,7 @@ export function LibraryStrmConflicts({
             type="button"
             className="secondary-button"
             onClick={() => void fetchCurrentList()}
-            disabled={loading}
+            disabled={loading || batchBusy}
           >
             <RefreshCw size={13} className={loading ? styles.spin : ""} />
             刷新
@@ -298,6 +573,245 @@ export function LibraryStrmConflicts({
           <ShieldAlert size={16} />
           <span>
             当前本地 STRM 根目录暗哨校验异常，为防止误删网盘原片，云端删除已自动锁死。请先排查挂载路径后再批准删云端（驳回并恢复本地不受影响）。
+          </span>
+        </div>
+      )}
+
+      {activeSection === "conflicts" && (
+        <div className={styles.globalPolicyBar} data-testid="strm-conflict-global-policy">
+          <div className={styles.globalPolicyRow}>
+            <label className={styles.checkboxRow}>
+              <input
+                type="checkbox"
+                data-testid="strm-conflict-global-delete-toggle"
+                checked={effectiveGlobalDelete}
+                onChange={(event) => handleToggleGlobalDelete(event.target.checked)}
+                disabled={!sentinelHealthy || batchBusy}
+              />
+              <div className={styles.checkboxCopy}>
+                <strong>全局策略：裁决只留一版时，顺便把舍弃的那一版从网盘移入回收站</strong>
+                <span>
+                  {sentinelHealthy
+                    ? "开关会自动记住，对下面所有冲突和一键批量裁决统一生效，无需几十条逐一勾选；关闭时只改本地 STRM，不动网盘原文件。"
+                    : "当前本地挂载暗哨异常，已临时锁死顺带删除云端原文件，仅支持切换本地 STRM 版本。"}
+                </span>
+              </div>
+            </label>
+
+            {effectiveGlobalDelete && (
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  data-testid="strm-conflict-skip-single-confirm"
+                  checked={skipSingleConfirm}
+                  onChange={(event) => handleToggleSkipSingleConfirm(event.target.checked)}
+                  disabled={batchBusy}
+                />
+                <div className={styles.checkboxCopy}>
+                  <strong>单条顺带删云端时跳过二次弹窗确认（快速连点模式）</strong>
+                  <span>
+                    开启后点击单条「保留左侧已有版本」或「换用右侧新版本」会直接执行并把舍弃版移入回收站；上方一键批量裁决仍会汇总确认一次。
+                  </span>
+                </div>
+              </label>
+            )}
+          </div>
+
+          {pendingConflicts.length > 0 && (
+            <div className={styles.batchToolbar} data-testid="strm-conflict-batch-toolbar">
+              <span className={styles.batchSummary}>
+                批量处理当前 {pendingConflicts.length} 条待裁决冲突：
+              </span>
+              <div className={styles.headerActions}>
+                <button
+                  type="button"
+                  data-testid="strm-conflict-batch-smart"
+                  className={`primary-button ${styles.compactButton}`}
+                  onClick={() => setConfirmBatchConflict("smart")}
+                  disabled={isAnyBusy}
+                >
+                  <Sparkles size={13} />
+                  智能一键全部留优（{pendingConflicts.length} 条）
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setConfirmBatchConflict("keep_existing")}
+                  disabled={isAnyBusy}
+                >
+                  全部保留已有
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setConfirmBatchConflict("keep_incoming")}
+                  disabled={isAnyBusy}
+                >
+                  全部换用新版
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => setConfirmBatchConflict("keep_both")}
+                  disabled={isAnyBusy}
+                >
+                  全部双版本共存
+                </button>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setConfirmBatchConflict("ignore")}
+                  disabled={isAnyBusy}
+                >
+                  全部忽略
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeSection === "deletes" && actionableDeletes.length > 0 && (
+        <div className={styles.globalPolicyBar} data-testid="strm-delete-batch-toolbar">
+          <div className={styles.batchToolbar} style={{ paddingTop: 0, borderTop: 0 }}>
+            <div className={styles.headerActions}>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={selectAllActionableDeletes}
+                disabled={isAnyBusy}
+              >
+                全选待审批（{actionableDeletes.length}）
+              </button>
+              {selectedDeleteIds.size > 0 && (
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={clearDeleteSelection}
+                  disabled={isAnyBusy}
+                >
+                  取消全选（已选 {selectedDeleteIds.size}）
+                </button>
+              )}
+            </div>
+            <div className={styles.headerActions}>
+              <button
+                type="button"
+                data-testid="strm-delete-batch-approve"
+                className={styles.dangerButton}
+                onClick={() => setConfirmBatchDelete("approve_delete_cloud")}
+                disabled={isAnyBusy || !sentinelHealthy}
+                title={sentinelHealthy ? "批量将网盘原文件移入回收站" : "挂载暗哨异常，已禁止云端删除"}
+              >
+                <Trash2 size={13} />
+                批量批准删云端（{deleteScopeLabel}）
+              </button>
+              <button
+                type="button"
+                data-testid="strm-delete-batch-reject"
+                className={`primary-button ${styles.compactButton}`}
+                onClick={() => setConfirmBatchDelete("reject_restore_local")}
+                disabled={isAnyBusy}
+              >
+                <RotateCcw size={13} />
+                批量驳回并恢复本地 STRM（{deleteScopeLabel}）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeSection === "conflicts" && confirmBatchConflict && pendingConflicts.length > 0 && (
+        <div
+          className={`${styles.confirmBar} ${batchConflictDeletesCloud ? styles.confirmBarDanger : ""}`}
+          role="alert"
+          data-testid="strm-conflict-batch-confirm"
+        >
+          <span>
+            确认执行「<strong>{BATCH_CONFLICT_LABEL[confirmBatchConflict]}</strong>」：
+            {formatTitlePreview(pendingConflicts.map((item) => item.title))}
+            {confirmBatchConflict === "smart"
+              ? `（预计保留已有 ${smartBreakdown.keepExisting} 条、换用新版 ${smartBreakdown.keepIncoming} 条）`
+              : ""}
+            {batchConflictDeletesCloud
+              ? "，并顺带把舍弃的那一版从网盘移入回收站。"
+              : "，仅修改本地 STRM，不动网盘原文件。"}
+          </span>
+          <div className={styles.headerActions}>
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setConfirmBatchConflict(null)}
+              disabled={batchBusy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="strm-conflict-batch-confirm-submit"
+              className={
+                batchConflictDeletesCloud
+                  ? styles.dangerButton
+                  : `primary-button ${styles.compactButton}`
+              }
+              onClick={() => void executeBatchResolveConflicts(confirmBatchConflict)}
+              disabled={batchBusy}
+            >
+              {batchConflictDeletesCloud ? <Trash2 size={13} /> : <CheckCircle2 size={13} />}
+              确认批量执行
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeSection === "deletes" && confirmBatchDelete && batchDeleteTargets.length > 0 && (
+        <div
+          className={`${styles.confirmBar} ${confirmBatchDelete === "approve_delete_cloud" ? styles.confirmBarDanger : ""}`}
+          role="alert"
+          data-testid="strm-delete-batch-confirm"
+        >
+          <span>
+            {confirmBatchDelete === "approve_delete_cloud"
+              ? "确认批量批准删除以下网盘原文件（移入回收站）："
+              : "确认批量驳回删片并重新生成以下本地 STRM 文件："}
+            {formatTitlePreview(batchDeleteTargets.map((item) => item.mediaTitle))}
+          </span>
+          <div className={styles.headerActions}>
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setConfirmBatchDelete(null)}
+              disabled={batchBusy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="strm-delete-batch-confirm-submit"
+              className={
+                confirmBatchDelete === "approve_delete_cloud"
+                  ? styles.dangerButton
+                  : `primary-button ${styles.compactButton}`
+              }
+              onClick={() => void executeBatchDeleteAction(confirmBatchDelete)}
+              disabled={batchBusy || (confirmBatchDelete === "approve_delete_cloud" && !sentinelHealthy)}
+            >
+              {confirmBatchDelete === "approve_delete_cloud" ? (
+                <Trash2 size={13} />
+              ) : (
+                <RotateCcw size={13} />
+              )}
+              确认批量执行
+            </button>
+          </div>
+        </div>
+      )}
+
+      {batchProgress && (
+        <div className={styles.batchProgressBar} role="status">
+          <Loader2 size={15} className={styles.spin} />
+          <span>
+            正在{batchProgress.label} {batchProgress.done} / {batchProgress.total}…
           </span>
         </div>
       )}
@@ -335,8 +849,8 @@ export function LibraryStrmConflicts({
             {conflicts.map((conflict) => {
               const statusMeta = CONFLICT_STATUS_META[conflict.status];
               const isPending = conflict.status === "pending";
-              const isActing = actingIds.has(conflict.id);
-              const deleteCloud = Boolean(deleteCloudFlags[conflict.id]) && sentinelHealthy;
+              const isActing = actingIds.has(conflict.id) || batchBusy;
+              const recommended = isPending ? pickBetterConflictResolution(conflict) : null;
               return (
                 <article
                   key={conflict.id}
@@ -365,41 +879,25 @@ export function LibraryStrmConflicts({
                       badge="已有版本（当前生效）"
                       side={conflict.existingSide}
                       variant="existing"
+                      recommended={recommended === "keep_existing"}
                     />
                     <ConflictSideCard
                       badge="新发现版本（跨盘撞车）"
                       side={conflict.incomingSide}
                       variant="incoming"
+                      recommended={recommended === "keep_incoming"}
                     />
                   </div>
 
                   {isPending && (
                     <div className={styles.conflictFooter}>
-                      <label className={styles.checkboxRow}>
-                        <input
-                          type="checkbox"
-                          checked={deleteCloud}
-                          onChange={(event) => {
-                            const checked = event.target.checked;
-                            setDeleteCloudFlags((prev) => ({
-                              ...prev,
-                              [conflict.id]: checked,
-                            }));
-                            if (!checked && confirmConflict?.id === conflict.id) {
-                              setConfirmConflict(null);
-                            }
-                          }}
-                          disabled={isActing || !sentinelHealthy}
-                        />
-                        <div className={styles.checkboxCopy}>
-                          <strong>裁决只留一版时，顺便把舍弃的那一版从网盘移入回收站</strong>
-                          <span>
-                            {sentinelHealthy
-                              ? "默认不勾选（只改本地 STRM，不动网盘原文件）。勾选后会在执行前再次让你核对要删除的文件名。"
-                              : "当前本地挂载暗哨异常，已临时锁死顺带删除云端原文件，仅支持切换本地 STRM 版本。"}
-                          </span>
-                        </div>
-                      </label>
+                      <div className={styles.policyHintLine}>
+                        {!sentinelHealthy
+                          ? "挂载暗哨异常，已临时锁死顺带删除云端原文件，当前仅切换本地 STRM。"
+                          : effectiveGlobalDelete
+                            ? `当前全局策略：只留一版时将顺带把舍弃版移入网盘回收站${skipSingleConfirm ? "（快速连点模式，点击直接执行）" : "（点击后会二次确认）"}。`
+                            : "当前全局策略：仅切换本地 STRM，不动网盘原文件（可在上方全局开关中修改）。"}
+                      </div>
 
                       {confirmConflict && confirmConflict.id === conflict.id && (
                         <div
@@ -496,11 +994,9 @@ export function LibraryStrmConflicts({
         <div className={styles.cardList} data-testid="strm-delete-events-list">
           {deleteEvents.map((event) => {
             const statusMeta = DELETE_STATUS_META[event.status];
-            const isActionable =
-              event.status === "pending_approval"
-              || event.status === "tripped"
-              || event.status === "failed";
-            const isActing = actingIds.has(event.id);
+            const isActionable = isActionableDeleteStatus(event.status);
+            const isActing = actingIds.has(event.id) || batchBusy;
+            const checked = selectedDeleteIds.has(event.id);
             return (
               <article
                 key={event.id}
@@ -508,6 +1004,16 @@ export function LibraryStrmConflicts({
               >
                 <div className={styles.mappingTop}>
                   <div className={styles.mappingTags}>
+                    {isActionable && (
+                      <input
+                        type="checkbox"
+                        className={styles.selectCheck}
+                        aria-label={`选择《${event.mediaTitle}》`}
+                        checked={checked}
+                        onChange={() => toggleDeleteSelection(event.id)}
+                        disabled={isActing}
+                      />
+                    )}
                     <strong>{event.mediaTitle}</strong>
                     <span className={`${styles.tag} ${statusMeta.className}`}>
                       {statusMeta.label}
@@ -630,10 +1136,12 @@ function ConflictSideCard({
   badge,
   side,
   variant,
+  recommended = false,
 }: {
   badge: string;
   side: StrmConflictSide;
   variant: "existing" | "incoming";
+  recommended?: boolean;
 }) {
   return (
     <div
@@ -642,9 +1150,12 @@ function ConflictSideCard({
       }`}
     >
       <div className={styles.conflictSideTitle}>
-        <span className={`${styles.tag} ${variant === "existing" ? styles.tagAccent : styles.tagInfo}`}>
-          {badge}
-        </span>
+        <div className={styles.mappingTags}>
+          <span className={`${styles.tag} ${variant === "existing" ? styles.tagAccent : styles.tagInfo}`}>
+            {badge}
+          </span>
+          {recommended && <span className={`${styles.tag} ${styles.tagAccent}`}>推荐保留</span>}
+        </div>
         <span className={styles.tag}>
           <HardDrive size={11} />
           {side.storageLabel}

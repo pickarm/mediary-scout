@@ -29,9 +29,11 @@ export async function POST(request: NextRequest): Promise<Response> {
       }
       mappingId = body.mappingId.trim();
     }
+    const forceRefreshIndex = body.forceRefreshIndex === true;
     const result = await startStrmJob(accountId, {
       action: action as StrmRunAction,
       ...(mappingId ? { mappingId } : {}),
+      ...(forceRefreshIndex ? { forceRefreshIndex: true } : {}),
     });
     return Response.json(result);
   } catch (error) {

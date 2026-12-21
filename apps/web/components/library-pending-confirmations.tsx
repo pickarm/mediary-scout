@@ -1,16 +1,42 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleAlert, LoaderCircle, RefreshCw, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CheckCheck, CircleAlert, LoaderCircle, RefreshCw, Sparkles } from "lucide-react";
 import { IdentificationCard } from "./library-identification-results";
 import {
   confirmIdentity,
+  extractInitialSeasonEpisode,
+  isExtendedEpisodeReason,
   loadPendingConfirmations,
+  parseIdentityCandidate,
   retryPendingConfirmationsWithAi,
+  validateEpisodeNumbers,
+  type ConfirmIdentityInput,
   type PendingConfirmationItem,
   type PendingConfirmationPage,
 } from "./library-identification-client";
 import styles from "./library-identification-results.module.css";
+
+function resolveAutoConfirmPayload(item: PendingConfirmationItem): ConfirmIdentityInput | null {
+  if (item.status !== "pending") return null;
+  const top = parseIdentityCandidate(item.candidates[0]);
+  if (!top) return null;
+  if (top.mediaType === "movie") {
+    return { tmdbId: top.tmdbId, mediaType: "movie" };
+  }
+  const initial = extractInitialSeasonEpisode(item);
+  const seasonNumber = Number(initial.season);
+  if (!Number.isSafeInteger(seasonNumber) || seasonNumber < 0) return null;
+  const validated = validateEpisodeNumbers(initial.episodes);
+  if (validated.error || !validated.numbers || validated.numbers.length === 0) return null;
+  return {
+    tmdbId: top.tmdbId,
+    mediaType: top.mediaType,
+    seasonNumber,
+    episodeNumbers: validated.numbers,
+    ...(isExtendedEpisodeReason(item.reason) ? { allowExtendedEpisodes: true } : {}),
+  };
+}
 
 type PendingFilter = "pending" | "failed" | "ignored" | "all";
 
@@ -41,6 +67,8 @@ export function LibraryPendingConfirmations({
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [retryingAi, setRetryingAi] = useState(false);
+  const [batchConfirming, setBatchConfirming] = useState(false);
+  const [confirmBatchOpen, setConfirmBatchOpen] = useState(false);
   const [busyFileIds, setBusyFileIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -77,6 +105,7 @@ export function LibraryPendingConfirmations({
     setPage(null);
     setError(null);
     setNotice(null);
+    setConfirmBatchOpen(false);
     setBusyFileIds(new Set());
     if (storageId) void loadFirst(storageId, filter);
     return () => {
@@ -194,6 +223,62 @@ export function LibraryPendingConfirmations({
     }
   };
 
+  const batchConfirmTargets = useMemo(() => {
+    if (!page) return [];
+    const list: { item: PendingConfirmationItem; payload: ConfirmIdentityInput }[] = [];
+    for (const item of page.items) {
+      const payload = resolveAutoConfirmPayload(item);
+      if (payload) list.push({ item, payload });
+    }
+    return list;
+  }, [page]);
+
+  const handleBatchConfirm = async () => {
+    if (!storageId || frozen || batchConfirming || batchConfirmTargets.length === 0) return;
+    const targets = [...batchConfirmTargets];
+    const scopeGen = generation.current;
+    const signal = controllerRef.current?.signal;
+
+    setConfirmBatchOpen(false);
+    setBatchConfirming(true);
+    setError(null);
+    setNotice(`正在按首选推荐批量确认 0 / ${targets.length}…`);
+
+    let succeeded = 0;
+    let failed = 0;
+    let firstError: string | null = null;
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (generation.current !== scopeGen || signal?.aborted) break;
+      const { item, payload } = targets[i]!;
+      try {
+        await confirmIdentity(storageId, item.taskId, item.fileId, payload, signal);
+        succeeded += 1;
+      } catch (cause) {
+        failed += 1;
+        if (!firstError) firstError = cause instanceof Error ? cause.message : "未知错误";
+      }
+      if (generation.current === scopeGen && !signal?.aborted) {
+        setNotice(`正在按首选推荐批量确认 ${i + 1} / ${targets.length}…`);
+      }
+    }
+
+    if (generation.current !== scopeGen || signal?.aborted) {
+      setBatchConfirming(false);
+      return;
+    }
+
+    setBatchConfirming(false);
+    if (succeeded > 0) onConfirmed?.();
+    await loadFirst(storageId, filter);
+    if (failed > 0) {
+      setError(`批量确认完成：成功 ${succeeded} 项，失败 ${failed} 项（首个原因：${firstError}）。`);
+    }
+    if (succeeded > 0) {
+      setNotice(`已按首选推荐批量确认 ${succeeded} 项并导入媒体库；开启自动整理时将自动按模板归档。`);
+    }
+  };
+
   const countLabel = (value: PendingFilter): number => {
     if (!page) return 0;
     if (value === "all") return page.counts.pending + page.counts.failed + page.counts.ignored;
@@ -210,11 +295,30 @@ export function LibraryPendingConfirmations({
         {storageId && (
           <div className={styles.actions}>
             <button
+              className="primary-button"
+              type="button"
+              data-testid="btn-batch-confirm-recommended"
+              onClick={() => setConfirmBatchOpen(true)}
+              disabled={
+                frozen
+                || retryingAi
+                || batchConfirming
+                || loading
+                || batchConfirmTargets.length === 0
+              }
+              style={{ minHeight: 32, padding: "5px 12px", fontSize: 11.5 }}
+            >
+              <CheckCheck size={14} />
+              {batchConfirming
+                ? "批量确认中…"
+                : `一键按推荐批量确认（${batchConfirmTargets.length} 项）`}
+            </button>
+            <button
               className="secondary-button"
               type="button"
               data-testid="btn-ai-reidentify"
               onClick={() => void handleAiRetry()}
-              disabled={frozen || retryingAi || loading || Boolean(page?.reidentifying) || (page?.counts.total ?? 0) === 0}
+              disabled={frozen || retryingAi || batchConfirming || loading || Boolean(page?.reidentifying) || (page?.counts.total ?? 0) === 0}
             >
               <Sparkles size={14} />
               {retryingAi ? "提交中…" : page?.reidentifying ? "后台识别中…" : "让 AI 重新识别"}
@@ -224,7 +328,7 @@ export function LibraryPendingConfirmations({
               type="button"
               data-testid="btn-refresh-pending"
               onClick={() => storageId && void loadFirst(storageId, filter)}
-              disabled={loading}
+              disabled={loading || batchConfirming}
             >
               <RefreshCw size={14} className={loading ? styles.spin : ""} />
               刷新
@@ -261,6 +365,41 @@ export function LibraryPendingConfirmations({
             </div>
           )}
 
+          {confirmBatchOpen && batchConfirmTargets.length > 0 && (
+            <div className={styles.confirmBar} role="alert" data-testid="batch-confirm-bar">
+              <span>
+                确认按各自的首选推荐一键导入以下{" "}
+                <strong>{batchConfirmTargets.length}</strong> 项？仅包含有明确推荐候选与有效季集号的待确认项：
+                {batchConfirmTargets
+                  .slice(0, 3)
+                  .map(({ item }) => `《${item.file?.name ?? item.fileId}》`)
+                  .join("、")}
+                {batchConfirmTargets.length > 3 ? ` 等` : ""}。
+              </span>
+              <div className={styles.actions}>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setConfirmBatchOpen(false)}
+                  disabled={batchConfirming}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="primary-button"
+                  data-testid="btn-batch-confirm-submit"
+                  onClick={() => void handleBatchConfirm()}
+                  disabled={batchConfirming}
+                  style={{ minHeight: 32, padding: "5px 12px", fontSize: 11.5 }}
+                >
+                  <CheckCheck size={14} />
+                  确认批量导入
+                </button>
+              </div>
+            </div>
+          )}
+
           {notice ? (
             <p className={styles.notice} role="status">{notice}</p>
           ) : page?.reidentifying ? (
@@ -286,7 +425,7 @@ export function LibraryPendingConfirmations({
                     key={`${item.taskId}:${item.fileId}`}
                     item={item}
                     frozen={frozen}
-                    busy={busyFileIds.has(item.fileId)}
+                    busy={batchConfirming || busyFileIds.has(item.fileId)}
                     onConfirm={(_, payload) => handleConfirm(item, payload)}
                   />
                 ))}

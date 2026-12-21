@@ -5,6 +5,8 @@
 .actions { display: flex; align-items: center; gap: 8px; }
 .actions :global(.secondary-button) { min-height: 32px; padding: 5px 11px; font-size: 12px; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--divider); }
+.batchActions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.batchActions :global(.secondary-button) { min-height: 30px; padding: 4px 11px; font-size: 12px; }
 .filters { display: flex; flex-wrap: wrap; gap: 6px; }
 .filters button { padding: 6px 13px; color: var(--text-muted); background: var(--bg-card); border: 1px solid var(--divider); border-radius: var(--radius-pill); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .filters button:hover, .filterActive { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 60%, var(--divider)); background: color-mix(in srgb, var(--accent) 12%, var(--bg-card)); }

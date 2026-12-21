@@ -1090,10 +1090,13 @@ export async function deleteStrmMapping(id: string, signal?: AbortSignal): Promi
 
 export async function runStrmAction(
   action: StrmRunAction,
-  options: { mappingId?: string; signal?: AbortSignal } = {},
+  options: { mappingId?: string; forceRefreshIndex?: boolean; signal?: AbortSignal } = {},
 ): Promise<StrmRunResult> {
-  const body: { action: StrmRunAction; mappingId?: string } = { action };
+  const body: { action: StrmRunAction; mappingId?: string; forceRefreshIndex?: boolean } = {
+    action,
+  };
   if (options.mappingId) body.mappingId = options.mappingId;
+  if (options.forceRefreshIndex) body.forceRefreshIndex = true;
   const raw = await requestJson<unknown>("/api/strm/run", {
     method: "POST",
     ...(options.signal ? { signal: options.signal } : {}),

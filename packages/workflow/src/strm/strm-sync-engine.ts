@@ -8,6 +8,7 @@ import {
   DEFAULT_SUBTITLE_MAX_BYTES,
   type StrmEngineConflict,
   type StrmEngineConflictSide,
+  type StrmEngineDirectoryIndex,
   type StrmEngineEntry,
   type StrmEngineMapping,
   type StrmEngineSettings,
@@ -369,6 +370,9 @@ export interface ReconcileMappingResult {
   conflictsSuspended: number;
   copiedSubtitlesCount: number;
   deletedCount: number;
+  indexedDirsReused: number;
+  remoteDirsListed: number;
+  fastSkippedVideos: number;
   cleanupSkippedReason?: "list_failed" | "circuit_breaker_tripped" | "aborted";
   circuitBreakerTripped: boolean;
   circuitBreakerDetail?: {
@@ -392,6 +396,16 @@ export interface StrmSyncEngineOptions {
   now?: () => Date;
   maxSubtitleBytes?: number;
   listPageSize?: number;
+  /** OpenList 目录列表最大并发度（默认 3，上限 4；命中限流自动降为 1）。 */
+  dirListConcurrency?: number;
+  /** 相邻目录列表请求最小间隔毫秒数（默认 80ms；命中限流自动指数退避）。 */
+  minDirListIntervalMs?: number;
+  /** 父目录上报了 modified 时间戳且未变化时，目录索引最长复用时长（默认 24 小时）。 */
+  dirIndexTtlMs?: number;
+  /** 父目录未上报 modified 时间戳时，目录索引短窗复用时长（默认 10 分钟）。 */
+  dirIndexNoModifiedTtlMs?: number;
+  /** 可注入休眠函数（便于单元测试零延迟验证退避重试）。 */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** 可选元数据识别钩子，扫描全量目录时为视频补全 TMDB 信息以启用跨盘冲突检测。 */
   resolveMediaMetadata?: (input: {
     mapping: StrmEngineMapping;
@@ -517,6 +531,91 @@ export function shouldRunDailyReconcile(
   return now.getHours() >= targetHour;
 }
 
+const DEFAULT_DIR_LIST_CONCURRENCY = 3;
+const DEFAULT_MIN_DIR_LIST_INTERVAL_MS = 80;
+const DEFAULT_DIR_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_DIR_INDEX_NO_MODIFIED_TTL_MS = 10 * 60 * 1000;
+const RATE_LIMIT_BACKOFF_MS = [1500, 3500] as const;
+const RATE_LIMIT_ERROR_RE = /(?:429|too\s+many\s+requests|rate[\s_-]*limit|slow\s+down|qps|频繁|限流|风控)/i;
+
+function isRateLimitError(error: unknown): boolean {
+  if (!error) return false;
+  if (typeof error === "object") {
+    const statusCode = (error as { statusCode?: unknown; apiCode?: unknown }).statusCode;
+    const apiCode = (error as { apiCode?: unknown }).apiCode;
+    if (statusCode === 429 || apiCode === 429) return true;
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  return RATE_LIMIT_ERROR_RE.test(msg);
+}
+
+function defaultAbortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(new Error("任务已中止"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("任务已中止"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+class AdaptiveRateLimiter {
+  private readonly minIntervalMs: number;
+  private readonly maxIntervalMs = 3_000;
+  private currentIntervalMs: number;
+  private nextSlotMs = 0;
+  private consecutiveSuccesses = 0;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+
+  constructor(
+    minIntervalMs: number,
+    sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>,
+  ) {
+    this.minIntervalMs = Math.max(0, minIntervalMs);
+    this.currentIntervalMs = this.minIntervalMs;
+    this.sleepFn = sleepFn;
+  }
+
+  async throttle(signal?: AbortSignal): Promise<void> {
+    if (this.currentIntervalMs <= 0) return;
+    const nowMs = Date.now();
+    const scheduled = Math.max(nowMs, this.nextSlotMs);
+    this.nextSlotMs = scheduled + this.currentIntervalMs;
+    const waitMs = scheduled - nowMs;
+    if (waitMs > 0) {
+      await this.sleepFn(waitMs, signal);
+    }
+  }
+
+  onSuccess(): void {
+    this.consecutiveSuccesses += 1;
+    if (this.consecutiveSuccesses >= 15 && this.currentIntervalMs > this.minIntervalMs) {
+      this.currentIntervalMs = Math.max(this.minIntervalMs, Math.floor(this.currentIntervalMs / 2));
+      this.consecutiveSuccesses = 0;
+    }
+  }
+
+  onRateLimit(): void {
+    this.consecutiveSuccesses = 0;
+    this.currentIntervalMs = Math.min(
+      this.maxIntervalMs,
+      Math.max(this.currentIntervalMs * 2, 500),
+    );
+  }
+
+  shouldDegradeConcurrency(): boolean {
+    return this.currentIntervalMs >= 500;
+  }
+}
+
 export class StrmSyncEngine {
   private readonly strmRoot: string;
   private readonly store: StrmStorePort;
@@ -526,6 +625,11 @@ export class StrmSyncEngine {
   private readonly now: () => Date;
   private readonly maxSubtitleBytes: number;
   private readonly listPageSize: number;
+  private readonly dirListConcurrency: number;
+  private readonly minDirListIntervalMs: number;
+  private readonly dirIndexTtlMs: number;
+  private readonly dirIndexNoModifiedTtlMs: number;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly resolveMediaMetadata: StrmSyncEngineOptions["resolveMediaMetadata"];
   private readonly onInternalCleanupStart: StrmSyncEngineOptions["onInternalCleanupStart"];
   private readonly onInternalCleanupEnd: StrmSyncEngineOptions["onInternalCleanupEnd"];
@@ -539,6 +643,18 @@ export class StrmSyncEngine {
     this.now = options.now ?? (() => new Date());
     this.maxSubtitleBytes = options.maxSubtitleBytes ?? DEFAULT_SUBTITLE_MAX_BYTES;
     this.listPageSize = options.listPageSize ?? 200;
+    const rawConc = options.dirListConcurrency ?? DEFAULT_DIR_LIST_CONCURRENCY;
+    this.dirListConcurrency = Math.max(1, Math.min(4, Math.trunc(rawConc)));
+    this.minDirListIntervalMs = Math.max(
+      0,
+      options.minDirListIntervalMs ?? DEFAULT_MIN_DIR_LIST_INTERVAL_MS,
+    );
+    this.dirIndexTtlMs = Math.max(0, options.dirIndexTtlMs ?? DEFAULT_DIR_INDEX_TTL_MS);
+    this.dirIndexNoModifiedTtlMs = Math.max(
+      0,
+      options.dirIndexNoModifiedTtlMs ?? DEFAULT_DIR_INDEX_NO_MODIFIED_TTL_MS,
+    );
+    this.sleepFn = options.sleep ?? defaultAbortableSleep;
     this.resolveMediaMetadata = options.resolveMediaMetadata;
     this.onInternalCleanupStart = options.onInternalCleanupStart;
     this.onInternalCleanupEnd = options.onInternalCleanupEnd;
@@ -1012,16 +1128,46 @@ export class StrmSyncEngine {
   private async listAllItemsInDirectory(
     remoteDir: string,
     refresh: boolean,
+    rateLimiter?: AdaptiveRateLimiter,
+    signal?: AbortSignal,
   ): Promise<StrmOpenListItem[]> {
     const collected: StrmOpenListItem[] = [];
     let rawSeenCount = 0;
     const maxPages = 1000;
     for (let page = 1; page <= maxPages; page += 1) {
-      const res = await this.openlist.listDirectory(remoteDir, {
-        page,
-        perPage: this.listPageSize,
-        refresh,
-      });
+      let res: Awaited<ReturnType<StrmOpenListPort["listDirectory"]>> | null = null;
+      for (let attempt = 0; attempt <= RATE_LIMIT_BACKOFF_MS.length; attempt += 1) {
+        if (signal?.aborted) {
+          throw new Error("任务已中止");
+        }
+        if (rateLimiter) {
+          await rateLimiter.throttle(signal);
+        }
+        try {
+          res = await this.openlist.listDirectory(remoteDir, {
+            page,
+            perPage: this.listPageSize,
+            refresh,
+          });
+          rateLimiter?.onSuccess();
+          break;
+        } catch (err) {
+          const canRetry =
+            attempt < RATE_LIMIT_BACKOFF_MS.length && isRateLimitError(err) && !signal?.aborted;
+          if (!canRetry) throw err;
+          rateLimiter?.onRateLimit();
+          const backoffMs = RATE_LIMIT_BACKOFF_MS[attempt]!;
+          this.emitLog(
+            "sync",
+            "warn",
+            `检测到网盘限流，自动降速退避 ${(backoffMs / 1000).toFixed(1)} 秒后重试：${remoteDir}`,
+          );
+          await this.sleepFn(backoffMs, signal);
+        }
+      }
+      if (!res) {
+        throw new Error(`目录「${remoteDir}」第 ${page} 页未返回有效结果`);
+      }
       const pageItems = res.items ?? [];
       rawSeenCount += pageItems.length;
       for (const it of pageItems) {
@@ -1036,8 +1182,47 @@ export class StrmSyncEngine {
     throw new Error(`目录「${remoteDir}」分页超出最大上限 ${maxPages} 页，已中止遍历以防截断误删`);
   }
 
+  private async areMatchingSubtitlesPresent(input: {
+    mapping: StrmEngineMapping;
+    videoFileName: string;
+    localVideoDirAbs: string;
+    siblingSubtitles: readonly StrmOpenListItem[];
+    siblingVideoCount: number;
+  }): Promise<boolean> {
+    if (!input.mapping.copySubtitles || input.siblingSubtitles.length === 0) {
+      return true;
+    }
+    const matched = filterMatchingSubtitles(
+      input.videoFileName,
+      input.siblingSubtitles,
+      input.siblingVideoCount,
+    );
+    if (matched.length === 0) return true;
+    const localVideoDirRel = toRelativePosixPath(this.strmRoot, input.localVideoDirAbs);
+    for (const sub of matched) {
+      if (sub.size > this.maxSubtitleBytes) continue;
+      if (sub.name.includes("/") || sub.name.includes("\\") || sub.name.includes("\0")) continue;
+      let targetSubAbs: string;
+      try {
+        targetSubAbs = resolveSafeStrmPath(this.strmRoot, localVideoDirRel, sub.name);
+      } catch {
+        continue;
+      }
+      try {
+        const stat = await fs.stat(targetSubAbs);
+        if (!stat.isFile()) return false;
+        if (sub.size > 0 && stat.size !== sub.size) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /**
    * 针对单个映射执行全量/增量扫描与云端校对：
+   * - 优先复用持久化目录索引（`strm_directory_index`），未变动子目录零网络请求跳过；
+   * - 遇到限流自动降速并退避重试；未变视频走 Fast-Path 跳过单条查库与写盘；
    * - 遍历过程任一目录请求失败，立即跳过该映射的失效清理阶段；
    * - 消失数量 >= `cloudMissingAbortThresholdCount` 且比例 >= `cloudMissingAbortThresholdRatio` 时立即熔断中止清理；
    * - 安全清理失效 `.strm` 并级联清理无剩余视频的残余目录，绝不越界删除映射根目录。
@@ -1066,6 +1251,9 @@ export class StrmSyncEngine {
       conflictsSuspended: 0,
       copiedSubtitlesCount: 0,
       deletedCount: 0,
+      indexedDirsReused: 0,
+      remoteDirsListed: 0,
+      fastSkippedVideos: 0,
       circuitBreakerTripped: false,
       listErrors: [],
       affectedEmbyPaths: [],
@@ -1078,9 +1266,29 @@ export class StrmSyncEngine {
     const visitedDirs = new Set<string>();
     const embyPathSet = new Set<string>();
 
+    // 1. 开头一次性预加载该映射活跃条目与目录索引，避免后续逐条 N+1 查库与重复分页
+    const [activeEntries, existingDirIndexes] = await Promise.all([
+      this.store.listEntriesByMapping(settings.accountId, mapping.id, { status: "active" }),
+      this.store.listDirectoryIndex
+        ? this.store.listDirectoryIndex(settings.accountId, mapping.id).catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    const activeByOpenlistPath = new Map<string, StrmEngineEntry>();
+    for (const entry of activeEntries) {
+      activeByOpenlistPath.set(normalizeOpenListPath(entry.openlistPath), entry);
+    }
+    const dirIndexMap = new Map<string, StrmEngineDirectoryIndex>();
+    for (const rec of existingDirIndexes) {
+      dirIndexMap.set(normalizeOpenListPath(rec.dirPath), rec);
+    }
+
     const startDir = normalizeOpenListPath(mapping.openlistPath);
-    const queue: Array<{ dir: string; depth: number }> = [{ dir: startDir, depth: 0 }];
+    const queue: Array<{ dir: string; depth: number; parentModified: string }> = [
+      { dir: startDir, depth: 0, parentModified: "" },
+    ];
     const maxDepth = 32;
+    const rateLimiter = new AdaptiveRateLimiter(this.minDirListIntervalMs, this.sleepFn);
+    const dirtyDirIndexes: StrmEngineDirectoryIndex[] = [];
 
     interface DiscoveredVideo {
       openlistPath: string;
@@ -1091,35 +1299,13 @@ export class StrmSyncEngine {
 
     const discoveredVideos: DiscoveredVideo[] = [];
     let listFailed = false;
+    let lastProgressEmitAt = Date.now();
+    let dirsProcessedSinceEmit = 0;
 
-    while (queue.length > 0) {
-      if (signal?.aborted) {
-        result.cleanupSkippedReason = "aborted";
-        this.emitLog("sync", "warn", `映射「${mapping.storageLabel}」校对任务已中止`);
-        return result;
-      }
-
-      const current = queue.shift()!;
-      if (visitedDirs.has(current.dir) || current.depth > maxDepth) {
-        continue;
-      }
-      visitedDirs.add(current.dir);
-
-      let items: StrmOpenListItem[];
-      try {
-        items = await this.listAllItemsInDirectory(current.dir, refresh);
-      } catch (err) {
-        listFailed = true;
-        const msg = err instanceof Error ? err.message : String(err);
-        result.listErrors.push(`${current.dir}: ${msg}`);
-        this.emitLog(
-          "sync",
-          "error",
-          `列出云端目录失败（将跳过该映射的失效清理防误删）：${current.dir} — ${msg}`,
-        );
-        break;
-      }
-
+    const processDirResult = (
+      current: { dir: string; depth: number; parentModified: string },
+      items: StrmOpenListItem[],
+    ) => {
       const videos: StrmOpenListItem[] = [];
       const subtitles: StrmOpenListItem[] = [];
 
@@ -1129,6 +1315,7 @@ export class StrmSyncEngine {
           queue.push({
             dir: joinOpenListPath(current.dir, entry.name),
             depth: current.depth + 1,
+            parentModified: (entry.modified ?? "").trim(),
           });
         } else if (isVideoFileName(entry.name)) {
           videos.push(entry);
@@ -1147,11 +1334,136 @@ export class StrmSyncEngine {
           siblingVideoCount: videos.length,
         });
       }
+
+      dirsProcessedSinceEmit += 1;
+      const nowMs = Date.now();
+      if (dirsProcessedSinceEmit >= 10 || nowMs - lastProgressEmitAt >= 1200) {
+        dirsProcessedSinceEmit = 0;
+        lastProgressEmitAt = nowMs;
+        this.emitLog(
+          "sync",
+          "info",
+          `目录扫描中（实查 ${result.remoteDirsListed} / 命中索引 ${result.indexedDirsReused}，待扫 ${queue.length}）`,
+        );
+      }
+    };
+
+    const nowMsForIndex = this.now().getTime();
+
+    while (queue.length > 0 && !listFailed) {
+      if (signal?.aborted) {
+        result.cleanupSkippedReason = "aborted";
+        this.emitLog("sync", "warn", `映射「${mapping.storageLabel}」校对任务已中止`);
+        return result;
+      }
+
+      // 先原地消化所有可直接命中本地索引的子目录（零网络开销）
+      const remoteBatch: Array<{ dir: string; depth: number; parentModified: string }> = [];
+      const batchLimit = rateLimiter.shouldDegradeConcurrency() ? 1 : this.dirListConcurrency;
+
+      while (queue.length > 0 && remoteBatch.length < batchLimit) {
+        const current = queue.shift()!;
+        if (visitedDirs.has(current.dir) || current.depth > maxDepth) {
+          continue;
+        }
+        visitedDirs.add(current.dir);
+
+        let reused: StrmEngineDirectoryIndex | null = null;
+        if (!refresh && current.depth > 0) {
+          const cached = dirIndexMap.get(current.dir);
+          if (cached) {
+            const indexedAtMs = Date.parse(cached.indexedAt);
+            const ageMs = Number.isFinite(indexedAtMs) ? nowMsForIndex - indexedAtMs : Number.POSITIVE_INFINITY;
+            const modifiedMatches =
+              current.parentModified.length > 0 &&
+              cached.dirModified === current.parentModified &&
+              ageMs >= 0 &&
+              ageMs < this.dirIndexTtlMs;
+            const shortWindowMatches =
+              current.parentModified.length === 0 &&
+              ageMs >= 0 &&
+              ageMs < this.dirIndexNoModifiedTtlMs;
+            if (modifiedMatches || shortWindowMatches) {
+              reused = cached;
+            }
+          }
+        }
+
+        if (reused) {
+          result.indexedDirsReused += 1;
+          processDirResult(current, reused.entries);
+        } else {
+          remoteBatch.push(current);
+        }
+      }
+
+      if (remoteBatch.length === 0) {
+        continue;
+      }
+
+      const settled = await Promise.all(
+        remoteBatch.map(async (current) => {
+          try {
+            const items = await this.listAllItemsInDirectory(
+              current.dir,
+              refresh,
+              rateLimiter,
+              signal,
+            );
+            return { current, items, error: null as unknown };
+          } catch (error) {
+            return { current, items: null as StrmOpenListItem[] | null, error };
+          }
+        }),
+      );
+
+      for (const outcome of settled) {
+        if (outcome.error !== null || outcome.items === null) {
+          if (signal?.aborted) {
+            result.cleanupSkippedReason = "aborted";
+            this.emitLog("sync", "warn", `映射「${mapping.storageLabel}」校对任务已中止`);
+            return result;
+          }
+          listFailed = true;
+          const msg =
+            outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+          result.listErrors.push(`${outcome.current.dir}: ${msg}`);
+          this.emitLog(
+            "sync",
+            "error",
+            `列出云端目录失败（将跳过该映射的失效清理防误删）：${outcome.current.dir} — ${msg}`,
+          );
+          break;
+        }
+        result.remoteDirsListed += 1;
+        dirtyDirIndexes.push({
+          dirPath: outcome.current.dir,
+          dirModified: outcome.current.parentModified,
+          entries: outcome.items,
+          indexedAt: this.now().toISOString(),
+        });
+        processDirResult(outcome.current, outcome.items);
+      }
+    }
+
+    // 批量持久化新刷新的目录索引（索引写失败仅告警不阻断同步主流程）
+    if (!signal?.aborted && dirtyDirIndexes.length > 0 && this.store.upsertDirectoryIndexBatch) {
+      try {
+        await this.store.upsertDirectoryIndexBatch(
+          settings.accountId,
+          mapping.id,
+          dirtyDirIndexes,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.emitLog("sync", "warn", `保存目录索引缓存失败（不影响本次同步）：${msg}`);
+      }
     }
 
     result.scannedVideos = discoveredVideos.length;
+    const touchedEntryIds: string[] = [];
 
-    // 同步发现的所有云端视频
+    // 同步发现的所有云端视频（未变文件走 Fast-Path 跳过单条查库与写盘）
     for (let i = 0; i < discoveredVideos.length; i += 1) {
       if (signal?.aborted) {
         result.cleanupSkippedReason = "aborted";
@@ -1166,6 +1478,50 @@ export class StrmSyncEngine {
           openlistPath: discovered.openlistPath,
           fileName: discovered.item.name,
         });
+      }
+
+      const existing = activeByOpenlistPath.get(normalizeOpenListPath(discovered.openlistPath));
+      if (
+        existing &&
+        existing.status === "active" &&
+        existing.mappingId === mapping.id &&
+        existing.connectedStorageId === mapping.connectedStorageId &&
+        (existing.fileSizeBytes ?? null) === (discovered.item.size ?? null) &&
+        !(!existing.tmdbId && meta?.tmdbId)
+      ) {
+        const expectedUrl = buildOpenListStrmUrl({
+          baseUrl: settings.openlistBaseUrl,
+          ...(settings.playUrlPrefix !== undefined
+            ? { playUrlPrefix: settings.playUrlPrefix }
+            : {}),
+          openlistPath: normalizeOpenListPath(discovered.openlistPath),
+          encodingMode: settings.urlEncodingMode,
+          ...(discovered.item.sign !== undefined ? { sign: discovered.item.sign } : {}),
+        });
+        if (existing.strmHash && existing.strmHash === hashStrmContent(expectedUrl)) {
+          let localAbsPath: string | null = null;
+          try {
+            localAbsPath = resolveSafeStrmPath(this.strmRoot, existing.localStrmPath);
+            await fs.access(localAbsPath);
+          } catch {
+            localAbsPath = null;
+          }
+          if (localAbsPath) {
+            const subsOk = await this.areMatchingSubtitlesPresent({
+              mapping,
+              videoFileName: discovered.item.name,
+              localVideoDirAbs: path.dirname(localAbsPath),
+              siblingSubtitles: discovered.siblingSubtitles,
+              siblingVideoCount: discovered.siblingVideoCount,
+            });
+            if (subsOk) {
+              result.unchangedCount += 1;
+              result.fastSkippedVideos += 1;
+              touchedEntryIds.push(existing.id);
+              continue;
+            }
+          }
+        }
       }
 
       const syncRes = await this.syncMediaItem(
@@ -1206,6 +1562,12 @@ export class StrmSyncEngine {
       });
     }
 
+    if (touchedEntryIds.length > 0 && this.store.touchEntriesLastSeen) {
+      await this.store
+        .touchEntriesLastSeen(settings.accountId, touchedEntryIds, this.now().toISOString())
+        .catch(() => {});
+    }
+
     // 若任何目录列表请求失败，立即跳过清理阶段！
     if (listFailed) {
       result.cleanupSkippedReason = "list_failed";
@@ -1213,10 +1575,7 @@ export class StrmSyncEngine {
       return result;
     }
 
-    // 对比账本中该映射的 active 记录，找出云端已消失的文件
-    const activeEntries = await this.store.listEntriesByMapping(settings.accountId, mapping.id, {
-      status: "active",
-    });
+    // 直接复用预加载的 activeEntries 找出云端已消失的文件
     const missingEntries = activeEntries.filter(
       (entry) => !seenOpenListPaths.has(normalizeOpenListPath(entry.openlistPath)),
     );

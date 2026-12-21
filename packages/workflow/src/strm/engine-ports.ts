@@ -216,6 +216,13 @@ export interface StrmOpenListListResult {
   total?: number;
 }
 
+export interface StrmEngineDirectoryIndex {
+  dirPath: string;
+  dirModified: string;
+  entries: StrmOpenListItem[];
+  indexedAt: string;
+}
+
 export interface StrmOpenListPort {
   listDirectory(
     remotePath: string,
@@ -254,6 +261,20 @@ export interface StrmStorePort {
     accountId: string,
     entryIds: readonly string[],
     status: StrmEntryStatus,
+  ): Promise<void>;
+  touchEntriesLastSeen?(
+    accountId: string,
+    entryIds: readonly string[],
+    lastSeenAt: string,
+  ): Promise<void>;
+  listDirectoryIndex?(
+    accountId: string,
+    mappingId: string,
+  ): Promise<StrmEngineDirectoryIndex[]>;
+  upsertDirectoryIndexBatch?(
+    accountId: string,
+    mappingId: string,
+    records: readonly StrmEngineDirectoryIndex[],
   ): Promise<void>;
   updateEntryCloudUploadStatus?(
     accountId: string,
