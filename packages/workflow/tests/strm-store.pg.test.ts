@@ -24,8 +24,8 @@ const policyPath = fileURLToPath(
   new URL("../../../scripts/fork-migration-policy.json", import.meta.url),
 );
 
-describe.skipIf(!adminUrl)("STRM 6 张表建表、并发安全与完整 CRUD（PostgreSQL）", () => {
-  it("支持并发 ensureSchema、6 表完整 CRUD、账号隔离、事务回滚、同源密钥与迁移策略列对账", async () => {
+describe.skipIf(!adminUrl)("STRM 7 张表建表、并发安全与完整 CRUD（PostgreSQL）", () => {
+  it("支持并发 ensureSchema、7 表完整 CRUD、账号隔离、事务回滚、同源密钥与迁移策略列对账", async () => {
     const dbName = `strm_store_${randomUUID().replaceAll("-", "")}`;
     const adminPool = new Pool({ connectionString: adminUrl });
     adminPool.on("error", () => {});
@@ -45,7 +45,7 @@ describe.skipIf(!adminUrl)("STRM 6 张表建表、并发安全与完整 CRUD（P
       const storeB = new PostgresStrmStore(pool);
       await Promise.all([storeA.ensureSchema(), storeB.ensureSchema(), storeA.ensureSchema()]);
 
-      // 核对 fork-migration-policy.json 中 6 张 strm 表列定义与真实 PostgreSQL 列完全一致
+      // 核对 fork-migration-policy.json 中 7 张 strm 表列定义与真实 PostgreSQL 列完全一致
       const policy = JSON.parse(readFileSync(policyPath, "utf8")) as {
         fingerprintTables: Array<{
           id: string;
@@ -59,6 +59,7 @@ describe.skipIf(!adminUrl)("STRM 6 张表建表、并发安全与完整 CRUD（P
       expect(strmPolicies.map((t) => t.table).sort()).toEqual([
         "strm_conflicts",
         "strm_delete_events",
+        "strm_directory_index",
         "strm_directory_mappings",
         "strm_entries",
         "strm_scrape_records",
@@ -316,10 +317,39 @@ describe.skipIf(!adminUrl)("STRM 6 张表建表、并发安全与完整 CRUD（P
       ).rejects.toThrow("模拟事务回滚");
       expect((await storeA.getEntry("acct_alpha", "ent_1"))?.status).toBe("active");
 
+      // 8. 批量续期 last_seen_at 与目录索引 CRUD + 删映射级联清理验证
+      expect(
+        await storeA.touchEntriesLastSeen("acct_alpha", ["ent_1"], "2026-12-20T12:30:00.000Z"),
+      ).toBe(1);
+      expect((await storeA.getEntry("acct_alpha", "ent_1"))?.lastSeenAt).toBe(
+        "2026-12-20T12:30:00.000Z",
+      );
+
+      await storeA.upsertDirectoryIndexBatch("acct_alpha", "map_1", [
+        {
+          dirPath: "/115/媒体库/电影/沙丘 (2021)",
+          dirModified: "2026-12-20T12:00:00.000Z",
+          entries: [
+            {
+              name: "沙丘.mkv",
+              isDir: false,
+              size: 24_000_000_000,
+              modified: "2026-12-20T12:00:00.000Z",
+              sign: "sig_1",
+            },
+          ],
+          indexedAt: "2026-12-20T12:30:00.000Z",
+        },
+      ]);
+      const cachedDirs = await storeA.listDirectoryIndex("acct_alpha", "map_1");
+      expect(cachedDirs).toHaveLength(1);
+      expect(cachedDirs[0]?.entries[0]?.name).toBe("沙丘.mkv");
+
       // 清理验证
       expect(await storeA.deleteEntry("acct_alpha", "ent_1")).toBe(true);
       expect(await storeA.deleteScrapeRecord("acct_alpha", "movie", 438631)).toBe(true);
       expect(await storeA.deleteMapping("acct_alpha", "map_1")).toBe(true);
+      expect(await storeA.listDirectoryIndex("acct_alpha", "map_1")).toHaveLength(0);
     } finally {
       if (pool) {
         await pool.end().catch(() => {});
