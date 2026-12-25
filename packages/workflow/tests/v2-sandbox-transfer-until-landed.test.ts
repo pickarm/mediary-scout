@@ -4,6 +4,7 @@ import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import { Storage115Simulator } from "../src/acquisition-v2/storage-115-simulator.js";
 import { RealStorageV2 } from "../src/acquisition-v2/real-storage-adapter.js";
 import { CandidateRegistry } from "../src/acquisition-v2/candidate-registry.js";
+import { DEFAULT_TRANSFER_FILE_FILTER_CONFIG } from "../src/transfer-filter-config.js";
 import type { StorageExecutor, UnparsedVideoFile } from "../src/ports.js";
 import type { PackageTreeFile, ResourceCandidate, TransferAttempt, VerifiedFile } from "../src/domain.js";
 
@@ -40,6 +41,7 @@ async function movieSetup(options: {
     stagingDirectoryId: movieDir,
     targetMovieDirectoryId: movieDir,
     need: ["MOVIE"],
+    transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
   });
   return { sandbox, storage, movieDir };
 }
@@ -295,6 +297,7 @@ async function realAdapterMultiSetup(
     stagingDirectoryId: "movie_dir",
     targetMovieDirectoryId: "movie_dir",
     need: ["MOVIE"],
+    transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
   });
   await sandbox.searchResources("film");
   return { sandbox, executor };

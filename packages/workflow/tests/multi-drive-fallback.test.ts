@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_TRANSFER_FILE_FILTER_CONFIG,
   MULTI_DRIVE_MOVIE_HANDLE,
   MULTI_DRIVE_STAGING_HANDLE,
   MultiDriveStorageV2,
@@ -153,6 +154,7 @@ describe("多盘 1→N 全局试错、验货回退与跨盘补齐", () => {
       stagingDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
       targetMovieDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
       need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
     });
     await sandbox.searchResources("奥本海默");
 
@@ -270,6 +272,7 @@ describe("多盘 1→N 全局试错、验货回退与跨盘补齐", () => {
       stagingDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
       targetMovieDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
       need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
     });
     await sandbox.searchResources("沙丘");
 
@@ -710,6 +713,7 @@ describe("多盘 1→N 全局试错、验货回退与跨盘补齐", () => {
       stagingDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
       targetMovieDirectoryId: MULTI_DRIVE_MOVIE_HANDLE,
       need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
     });
     const snapId = (await sandbox.searchResources("movie")).snapshot!.id;
 

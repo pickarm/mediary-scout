@@ -1,8 +1,9 @@
+import { readCommunityCandidatePayload } from "../community/types.js";
 import type { ResourceSnapshot } from "../domain.js";
-import type { ResourceProvider } from "../ports.js";
+import type { ResourceProvider, SearchMediaContext } from "../ports.js";
 import { resourceFingerprintMatches } from "../user-requests.js";
 import type { CandidateRegistry } from "./candidate-registry.js";
-import { deadLinkKey, type DeadLinkStore } from "./dead-links.js";
+import { communityDeadLinkKey, deadLinkKey, type DeadLinkStore } from "./dead-links.js";
 import { brandOfUrl, candidateDriveLabel, resourceLinkKey } from "./resource-link.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "./fake-provider.js";
 
@@ -39,6 +40,8 @@ export interface RealResourceProviderV2Options {
   };
   /** resourceLinkKey → the note for that link. Absent = no history this run. */
   linkHistory?: ReadonlyMap<string, string>;
+  /** 可选作品检索上下文，随 search(keyword) 透传至底层资源源。 */
+  mediaContext?: SearchMediaContext;
 }
 
 export class RealResourceProviderV2 implements ResourceProviderV2 {
@@ -48,6 +51,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   private readonly deadLinkStore: DeadLinkStore | undefined;
   private readonly rejectedResources: RealResourceProviderV2Options["rejectedResources"];
   private readonly linkHistory: ReadonlyMap<string, string> | undefined;
+  private readonly mediaContext: SearchMediaContext | undefined;
   private readonly observedSnapshots = new Map<string, ResourceSnapshot>();
   /** real snapshot id → `sN`. Content-addressed providers repeat a snapshot id
    *  across keywords; the same snapshot keeps the same alias. */
@@ -60,6 +64,7 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     this.deadLinkStore = options.deadLinkStore;
     this.rejectedResources = options.rejectedResources;
     this.linkHistory = options.linkHistory;
+    this.mediaContext = options.mediaContext;
   }
 
   /** The domain snapshots observed this run (deduped by id — content-addressed
@@ -69,7 +74,11 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
   }
 
   async search(keyword: string): Promise<ResourceSnapshotV2> {
-    const snapshot = await this.provider.search({ keyword, workflowRunId: this.workflowRunId });
+    const snapshot = await this.provider.search({
+      keyword,
+      workflowRunId: this.workflowRunId,
+      ...(this.mediaContext ? { mediaContext: this.mediaContext } : {}),
+    });
     // A dead-link read error fails the search. Filtering nothing instead would show
     // every link already proven dead — and let the agent transfer it again. Only the
     // rejected list below fails open (best effort by design).
@@ -81,7 +90,11 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     const kept = snapshot.candidates.filter((candidate) => {
       const url = String(candidate.providerPayload?.["url"] ?? "");
       const identity = deadLinkKey(url);
-      if (identity && deadKeys.has(identity.key)) {
+      const communityIdentity = communityDeadLinkKey(candidate.providerPayload);
+      if (
+        (identity && deadKeys.has(identity.key)) ||
+        (communityIdentity && deadKeys.has(communityIdentity.key))
+      ) {
         deadDropped++;
         return false;
       }
@@ -131,7 +144,13 @@ export class RealResourceProviderV2 implements ResourceProviderV2 {
     // byte-identical to the legacy representation.
     const resolvedBrands = kept.map((candidate) => {
       const rawUrl = candidate.providerPayload?.["url"];
-      return (typeof rawUrl === "string" ? brandOfUrl(rawUrl) : null) ?? (candidate.type !== "manual" ? candidate.type : null);
+      const fromUrl = typeof rawUrl === "string" && rawUrl.trim() !== "" ? brandOfUrl(rawUrl) : null;
+      if (fromUrl) return fromUrl;
+      const community = readCommunityCandidatePayload(candidate.providerPayload);
+      if (community?.driveBrandHint && community.driveBrandHint !== "manual") {
+        return community.driveBrandHint;
+      }
+      return candidate.type !== "manual" ? candidate.type : null;
     });
     const distinctBrandCount = new Set(resolvedBrands.filter((b): b is NonNullable<typeof b> => b !== null)).size;
     const includeDriveTags = distinctBrandCount > 1;

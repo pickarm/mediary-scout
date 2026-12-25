@@ -67,6 +67,33 @@ describe("resolveRequestOrigin", () => {
     );
     expect(origin).toBe("http://nas.local:3300");
   });
+
+  it("falls back to host header when x-forwarded-host is empty or blank", () => {
+    expect(
+      resolveRequestOrigin(
+        headers({ "x-forwarded-host": "", host: "nas.local:3300" }),
+      ),
+    ).toBe("http://nas.local:3300");
+    expect(
+      resolveRequestOrigin(
+        headers({ "x-forwarded-host": "   , proxy.internal", host: "nas.local:3300" }),
+      ),
+    ).toBe("http://nas.local:3300");
+  });
+
+  it("supports bracketed IPv6 literals and validates their ports", () => {
+    expect(resolveRequestOrigin(headers({ host: "[::1]" }))).toBe("http://[::1]");
+    expect(resolveRequestOrigin(headers({ host: "[::1]:3300" }))).toBe("http://[::1]:3300");
+    expect(
+      resolveRequestOrigin(
+        headers({ "x-forwarded-proto": "https", "x-forwarded-host": "[2001:db8::1]:8443" }),
+      ),
+    ).toBe("https://[2001:db8::1]:8443");
+
+    for (const badHost of ["[::1]:0", "[::1]:65536", "[::1]:99999", "[:::1]", "[bad]", "[]", "[1234]"]) {
+      expect(resolveRequestOrigin(headers({ host: badHost }))).toBe(DEFAULT_LOCAL_ORIGIN);
+    }
+  });
 });
 
 describe("resolveRequestOriginOrNull", () => {
@@ -75,9 +102,17 @@ describe("resolveRequestOriginOrNull", () => {
     expect(resolveRequestOriginOrNull(h)).toBe("https://a.example.com");
   });
 
+  it("falls back to host when x-forwarded-host is empty and supports IPv6", () => {
+    expect(
+      resolveRequestOriginOrNull(new Headers({ "x-forwarded-host": "", host: "[::1]:3300" })),
+    ).toBe("http://[::1]:3300");
+  });
+
   it("returns null instead of a made-up default when the host is unusable", () => {
     expect(resolveRequestOriginOrNull(new Headers({ host: "not a host" }))).toBeNull();
     expect(resolveRequestOriginOrNull(new Headers({ host: "a.example.com:0" }))).toBeNull();
+    expect(resolveRequestOriginOrNull(new Headers({ host: "[::1]:0" }))).toBeNull();
+    expect(resolveRequestOriginOrNull(new Headers({ host: "[bad]" }))).toBeNull();
     expect(resolveRequestOriginOrNull(new Headers())).toBeNull();
   });
 });

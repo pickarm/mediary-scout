@@ -112,6 +112,7 @@ import {
   type StrmStore,
   type StrmUrlEncodingMode,
 } from "@media-track/workflow/strm";
+import type { Pan115LifeStrmContext } from "@media-track/workflow/pan115-life";
 import { isDemoMode } from "./demo-mode";
 import { LibraryApiError } from "./library-api";
 import { resolveDefaultLibraryDirectories } from "./library-default-directories";
@@ -5858,6 +5859,105 @@ export function strmApiErrorResponse(error: unknown): Response {
     redactSensitiveString(error instanceof Error ? (error.stack ?? error.message) : String(error), 1500),
   );
   return Response.json({ ok: false, error: "STRM 服务请求暂时无法完成，请稍后重试。" }, { status: 500 });
+}
+
+/**
+ * 导出供 115 生活事件增量同步复用的 STRM 内部清理防误判钩子。
+ */
+export function createSharedStrmCleanupHooks(accountId: string): {
+  onInternalCleanupStart: (localStrmRelPath: string) => void;
+  onInternalCleanupEnd: (localStrmRelPath: string) => void;
+} {
+  return {
+    onInternalCleanupStart: (localStrmRelPath) => beginSharedInternalCleanup(accountId, localStrmRelPath),
+    onInternalCleanupEnd: (localStrmRelPath) => endSharedInternalCleanup(accountId, localStrmRelPath),
+  };
+}
+
+/**
+ * 为指定账号组装 115 生活事件增量同步所需的 STRM 上下文。
+ * 未启用 STRM、缺少 OpenList 地址、无启用映射或处于演练/演示模式时返回 null。
+ */
+export async function createAccountStrmSyncContext(
+  accountId: string,
+  options?: {
+    pool?: Pool;
+    store?: StrmStore;
+    connectedStorageId?: string;
+    strmRoot?: string;
+  },
+): Promise<Pan115LifeStrmContext | null> {
+  if (isRehearsalMode() || isDemoMode()) {
+    return null;
+  }
+
+  const pool = options?.pool ?? getLibraryPool();
+  const store = options?.store ?? getStrmStore(pool);
+  const settings = await store.findSettings(accountId);
+  if (!settings || !settings.enabled || !settings.openlistBaseUrl.trim()) {
+    return null;
+  }
+
+  const mappings = await store.listMappings(accountId, {
+    enabledOnly: true,
+    ...(options?.connectedStorageId ? { connectedStorageId: options.connectedStorageId } : {}),
+  });
+  if (mappings.length === 0) {
+    return null;
+  }
+
+  const logger = createStrmLogger(accountId);
+  let openlistClient: OpenListClient;
+  try {
+    openlistClient = await buildAccountOpenListClient(accountId, store);
+  } catch (error) {
+    logger.log({
+      stage: "strm",
+      level: "warn",
+      message: `初始化 OpenList 客户端失败，本次跳过 STRM 增量同步：${redactSensitiveString(error instanceof Error ? error.message : String(error), 180)}`,
+    });
+    return null;
+  }
+
+  const strmRoot = options?.strmRoot ?? (await resolveConfiguredStrmRoot());
+  const storePort = createPostgresStrmStorePortAdapter(store, accountId, {
+    queryExecutor: pool,
+  });
+  const openlistPort = createStrmOpenListPortAdapter(openlistClient);
+  const masterSecret = await store.resolveMasterSecret();
+  const uploadQueue = getOrCreateUploadQueue(accountId, strmRoot, openlistClient, storePort, logger);
+  const scraperPort = await createAccountStrmScraperPort({
+    accountId,
+    strmRoot,
+    settings,
+    masterSecret,
+    store,
+    uploadQueue,
+    logger,
+    trustVerifiedRename: true,
+  });
+  const cleanupHooks = createSharedStrmCleanupHooks(accountId);
+
+  return {
+    strmRoot,
+    settings: toStrmEngineSettings(settings),
+    mappings: mappings.map(toStrmEngineMapping),
+    store,
+    storePort,
+    openlistPort,
+    scraperPort,
+    onInternalCleanupStart: cleanupHooks.onInternalCleanupStart,
+    onInternalCleanupEnd: cleanupHooks.onInternalCleanupEnd,
+    onFuseTrippedAlert: async (reason: string) => {
+      await emitStrmAlertNotification({
+        accountId,
+        dedupeKey: `pan115_life_fuse:${reason}`,
+        kind: "strm_delete_fuse_tripped",
+        title: "115 生活事件增量删片触发防误删熔断",
+        body: reason,
+      });
+    },
+  };
 }
 
 export { redactOpenListSecrets };

@@ -826,11 +826,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     ttlMs?: number;
     now?: string;
   }): Promise<void> {
-    // Idempotent: keep the first record (when it was first proven dead).
-    if (this.deadLinks.has(input.key)) {
-      return;
-    }
     const recordedAt = input.now ?? new Date().toISOString();
+    const existing = this.deadLinks.get(input.key);
+    if (existing) {
+      const isExpiredSoft =
+        !existing.permanent &&
+        existing.expiresAt !== null &&
+        existing.expiresAt <= recordedAt;
+      if (!isExpiredSoft) {
+        return;
+      }
+    }
     this.deadLinks.set(input.key, {
       key: input.key,
       kind: input.kind,

@@ -18,11 +18,17 @@ import { buildMovieReport, buildReplacementReport, emptyRunOutcome, formatReport
 import { classifyTransferBlock } from "./acquisition-v2/transfer-block.js";
 import { classifySearchSourceFault } from "./acquisition-v2/search-source-fault.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
+import type { CommunityUnlockStore } from "./community/unlock-cache-store.js";
+import type {
+  CandidateCommunityResolver,
+  CommunityUnlockRuntimeDeps,
+} from "./acquisition-v2/candidate-resolver.js";
 import type { DeadLinkStore } from "./acquisition-v2/dead-links.js";
 import { readLandedSize, type LandedSize } from "./acquisition-v2/landed-size.js";
 import type { AgentToolEvent } from "./acquisition-v2/activity.js";
 import { runAcquisitionV2, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./acquisition-v2/orchestrator.js";
 import type { JevJudge } from "./jev-judge.js";
+import type { TransferFileFilterConfig } from "./transfer-filter-config.js";
 import { getQualityGuidance, getSearchRecipe } from "./acquisition-v2/search-profile.js";
 import { cleanSelectionPreferenceForPrompt, appliedSelectionPreference } from "./selection-preference.js";
 import { ensureMediaLibraryDirectory } from "./media-library-folder.js";
@@ -59,6 +65,14 @@ export interface RunMovieAcquisitionV2Request {
   /** Optional Jev candidate prefilter (see orchestrator.jevJudge). */
   jevJudge?: JevJudge;
   deadLinkStore?: DeadLinkStore;
+  /** 所属账号 ID，用于社区解锁缓存隔离与死链失效 */
+  accountId?: string;
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   /** Agent memory (see orchestrator.memory). */
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   /** A replace_request run (see orchestrator.userRequest; requestedEpisodes ["MOVIE"]). */
@@ -76,6 +90,8 @@ export interface RunMovieAcquisitionV2Request {
   titleResearch?: RunAcquisitionV2Request["titleResearch"];
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** 转存文件体积上下限与排除词硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
   onProgress?: (event: AgentToolEvent) => void;
   now?: () => string;
 }
@@ -112,19 +128,24 @@ export async function runMovieAcquisitionV2(
   const cleanSelectionPref = cleanSelectionPreferenceForPrompt(request.selectionPreference);
   const movieQualityGuidance = getQualityGuidance("movie", request.qualityPreference);
 
+  // 构造传给编排器的电影目标上下文，补全媒体类型与原名。
+  const targetPayload = {
+    kind: "movie" as const,
+    title: request.title.title,
+    aliases: request.title.aliases,
+    year: request.title.year ?? 0,
+    qualityPreference: "4K",
+    tmdbId: request.title.tmdbId,
+    mediaType: request.title.type,
+    ...(request.title.originalTitle ? { originalTitle: request.title.originalTitle } : {}),
+  };
+
   const v2 = await runAcquisitionV2({
     provider: request.resourceProvider,
     executor: request.storage,
     model: request.model,
     workflowRunId: request.workflowRunId,
-    target: {
-      kind: "movie",
-      title: request.title.title,
-      aliases: request.title.aliases,
-      year: request.title.year ?? 0,
-      qualityPreference: "4K",
-      tmdbId: request.title.tmdbId,
-    },
+    target: targetPayload,
     stagingDirectoryId: movieDirectoryId,
     targetMovieDirectoryId: movieDirectoryId,
     searchHints: getSearchRecipe("movie"), // movie search is origin-independent
@@ -140,6 +161,10 @@ export async function runMovieAcquisitionV2(
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+    ...(request.accountId === undefined ? {} : { accountId: request.accountId }),
+    ...(request.communityResolver === undefined ? {} : { communityResolver: request.communityResolver }),
+    ...(request.communityUnlock === undefined ? {} : { communityUnlock: request.communityUnlock }),
+    ...(request.communityUnlockStore === undefined ? {} : { communityUnlockStore: request.communityUnlockStore }),
     ...(request.memory ? { memory: request.memory } : {}),
     ...(request.userRequest ? { userRequest: request.userRequest } : {}),
     ...(request.protectExisting ? { protectExisting: request.protectExisting } : {}),
@@ -147,6 +172,7 @@ export async function runMovieAcquisitionV2(
     ...(request.linkHistory ? { linkHistory: request.linkHistory } : {}),
     ...(request.titleResearch === undefined ? {} : { titleResearch: request.titleResearch }),
     ...(request.drives === undefined ? {} : { drives: request.drives }),
+    ...(request.transferFileFilter === undefined ? {} : { transferFileFilter: request.transferFileFilter }),
     ...(request.onProgress ? { onProgress: request.onProgress } : {}),
   });
 

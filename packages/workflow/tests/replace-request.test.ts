@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
+import { InMemoryCommunityUnlockStore } from "../src/community/unlock-cache-store.js";
+import type { CommunityUnlocker } from "../src/acquisition-v2/candidate-resolver.js";
 import {
   createEpisodeStates,
   deadLinkKey,
@@ -438,6 +440,167 @@ describe("runQueuedReplaceRequest — web tools survive the replace path", () =>
     // The prompt only renders the season/alternate-title block when the config
     // actually arrived at the agent.
     expect(system).toMatch(/OFFICIALLY-UNSEGMENTED|ALTERNATE TITLES/);
+  });
+
+  it("forwards communityUnlock to replace_request so deferred community candidates unlock and transfer", async () => {
+    const { repository, title, season } = await trackedShow();
+    const baseStorage = new FakeStorageExecutor({
+      transferOutcomes: {
+        cand_community_unlock: {
+          status: "succeeded",
+          providerMessage: "ok",
+          files: [
+            {
+              id: "new01",
+              storageDirectoryId: "staging",
+              name: "[NewGroup] Show 01.mkv",
+              sizeBytes: 2_000_000_000,
+              episodeCode: "S01E01",
+              providerFileId: "new01",
+            },
+          ],
+        },
+      },
+    });
+    await seedV2Season(baseStorage, title, season, ["S01E01", "S01E02"]);
+
+    const transferredUrls: Array<string | undefined> = [];
+    const origTransfer = baseStorage.transfer.bind(baseStorage);
+    baseStorage.transfer = async (req) => {
+      transferredUrls.push(
+        typeof req.candidate.providerPayload?.["url"] === "string"
+          ? req.candidate.providerPayload["url"]
+          : undefined,
+      );
+      return origTransfer(req);
+    };
+
+    const communityProvider: ResourceProvider = {
+      search: async ({ keyword }) => {
+        const snapshotId = `snap_${keyword}`;
+        return {
+          id: snapshotId,
+          provider: "hdhive",
+          keyword,
+          candidates: [
+            {
+              id: "cand_community_unlock",
+              snapshotId,
+              index: 0,
+              title: NEW_TITLE,
+              type: "manual",
+              source: "hdhive",
+              providerPayload: {
+                communitySource: "hdhive",
+                communitySlug: "slug_replace_unlock",
+                unlockRef: "ref_replace_unlock",
+                requiresUnlock: true,
+                unlockCost: 3,
+                driveBrandHint: "115",
+                url: "",
+              },
+            },
+          ],
+          createdAt: NOW,
+        };
+      },
+    };
+
+    const unlockStore = new InMemoryCommunityUnlockStore();
+    const unlockSpy = vi.fn<CommunityUnlocker["unlock"]>(async () => ({
+      ok: true,
+      url: "https://115.com/s/swunlocked99",
+      driveBrand: "115",
+    }));
+
+    await repository.createUserMessage({
+      ...WORK,
+      body: "第 1 集换源",
+      episodeTags: ["S01E01"],
+      now: NOW,
+    });
+    await queueReplaceRequest({
+      repository,
+      work: WORK,
+      now: fixedNow,
+      createWorkflowRunId: () => "run_rr_community_unlock",
+    });
+
+    let i = 0;
+    const model = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        i += 1;
+        if (i === 1) {
+          return tool(
+            "rejectCurrentSource",
+            { rejections: [{ episode: "S01E01", fileIds: ["present_S01E01"] }], reason: "发蓝" },
+            i,
+          );
+        }
+        if (i === 2) return tool("searchResources", { keyword: "Show 01" }, i);
+        if (i === 3) {
+          const search = lastToolOutput(options.prompt, "searchResources");
+          const alias = (search.snapshot.candidates as Array<{ id: string }>)[0]!.id;
+          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: alias }, i);
+        }
+        if (i === 4) return tool("moveToSeason", { moves: [{ season: 1, fileIds: ["new01"] }] }, i);
+        if (i === 5) return tool("markObtained", { codes: ["S01E01"] }, i);
+        if (i === 6) {
+          const search = lastToolOutput(options.prompt, "searchResources");
+          const alias = (search.snapshot.candidates as Array<{ id: string }>)[0]!.id;
+          return tool(
+            "reportReplacement",
+            {
+              results: [
+                { episode: "S01E01", outcome: "replaced", candidateId: alias, fileIds: ["new01"], note: "已换" },
+              ],
+            },
+            i,
+          );
+        }
+        if (i === 7) return tool("finish", {}, i);
+        return text("done");
+      },
+    });
+
+    const result = await runQueuedReplaceRequest({
+      ...baseRun(repository, baseStorage, model),
+      resourceProvider: communityProvider,
+      resolveAccountContext: async () => ({
+        resourceProvider: communityProvider,
+        storage: baseStorage,
+        model,
+        agentMemory: false,
+        communityUnlock: {
+          unlockStore,
+          unlocker: { unlock: unlockSpy },
+          budget: { autoUnlockEnabled: true, maxCostPerItem: 10, maxCostPerTitle: 20 },
+        },
+        communityUnlockStore: unlockStore,
+      }),
+    });
+
+    expect(result).toMatchObject({
+      status: "ran",
+      workflowRunId: "run_rr_community_unlock",
+      workflowStatus: "succeeded",
+    });
+    expect(unlockSpy).toHaveBeenCalledTimes(1);
+    expect(unlockSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: "hdhive",
+        slug: "slug_replace_unlock",
+        unlockRef: "ref_replace_unlock",
+      }),
+    );
+    expect(transferredUrls).toEqual(["https://115.com/s/swunlocked99"]);
+    const [done] = await repository.listUserMessages(WORK);
+    expect(done?.reply?.results).toEqual([
+      expect.objectContaining({ episode: "S01E01", outcome: "replaced", label: NEW_TITLE }),
+    ]);
+    const cached = await unlockStore.getRecord("acct_1", "hdhive", "slug_replace_unlock");
+    expect(cached?.status).toBe("unlocked");
+    expect(cached?.unlockedUrl).toBe("https://115.com/s/swunlocked99");
   });
 });
 

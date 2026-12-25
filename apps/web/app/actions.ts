@@ -1,6 +1,8 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import type { TransferFileFilterConfig } from "@media-track/workflow/transfer-filter";
+import type { CommunityUnlockBudgetConfig } from "@media-track/workflow/community-config";
 import { queueCandidateSeries, queueCandidateTracking, reserveCandidate } from "../lib/workflow-runtime";
 import { assertNotDemo } from "../lib/demo-mode";
 
@@ -1589,4 +1591,729 @@ export async function testMediaServerRefreshAction(
     return { success: false, message: `测试失败：${String(error)}` };
   }
 }
+
+function validateOptionalHttpUrl(raw: string, label: string): { ok: true; value: string } | { ok: false; message: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: "" };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { ok: false, message: `${label} 必须以 http:// 或 https:// 开头。` };
+    }
+    return { ok: true, value: trimmed.replace(/\/+$/, "") };
+  } catch {
+    return { ok: false, message: `${label} 格式无效，请填写完整的 http(s):// 地址。` };
+  }
+}
+
+/** 保存 Nullbr 凭证与服务地址（已设凭证留空时可仅改地址；未设任何凭证时提示填写）。 */
+export async function saveNullbrConfigAction(input: {
+  appId: string;
+  apiKey: string;
+  baseUrl: string;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getAccountScopedSettings,
+      getNullbrConfig,
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      NULLBR_APP_ID_SETTING_KEY,
+      NULLBR_API_KEY_SETTING_KEY,
+      NULLBR_BASE_URL_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+
+    const typedAppId = input.appId.trim();
+    const typedApiKey = input.apiKey.trim();
+    if (typedAppId.includes("***") || typedApiKey.includes("***")) {
+      return { success: false, message: "请勿提交脱敏占位符（***），留空即可保留原凭证。" };
+    }
+
+    const urlCheck = validateOptionalHttpUrl(input.baseUrl, "Nullbr 服务地址");
+    if (!urlCheck.ok) {
+      return { success: false, message: urlCheck.message };
+    }
+
+    const existing = await getNullbrConfig(getAccountScopedSettings(accountId, repository));
+    const effectiveAppId = typedAppId || existing.appId || "";
+    const effectiveApiKey = typedApiKey || existing.apiKey || "";
+    if (!effectiveAppId || !effectiveApiKey) {
+      return { success: false, message: "请同时填写 Nullbr 的 App ID 与 API Key。" };
+    }
+
+    if (typedAppId) {
+      await repository.setAccountSetting(accountId, NULLBR_APP_ID_SETTING_KEY, typedAppId);
+    }
+    if (typedApiKey) {
+      await repository.setAccountSetting(accountId, NULLBR_API_KEY_SETTING_KEY, typedApiKey);
+    }
+    await repository.setAccountSetting(accountId, NULLBR_BASE_URL_SETTING_KEY, urlCheck.value);
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** 清除当前账号保存的 Nullbr 配置。 */
+export async function clearNullbrConfigAction(): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      NULLBR_APP_ID_SETTING_KEY,
+      NULLBR_API_KEY_SETTING_KEY,
+      NULLBR_BASE_URL_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    await repository.setAccountSetting(accountId, NULLBR_APP_ID_SETTING_KEY, "");
+    await repository.setAccountSetting(accountId, NULLBR_API_KEY_SETTING_KEY, "");
+    await repository.setAccountSetting(accountId, NULLBR_BASE_URL_SETTING_KEY, "");
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `清除失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** 保存小雅离线索引库实例级全局配置（仅站主或单用户可操作）。 */
+export async function saveXiaoyaConfigAction(input: {
+  enabled: boolean;
+  baseUrl: string;
+  syncIntervalHours: number;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    await requireAuthenticatedAccountId();
+    const { saveXiaoyaConfig } = await import("../lib/xiaoya-runtime");
+    const result = await saveXiaoyaConfig(input);
+    if (!result.ok) {
+      return { success: false, message: result.message };
+    }
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** 手动立即触发一次小雅离线索引同步（仅站主或单用户可操作；演练模式禁用）。 */
+export async function triggerXiaoyaSyncAction(): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { requireAuthenticatedAccountId } = await import("../lib/workflow-runtime");
+    await requireAuthenticatedAccountId();
+    const { syncXiaoyaNow } = await import("../lib/xiaoya-runtime");
+    const outcome = await syncXiaoyaNow({ requireOwner: true });
+    revalidatePath("/settings");
+    return outcome.ok
+      ? { success: true, message: outcome.message }
+      : { success: false, message: outcome.message };
+  } catch (error) {
+    return { success: false, message: `同步失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** 保存在线文档资源源清单（逐条通过 SSRF 白名单域名校验）。 */
+export async function saveOnlineDocsConfigAction(input: {
+  sources: Array<{
+    id: string;
+    label: string;
+    providerType: "qq_doc" | "kdocs";
+    url: string;
+    enabled: boolean;
+    driveProviders: Array<"pan115" | "quark" | "uc" | "guangya" | "tianyi" | "pan123">;
+  }>;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { validateOnlineDocUrl } = await import("@media-track/workflow");
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      ONLINE_DOCS_SOURCES_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+
+    if (!Array.isArray(input?.sources)) {
+      return { success: false, message: "在线文档配置格式无效。" };
+    }
+
+    const validProviders = new Set(["pan115", "quark", "uc", "guangya", "tianyi", "pan123"]);
+    const sanitized = [];
+    for (let i = 0; i < input.sources.length; i += 1) {
+      const item = input.sources[i];
+      if (!item || typeof item !== "object") {
+        return { success: false, message: `第 ${i + 1} 条在线文档配置格式无效。` };
+      }
+      if (item.providerType !== "qq_doc" && item.providerType !== "kdocs") {
+        return { success: false, message: `第 ${i + 1} 条在线文档类型不受支持。` };
+      }
+      const checked = validateOnlineDocUrl(item.url, item.providerType);
+      if (!checked.ok || !checked.normalizedUrl) {
+        return {
+          success: false,
+          message: `第 ${i + 1} 条在线文档链接无效：${checked.reason ?? "仅支持腾讯文档或金山文档 HTTPS 公开链接"}`,
+        };
+      }
+      const driveProviders = Array.isArray(item.driveProviders)
+        ? [...new Set(item.driveProviders.filter((p) => validProviders.has(p)))]
+        : [];
+      sanitized.push({
+        id: item.id?.trim() || `doc_${i + 1}`,
+        label: item.label?.trim() || checked.normalizedUrl,
+        providerType: item.providerType,
+        url: checked.normalizedUrl,
+        enabled: Boolean(item.enabled),
+        driveProviders,
+      });
+    }
+
+    await getWorkflowRepository().setAccountSetting(
+      accountId,
+      ONLINE_DOCS_SOURCES_SETTING_KEY,
+      JSON.stringify(sanitized),
+    );
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** 保存动漫专源（AnimeGarden + Mikan）开关与端点地址配置。 */
+export async function saveAnimeSourcesConfigAction(input: {
+  enabled: boolean;
+  animeGardenBaseUrl: string;
+  mikanBaseUrl: string;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      ANIME_SOURCES_ENABLED_SETTING_KEY,
+      ANIME_GARDEN_BASE_URL_SETTING_KEY,
+      MIKAN_BASE_URL_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+
+    const gardenCheck = validateOptionalHttpUrl(input.animeGardenBaseUrl, "AnimeGarden 地址");
+    if (!gardenCheck.ok) {
+      return { success: false, message: gardenCheck.message };
+    }
+    const mikanCheck = validateOptionalHttpUrl(input.mikanBaseUrl, "Mikan 地址");
+    if (!mikanCheck.ok) {
+      return { success: false, message: mikanCheck.message };
+    }
+
+    const repository = getWorkflowRepository();
+    await repository.setAccountSetting(
+      accountId,
+      ANIME_SOURCES_ENABLED_SETTING_KEY,
+      input.enabled ? "1" : "0",
+    );
+    await repository.setAccountSetting(accountId, ANIME_GARDEN_BASE_URL_SETTING_KEY, gardenCheck.value);
+    await repository.setAccountSetting(accountId, MIKAN_BASE_URL_SETTING_KEY, mikanCheck.value);
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** 保存转存文件体积上下限与排除词硬过滤配置。 */
+export async function saveTransferFileFilterAction(
+  input: TransferFileFilterConfig,
+): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { normalizeTransferFileFilterConfig } = await import("@media-track/workflow/transfer-filter");
+    const {
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+      TRANSFER_FILE_FILTER_SETTING_KEY,
+    } = await import("../lib/workflow-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+
+    if (
+      !Number.isFinite(input.movieMinSizeMb) ||
+      input.movieMinSizeMb < 0 ||
+      !Number.isFinite(input.episodeMinSizeMb) ||
+      input.episodeMinSizeMb < 0 ||
+      !Number.isFinite(input.episodeMaxSizeMb) ||
+      input.episodeMaxSizeMb < 0
+    ) {
+      return { success: false, message: "体积限制不能为负数，0 表示不限制。" };
+    }
+    if (input.episodeMaxSizeMb > 0 && input.episodeMinSizeMb > input.episodeMaxSizeMb) {
+      return { success: false, message: "剧集单集最大体积不能小于最小体积。" };
+    }
+
+    const normalized = normalizeTransferFileFilterConfig(input);
+    await getWorkflowRepository().setAccountSetting(
+      accountId,
+      TRANSFER_FILE_FILTER_SETTING_KEY,
+      JSON.stringify(normalized),
+    );
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return { success: false, message: `保存失败：${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** 保存 HDHive（影巢）配置，支持 own_openapi / oauth_broker / manual_token 三种模式。 */
+export async function saveHdhiveConfigAction(input: {
+  enabled: boolean;
+  authMode: "own_openapi" | "oauth_broker" | "manual_token";
+  baseUrl: string;
+  clientId: string;
+  clientSecret: string;
+  apiKey: string;
+  oauthBrokerUrl: string;
+  oauthBrokerSecret: string;
+  manualTokenInput: string;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      HdhiveAuthError,
+      parseManualHdhiveTokenInput,
+      validateHdhiveBaseUrl,
+      validateHdhiveOAuthBrokerUrl,
+    } = await import("@media-track/workflow/community");
+    const {
+      getAccountScopedSettings,
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+    } = await import("../lib/workflow-runtime");
+    const {
+      HDHIVE_API_KEY_SETTING_KEY,
+      HDHIVE_AUTH_MODE_SETTING_KEY,
+      HDHIVE_BASE_URL_SETTING_KEY,
+      HDHIVE_CLIENT_ID_SETTING_KEY,
+      HDHIVE_CLIENT_SECRET_SETTING_KEY,
+      HDHIVE_ENABLED_SETTING_KEY,
+      HDHIVE_OAUTH_BROKER_SECRET_SETTING_KEY,
+      HDHIVE_OAUTH_BROKER_URL_SETTING_KEY,
+      HDHIVE_TOKENS_JSON_SETTING_KEY,
+      resolveHdhiveConfig,
+    } = await import("../lib/community-runtime");
+
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+
+    if (
+      input.authMode !== "own_openapi" &&
+      input.authMode !== "oauth_broker" &&
+      input.authMode !== "manual_token"
+    ) {
+      return { success: false, message: "不支持的 HDHive 接入模式。" };
+    }
+
+    const typedClientSecret = input.clientSecret.trim();
+    const typedApiKey = input.apiKey.trim();
+    const typedBrokerSecret = input.oauthBrokerSecret.trim();
+    const typedManualToken = input.manualTokenInput.trim();
+    if (
+      typedClientSecret.includes("***") ||
+      typedApiKey.includes("***") ||
+      typedBrokerSecret.includes("***") ||
+      typedManualToken.includes("***")
+    ) {
+      return { success: false, message: "请勿提交脱敏占位符（***），留空即可保留原凭证。" };
+    }
+
+    const rawBaseUrl = input.baseUrl.trim();
+    let normalizedBaseUrl = "";
+    if (rawBaseUrl) {
+      try {
+        normalizedBaseUrl = validateHdhiveBaseUrl(rawBaseUrl);
+      } catch (error) {
+        return {
+          success: false,
+          message: error instanceof Error ? error.message : "HDHive 服务地址无效。",
+        };
+      }
+    }
+
+    const rawBrokerUrl = input.oauthBrokerUrl.trim();
+    let normalizedBrokerUrl = "";
+    if (rawBrokerUrl) {
+      try {
+        normalizedBrokerUrl = validateHdhiveOAuthBrokerUrl(rawBrokerUrl);
+      } catch (error) {
+        return {
+          success: false,
+          message: error instanceof Error ? error.message : "HDHive OAuth Broker 地址无效。",
+        };
+      }
+    }
+
+    const existing = await resolveHdhiveConfig(getAccountScopedSettings(accountId, repository));
+    const effectiveClientId = input.clientId.trim();
+    const effectiveApiKey = typedApiKey || existing.apiKey;
+
+    if (input.enabled) {
+      if (input.authMode === "own_openapi" && (!effectiveClientId || !effectiveApiKey)) {
+        return {
+          success: false,
+          message: "启用自有 OpenAPI 模式时请填写 Client ID 与 API Key。",
+        };
+      }
+      if (input.authMode === "oauth_broker" && !normalizedBrokerUrl) {
+        return {
+          success: false,
+          message: "启用 OAuth Broker 模式时请填写合法的 Broker 中转地址。",
+        };
+      }
+    }
+
+    let parsedManualTokensJson: string | null = null;
+    if (typedManualToken) {
+      try {
+        const bundle = parseManualHdhiveTokenInput(typedManualToken);
+        parsedManualTokensJson = JSON.stringify(bundle);
+      } catch (error) {
+        return {
+          success: false,
+          message:
+            error instanceof HdhiveAuthError
+              ? error.message
+              : "HDHive Token 格式无效，请检查内容。",
+        };
+      }
+    } else if (
+      input.enabled &&
+      input.authMode === "manual_token" &&
+      !existing.accessToken &&
+      !existing.refreshToken
+    ) {
+      return {
+        success: false,
+        message: "启用手动 Token 模式时请粘贴有效的访问令牌。",
+      };
+    }
+
+    await repository.setAccountSetting(
+      accountId,
+      HDHIVE_ENABLED_SETTING_KEY,
+      input.enabled ? "1" : "0",
+    );
+    await repository.setAccountSetting(accountId, HDHIVE_AUTH_MODE_SETTING_KEY, input.authMode);
+    await repository.setAccountSetting(accountId, HDHIVE_BASE_URL_SETTING_KEY, normalizedBaseUrl);
+    await repository.setAccountSetting(accountId, HDHIVE_CLIENT_ID_SETTING_KEY, effectiveClientId);
+    if (typedClientSecret) {
+      await repository.setAccountSetting(
+        accountId,
+        HDHIVE_CLIENT_SECRET_SETTING_KEY,
+        typedClientSecret,
+      );
+    }
+    if (typedApiKey) {
+      await repository.setAccountSetting(accountId, HDHIVE_API_KEY_SETTING_KEY, typedApiKey);
+    }
+    await repository.setAccountSetting(
+      accountId,
+      HDHIVE_OAUTH_BROKER_URL_SETTING_KEY,
+      normalizedBrokerUrl,
+    );
+    if (typedBrokerSecret) {
+      await repository.setAccountSetting(
+        accountId,
+        HDHIVE_OAUTH_BROKER_SECRET_SETTING_KEY,
+        typedBrokerSecret,
+      );
+    }
+    if (parsedManualTokensJson !== null) {
+      await repository.setAccountSetting(
+        accountId,
+        HDHIVE_TOKENS_JSON_SETTING_KEY,
+        parsedManualTokensJson,
+      );
+    }
+
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      message: `保存失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** 清除当前账号保存的全部 HDHive 配置与令牌。 */
+export async function clearHdhiveConfigAction(): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import(
+      "../lib/workflow-runtime"
+    );
+    const {
+      HDHIVE_API_KEY_SETTING_KEY,
+      HDHIVE_AUTH_MODE_SETTING_KEY,
+      HDHIVE_BASE_URL_SETTING_KEY,
+      HDHIVE_CLIENT_ID_SETTING_KEY,
+      HDHIVE_CLIENT_SECRET_SETTING_KEY,
+      HDHIVE_ENABLED_SETTING_KEY,
+      HDHIVE_OAUTH_BROKER_SECRET_SETTING_KEY,
+      HDHIVE_OAUTH_BROKER_URL_SETTING_KEY,
+      HDHIVE_TOKENS_JSON_SETTING_KEY,
+    } = await import("../lib/community-runtime");
+
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    await repository.setAccountSetting(accountId, HDHIVE_ENABLED_SETTING_KEY, "0");
+    for (const key of [
+      HDHIVE_AUTH_MODE_SETTING_KEY,
+      HDHIVE_BASE_URL_SETTING_KEY,
+      HDHIVE_CLIENT_ID_SETTING_KEY,
+      HDHIVE_CLIENT_SECRET_SETTING_KEY,
+      HDHIVE_API_KEY_SETTING_KEY,
+      HDHIVE_OAUTH_BROKER_URL_SETTING_KEY,
+      HDHIVE_OAUTH_BROKER_SECRET_SETTING_KEY,
+      HDHIVE_TOKENS_JSON_SETTING_KEY,
+    ]) {
+      await repository.setAccountSetting(accountId, key, "");
+    }
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      message: `清除失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** 仅清除当前账号保存的 HDHive OAuth / 手动令牌，保留客户端配置以便重新授权。 */
+export async function clearHdhiveTokensAction(): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import(
+      "../lib/workflow-runtime"
+    );
+    const { HDHIVE_TOKENS_JSON_SETTING_KEY } = await import("../lib/community-runtime");
+    const accountId = await requireAuthenticatedAccountId();
+    await getWorkflowRepository().setAccountSetting(
+      accountId,
+      HDHIVE_TOKENS_JSON_SETTING_KEY,
+      "",
+    );
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      message: `清除失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** 保存当前账号的聚影（JuYing）WebAPI 配置。 */
+export async function saveJuyingConfigAction(input: {
+  enabled: boolean;
+  baseUrl: string;
+  username: string;
+  password: string;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { JuyingClient, validateJuyingBaseUrl } = await import(
+      "@media-track/workflow/community"
+    );
+    const {
+      getAccountScopedSettings,
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+    } = await import("../lib/workflow-runtime");
+    const {
+      JUYING_BASE_URL_SETTING_KEY,
+      JUYING_ENABLED_SETTING_KEY,
+      JUYING_PASSWORD_SETTING_KEY,
+      JUYING_USERNAME_SETTING_KEY,
+      resolveJuyingConfig,
+    } = await import("../lib/community-runtime");
+
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+
+    const typedPassword = input.password.trim();
+    if (typedPassword.includes("***")) {
+      return { success: false, message: "请勿提交脱敏占位符（***），留空即可保留原密码。" };
+    }
+
+    const rawBaseUrl = input.baseUrl.trim();
+    let normalizedBaseUrl = "";
+    if (rawBaseUrl) {
+      try {
+        normalizedBaseUrl = validateJuyingBaseUrl(rawBaseUrl);
+      } catch (error) {
+        return {
+          success: false,
+          message: error instanceof Error ? error.message : "聚影服务地址无效。",
+        };
+      }
+    }
+
+    const existing = await resolveJuyingConfig(getAccountScopedSettings(accountId, repository));
+    const username = input.username.trim();
+    const effectivePassword = typedPassword || existing.password;
+
+    if (input.enabled) {
+      if (!normalizedBaseUrl) {
+        return { success: false, message: "启用聚影时请填写聚影服务地址。" };
+      }
+      if (!username || !effectivePassword) {
+        return { success: false, message: "启用聚影时请填写聚影用户名与密码。" };
+      }
+    }
+
+    await repository.setAccountSetting(
+      accountId,
+      JUYING_ENABLED_SETTING_KEY,
+      input.enabled ? "1" : "0",
+    );
+    await repository.setAccountSetting(accountId, JUYING_BASE_URL_SETTING_KEY, normalizedBaseUrl);
+    await repository.setAccountSetting(accountId, JUYING_USERNAME_SETTING_KEY, username);
+    if (typedPassword) {
+      await repository.setAccountSetting(accountId, JUYING_PASSWORD_SETTING_KEY, typedPassword);
+    }
+
+    if (existing.baseUrl) {
+      try {
+        new JuyingClient({
+          accountId,
+          baseUrl: existing.baseUrl,
+          username: existing.username || username || "reset",
+          password: "reset",
+        }).clearCachedSession();
+      } catch {
+        // 忽略旧缓存清理错误
+      }
+    }
+    if (normalizedBaseUrl && normalizedBaseUrl !== existing.baseUrl) {
+      try {
+        new JuyingClient({
+          accountId,
+          baseUrl: normalizedBaseUrl,
+          username: username || "reset",
+          password: "reset",
+        }).clearCachedSession();
+      } catch {
+        // 忽略新地址缓存清理错误
+      }
+    }
+
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      message: `保存失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** 清除当前账号保存的聚影配置。 */
+export async function clearJuyingConfigAction(): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { JuyingClient } = await import("@media-track/workflow/community");
+    const {
+      getAccountScopedSettings,
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+    } = await import("../lib/workflow-runtime");
+    const {
+      JUYING_BASE_URL_SETTING_KEY,
+      JUYING_ENABLED_SETTING_KEY,
+      JUYING_PASSWORD_SETTING_KEY,
+      JUYING_USERNAME_SETTING_KEY,
+      resolveJuyingConfig,
+    } = await import("../lib/community-runtime");
+
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    const existing = await resolveJuyingConfig(getAccountScopedSettings(accountId, repository));
+
+    await repository.setAccountSetting(accountId, JUYING_ENABLED_SETTING_KEY, "0");
+    await repository.setAccountSetting(accountId, JUYING_BASE_URL_SETTING_KEY, "");
+    await repository.setAccountSetting(accountId, JUYING_USERNAME_SETTING_KEY, "");
+    await repository.setAccountSetting(accountId, JUYING_PASSWORD_SETTING_KEY, "");
+
+    if (existing.baseUrl) {
+      try {
+        new JuyingClient({
+          accountId,
+          baseUrl: existing.baseUrl,
+          username: existing.username || "reset",
+          password: "reset",
+        }).clearCachedSession();
+      } catch {
+        // 忽略缓存清理错误
+      }
+    }
+
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      message: `清除失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** 保存当前账号的社区按需解锁积分预算配置。 */
+export async function saveCommunityUnlockBudgetAction(
+  input: CommunityUnlockBudgetConfig,
+): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { normalizeCommunityUnlockBudget } = await import("@media-track/workflow/community-config");
+    const { getWorkflowRepository, requireAuthenticatedAccountId } = await import(
+      "../lib/workflow-runtime"
+    );
+    const { COMMUNITY_UNLOCK_BUDGET_SETTING_KEY } = await import("../lib/community-runtime");
+
+    const accountId = await requireAuthenticatedAccountId();
+    if (
+      !input ||
+      typeof input !== "object" ||
+      typeof input.autoUnlockEnabled !== "boolean" ||
+      !Number.isInteger(input.maxCostPerItem) ||
+      input.maxCostPerItem < 0 ||
+      !Number.isInteger(input.maxCostPerTitle) ||
+      input.maxCostPerTitle < 0
+    ) {
+      return { success: false, message: "积分上限必须为非负整数。" };
+    }
+
+    const normalized = normalizeCommunityUnlockBudget(input);
+    await getWorkflowRepository().setAccountSetting(
+      accountId,
+      COMMUNITY_UNLOCK_BUDGET_SETTING_KEY,
+      JSON.stringify(normalized),
+    );
+    revalidatePath("/settings");
+    return { success: true };
+  } catch (error) {
+    return {
+      success: false,
+      message: `保存失败：${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
 

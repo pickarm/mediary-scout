@@ -74,9 +74,9 @@ export const SYSTEM_LOG_CATEGORY_LABELS: Record<SystemLogCategory, string> = {
 
 const REDACTED = "[已脱敏]";
 const SENSITIVE_KEY_PATTERN =
-  /pass(?:word)?|pwd|token|secret|cookie|auth(?:orization)?|api[_-]?key|session|sson|device[_-]?code|user[_-]?code|credential/i;
+  /pass(?:word)?|pwd|token|secret|cookie|csrf(?:[_-]?token)?|oauth[_-]?state|auth(?:orization)?|api[_-]?key|session|sson|device[_-]?code|user[_-]?code|credential|kps|vcode|quark[_-]?paste[_-]?url|quark[_-]?sign|(?:^|[_-])sign$/i;
 const SENSITIVE_QUERY_PARAM_PATTERN =
-  /((?:^|[\s?&;,"'{(\[])(?:password|passwd|pwd|context[_-]?token|reply[_-]?token|bot[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|token|apikey|api[_-]?key|app[_-]?secret|client[_-]?secret|secret[_-]?key|secret|cookie|sson|session|devicecode|device[_-]?code|user[_-]?code|auth|key)["']?\s*[=:：]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^&#\s"',;)}\]，）]+)/gi;
+  /((?:^|[\s?&;,"'{(\[])(?:password|passwd|pwd|context[_-]?token|reply[_-]?token|bot[_-]?token|access[_-]?token|refresh[_-]?token|auth[_-]?token|api[_-]?token|token|apikey|api[_-]?key|app[_-]?secret|client[_-]?secret|secret[_-]?key|secret|cookie|csrf(?:[_-]?token)?|state|code|sson|session|devicecode|device[_-]?code|user[_-]?code|auth|key|kps|vcode|quark[_-]?paste[_-]?url|sign)["']?\s*[=:：]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^&#\s"',;)}\]，）]+)/gi;
 const BEARER_PATTERN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 const MT_SESSION_PATTERN = /(mt_session=)[^;\s&]+/gi;
 const COOKIE_HEADER_PATTERN = /((?:set-)?cookie\s*[:=]\s*)([^\r\n;]+)/gi;
@@ -182,6 +182,7 @@ export function describeOperationFromRequest(
   if (path.startsWith("/api/auth/password")) return { category: "auth", action: "修改密码" };
   if (path.startsWith("/api/auth/")) return { category: "auth", action: "认证操作" };
 
+  if (path.startsWith("/api/115/life")) return { category: "drive", action: "115 生活事件流同步操作" };
   if (path.startsWith("/api/115/")) return { category: "drive", action: "115网盘连接操作" };
   if (path.startsWith("/api/quark/")) return { category: "drive", action: "夸克网盘连接操作" };
   if (path.startsWith("/api/uc/")) return { category: "drive", action: "UC网盘连接操作" };
@@ -212,6 +213,11 @@ export function describeOperationFromRequest(
   if (path.startsWith("/api/activity/")) return { category: "acquire", action: "活动任务操作" };
 
   if (path.startsWith("/api/settings/")) return { category: "settings", action: "系统设置更新" };
+  if (path.startsWith("/api/community/hdhive/oauth/")) {
+    return { category: "settings", action: "HDHive OAuth 授权" };
+  }
+  if (path.startsWith("/api/community/")) return { category: "settings", action: "社区资源配置操作" };
+  if (path.startsWith("/api/checkin/")) return { category: "settings", action: "自动签到操作" };
   if (path.startsWith("/api/update/")) return { category: "system", action: "版本更新操作" };
   if (path.startsWith("/api/system/")) return { category: "system", action: "系统管理操作" };
   if (path.startsWith("/api/messaging/")) return { category: "messaging", action: "消息机器人配置" };

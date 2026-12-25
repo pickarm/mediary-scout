@@ -1,7 +1,13 @@
-import type { TransferAttempt } from "../domain.js";
+import type { CommunitySourceId } from "../community/types.js";
+import type { ResourceType, TransferAttempt } from "../domain.js";
 import { ensureMediaLibraryDirectory, findExistingMediaLibraryDirectory } from "../media-library-folder.js";
 import { formatByteSize, formatDriveSpaceSummary } from "../domain.js";
 import type { AcquisitionDriveContext, StorageExecutor } from "../ports.js";
+import {
+  CommunityBrandMismatchError,
+  isBrandCompatibleWithStorageProvider,
+  type PrepareTransferResolution,
+} from "./real-storage-adapter.js";
 import { brandOfUrl, candidateDriveLabel, storageProviderForResourceType } from "./resource-link.js";
 import type {
   SimTreeFile,
@@ -44,6 +50,9 @@ export interface MultiDriveTargetSpec {
 export interface MultiDriveCandidateInfo {
   url: string;
   sizeBytes?: number;
+  driveBrandHint?: ResourceType;
+  requiresUnlock?: boolean;
+  communitySource?: CommunitySourceId;
 }
 
 export interface MultiDriveStorageV2Options {
@@ -96,6 +105,7 @@ export class MultiDriveStorageV2 implements StorageV2 {
   private readonly dirToDrive = new Map<string, { storageId: string; realDirId: string }>();
   private readonly discoveredSeasonDrives = new Map<number, Set<string>>();
   private readonly discoveredMovieDrives = new Set<string>();
+  private readonly runtimeCandidateOverrides = new Map<string, MultiDriveCandidateInfo>();
   private lastTouchedStorageId: string | null = null;
 
   constructor(options: MultiDriveStorageV2Options) {
@@ -159,15 +169,41 @@ export class MultiDriveStorageV2 implements StorageV2 {
     });
   }
 
+  private effectiveCandidateInfo(candidateId: string): MultiDriveCandidateInfo | undefined {
+    const base = this.resolveCandidate(candidateId);
+    const override = this.runtimeCandidateOverrides.get(candidateId);
+    if (!base) return override;
+    if (!override) return base;
+    return {
+      ...base,
+      ...override,
+      url: override.url || base.url,
+      ...(override.sizeBytes !== undefined
+        ? { sizeBytes: override.sizeBytes }
+        : base.sizeBytes !== undefined
+          ? { sizeBytes: base.sizeBytes }
+          : {}),
+      ...(override.driveBrandHint !== undefined
+        ? { driveBrandHint: override.driveBrandHint }
+        : base.driveBrandHint !== undefined
+          ? { driveBrandHint: base.driveBrandHint }
+          : {}),
+    };
+  }
+
   /** Best-effort target drive metadata for a candidate without throwing on out-of-space. */
   driveInfoForCandidate(
     candidateId: string,
     explicitStorageId?: string,
     excludeStorageIds?: ReadonlySet<string>,
   ): { storageId: string; label: string; provider: string } | undefined {
-    const info = this.resolveCandidate(candidateId);
-    const url = info?.url ?? "";
-    const channel = brandOfUrl(url);
+    const info = this.effectiveCandidateInfo(candidateId);
+    const url = (info?.url ?? "").trim();
+    const channel = url
+      ? brandOfUrl(url)
+      : info?.driveBrandHint && info.driveBrandHint !== "manual"
+        ? info.driveBrandHint
+        : null;
     const requiredProvider = channel ? storageProviderForResourceType(channel) : null;
 
     if (explicitStorageId) {
@@ -288,9 +324,13 @@ export class MultiDriveStorageV2 implements StorageV2 {
     explicitStorageId?: string,
     excludeStorageIds?: ReadonlySet<string>,
   ): DriveRuntimeState {
-    const info = this.resolveCandidate(candidateId);
-    const url = info?.url ?? "";
-    const channel = brandOfUrl(url);
+    const info = this.effectiveCandidateInfo(candidateId);
+    const url = (info?.url ?? "").trim();
+    const channel = url
+      ? brandOfUrl(url)
+      : info?.driveBrandHint && info.driveBrandHint !== "manual"
+        ? info.driveBrandHint
+        : null;
     const requiredProvider = channel ? storageProviderForResourceType(channel) : null;
 
     if (explicitStorageId) {
@@ -589,11 +629,15 @@ export class MultiDriveStorageV2 implements StorageV2 {
   }
 
   candidateLinkKind(candidateId: string): "share" | "magnet" | "unknown" {
-    const url = this.resolveCandidate(candidateId)?.url ?? "";
+    const info = this.effectiveCandidateInfo(candidateId);
+    const url = (info?.url ?? "").trim();
     if (url) {
       const channel = brandOfUrl(url);
       if (channel === "magnet") return "magnet";
       if (channel !== null) return "share";
+    }
+    if (info && (info.requiresUnlock === true || info.communitySource !== undefined)) {
+      return info.driveBrandHint === "magnet" ? "magnet" : "share";
     }
     for (const drive of this.orderedDrives) {
       const kind = this.states.get(drive.storageId)!.adapter.candidateLinkKind(candidateId);
@@ -620,26 +664,94 @@ export class MultiDriveStorageV2 implements StorageV2 {
     storageId?: string;
     excludeStorageIds?: ReadonlySet<string>;
   }): Promise<TransferAttemptResult> {
-    const state = this.resolveDriveForCandidate(
+    let state = this.resolveDriveForCandidate(
       input.candidateId,
       input.storageId,
       input.excludeStorageIds,
     );
-    const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, state);
-    this.lastTouchedStorageId = state.drive.storageId;
-    const result = await state.adapter.transferCandidate({
-      candidateId: input.candidateId,
-      intoDirectoryId: realDirId,
-    });
-    const scopedIds = result.materializedFileIds.map((fid) => {
-      const scoped = this.scopedId(state.drive.storageId, fid);
-      this.fileToDrive.set(scoped, state.drive.storageId);
-      return scoped;
-    });
-    return {
-      ...result,
-      materializedFileIds: scopedIds,
+
+    const preInfo = this.effectiveCandidateInfo(input.candidateId);
+    const preUrl = (preInfo?.url ?? "").trim();
+    const adapterWithPrep = state.adapter as StorageV2 & {
+      prepareCandidateForTransfer?: (candidateId: string) => Promise<PrepareTransferResolution>;
     };
+    if (
+      preUrl === "" &&
+      typeof adapterWithPrep.prepareCandidateForTransfer === "function"
+    ) {
+      const prep = await adapterWithPrep.prepareCandidateForTransfer(input.candidateId);
+      if (prep.status === "failed") {
+        return {
+          status: "failed",
+          materializedFileIds: [],
+          providerMessage: prep.providerMessage,
+        };
+      }
+      const unlockedUrl = prep.url.trim();
+      const unlockedBrand = unlockedUrl ? brandOfUrl(unlockedUrl) : null;
+      if (unlockedUrl !== "") {
+        this.runtimeCandidateOverrides.set(input.candidateId, {
+          ...(preInfo ?? { url: "" }),
+          url: unlockedUrl,
+          ...(prep.driveBrand !== undefined
+            ? { driveBrandHint: prep.driveBrand }
+            : unlockedBrand
+              ? { driveBrandHint: unlockedBrand }
+              : {}),
+          ...(prep.sizeBytes !== undefined ? { sizeBytes: prep.sizeBytes } : {}),
+        });
+        if (
+          unlockedBrand !== null &&
+          !isBrandCompatibleWithStorageProvider(unlockedBrand, state.drive.provider)
+        ) {
+          state = this.resolveDriveForCandidate(
+            input.candidateId,
+            input.storageId,
+            input.excludeStorageIds,
+          );
+        }
+      }
+    }
+
+    const executeOnState = async (
+      targetState: DriveRuntimeState,
+    ): Promise<TransferAttemptResult> => {
+      const { realDirId } = await this.resolveRealDir(input.intoDirectoryId, targetState);
+      this.lastTouchedStorageId = targetState.drive.storageId;
+      const result = await targetState.adapter.transferCandidate({
+        candidateId: input.candidateId,
+        intoDirectoryId: realDirId,
+      });
+      const scopedIds = result.materializedFileIds.map((fid) => {
+        const scoped = this.scopedId(targetState.drive.storageId, fid);
+        this.fileToDrive.set(scoped, targetState.drive.storageId);
+        return scoped;
+      });
+      return {
+        ...result,
+        materializedFileIds: scopedIds,
+      };
+    };
+
+    try {
+      return await executeOnState(state);
+    } catch (error) {
+      if (error instanceof CommunityBrandMismatchError) {
+        const base = this.effectiveCandidateInfo(input.candidateId);
+        this.runtimeCandidateOverrides.set(input.candidateId, {
+          ...(base ?? { url: "" }),
+          url: error.unlockedUrl,
+          driveBrandHint: error.brand,
+        });
+        const rerouted = this.resolveDriveForCandidate(
+          input.candidateId,
+          input.storageId,
+          input.excludeStorageIds,
+        );
+        return executeOnState(rerouted);
+      }
+      throw error;
+    }
   }
 
   async transferSubtitleUrls(input: {

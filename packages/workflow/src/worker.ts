@@ -1,3 +1,8 @@
+import type { CommunityUnlockStore } from "./community/unlock-cache-store.js";
+import type {
+  CandidateCommunityResolver,
+  CommunityUnlockRuntimeDeps,
+} from "./acquisition-v2/candidate-resolver.js";
 import type { LanguageModel } from "ai";
 import { runKeyedPool } from "./keyed-pool.js";
 import type {
@@ -41,6 +46,7 @@ import {
 } from "./agent-error.js";
 import { isFreeLlmPreset } from "./agent-model.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
+import type { TransferFileFilterConfig } from "./transfer-filter-config.js";
 import { formatReportPushText } from "./notification-report.js";
 import { isMovieUnreleased } from "./domain.js";
 import {
@@ -125,10 +131,14 @@ export async function resolveWorkerDeps(
   jevJudge: JevJudge | undefined;
   agentMemory: boolean | undefined;
   titleResearch: TitleResearchOptions | undefined;
+  transferFileFilter: TransferFileFilterConfig | undefined;
   storageParentDirectoryId: string | undefined;
   animeStorageParentDirectoryId: string | undefined;
   moviesParentDirectoryId: string | undefined;
   drives: AcquisitionDriveContext[] | undefined;
+  communityResolver: CandidateCommunityResolver | undefined;
+  communityUnlock: CommunityUnlockRuntimeDeps | undefined;
+  communityUnlockStore: Pick<CommunityUnlockStore, "invalidateCache"> | undefined;
 }> {
   const ctx = resolve ? await resolve(accountId, connectedStorageId) : {};
   return {
@@ -156,6 +166,7 @@ export async function resolveWorkerDeps(
     // that is what they configured). With a resolver its answer is authoritative
     // — an account without one must not inherit another account's config.
     titleResearch: resolve ? ctx.titleResearch : base.titleResearch,
+    transferFileFilter: ctx.transferFileFilter ?? base.transferFileFilter,
     storageParentDirectoryId:
       ctx.storageParentDirectoryId ?? base.storageParentDirectoryId,
     animeStorageParentDirectoryId:
@@ -163,6 +174,9 @@ export async function resolveWorkerDeps(
     moviesParentDirectoryId:
       ctx.moviesParentDirectoryId ?? base.moviesParentDirectoryId,
     drives: ctx.drives ?? base.drives,
+    communityResolver: resolve ? ctx.communityResolver : base.communityResolver,
+    communityUnlock: resolve ? ctx.communityUnlock : base.communityUnlock,
+    communityUnlockStore: resolve ? ctx.communityUnlockStore : base.communityUnlockStore,
   };
 }
 
@@ -212,11 +226,19 @@ export interface AccountWorkerContext {
   agentMemory?: boolean;
   /** Web-reference tools, resolved from the account's LLM endpoint. */
   titleResearch?: TitleResearchOptions;
+  /** 转存文件体积上下限与排除词硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
   storageParentDirectoryId?: string;
   animeStorageParentDirectoryId?: string;
   moviesParentDirectoryId?: string;
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** 社区按需解锁解析器（单作品调试或注入测试用） */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包（unlockStore + unlocker + budget） */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库（用于网盘证实死链时失效旧缓存） */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
 }
 
 export type ResolveAccountWorkerContext = (
@@ -506,6 +528,14 @@ export async function runQueuedType2Workflow(input: {
   selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
+  /** 转存文件硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   now?: () => string;
   storageParentDirectoryId?: string;
   /** Separate landing parent for anime (see runQueuedSeriesInitialization). */
@@ -579,7 +609,13 @@ export async function runQueuedType2Workflow(input: {
         ...(deps.titleResearch === undefined
           ? {}
           : { titleResearch: deps.titleResearch }),
+      ...(deps.transferFileFilter === undefined
+        ? {}
+        : { transferFileFilter: deps.transferFileFilter }),
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
+      ...(deps.communityResolver === undefined ? {} : { communityResolver: deps.communityResolver }),
+      ...(deps.communityUnlock === undefined ? {} : { communityUnlock: deps.communityUnlock }),
+      ...(deps.communityUnlockStore === undefined ? {} : { communityUnlockStore: deps.communityUnlockStore }),
       // finishedAt is stamped post-run inside the persist step (see runner-v2),
       // so it reflects actual completion, not the claim time.
       workflowRun: {
@@ -653,6 +689,14 @@ export async function runScheduledType3Monitoring(input: {
   selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
+  /** 转存文件硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   storageParentDirectoryId: string;
   /** Separate landing parent for anime, so anime patrol verify-or-creates under
    *  its own tree (see runQueuedSeriesInitialization). */
@@ -983,7 +1027,13 @@ async function patrolTrackedState(args: {
           ...(deps.titleResearch === undefined
             ? {}
             : { titleResearch: deps.titleResearch }),
+        ...(deps.transferFileFilter === undefined
+          ? {}
+          : { transferFileFilter: deps.transferFileFilter }),
         ...(deps.drives === undefined ? {} : { drives: deps.drives }),
+        ...(deps.communityResolver === undefined ? {} : { communityResolver: deps.communityResolver }),
+        ...(deps.communityUnlock === undefined ? {} : { communityUnlock: deps.communityUnlock }),
+        ...(deps.communityUnlockStore === undefined ? {} : { communityUnlockStore: deps.communityUnlockStore }),
         workflowRun: { id: workflowRunId, startedAt, finishedAt: null },
         now,
       });
@@ -1086,8 +1136,12 @@ async function patrolMovie(args: {
     jevJudge: JevJudge | undefined;
     agentMemory: boolean | undefined;
     titleResearch: TitleResearchOptions | undefined;
+    transferFileFilter: TransferFileFilterConfig | undefined;
     moviesParentDirectoryId: string | undefined;
     drives: AcquisitionDriveContext[] | undefined;
+    communityResolver: CandidateCommunityResolver | undefined;
+    communityUnlock: CommunityUnlockRuntimeDeps | undefined;
+    communityUnlockStore: Pick<CommunityUnlockStore, "invalidateCache"> | undefined;
   };
   state: {
     accountId: string;
@@ -1204,7 +1258,13 @@ async function patrolMovie(args: {
         ...(deps.titleResearch === undefined
           ? {}
           : { titleResearch: deps.titleResearch }),
+      ...(deps.transferFileFilter === undefined
+        ? {}
+        : { transferFileFilter: deps.transferFileFilter }),
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
+      ...(deps.communityResolver === undefined ? {} : { communityResolver: deps.communityResolver }),
+      ...(deps.communityUnlock === undefined ? {} : { communityUnlock: deps.communityUnlock }),
+      ...(deps.communityUnlockStore === undefined ? {} : { communityUnlockStore: deps.communityUnlockStore }),
       // Reported in the sweep's daily digest, like the shows, not pushed on its own.
       notice: { trigger: "scheduled", routineIfNothingReplaced: false },
       workflowRun: { id: workflowRunId, startedAt, finishedAt: null },
@@ -1325,6 +1385,14 @@ export async function runQueuedMovieAcquisition(input: {
   selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
+  /** 转存文件硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   moviesParentDirectoryId: string;
   now?: () => string;
   /** §7: resolve the claimed run's per-account 115 creds + landing CIDs. */
@@ -1389,7 +1457,13 @@ export async function runQueuedMovieAcquisition(input: {
         ...(deps.titleResearch === undefined
           ? {}
           : { titleResearch: deps.titleResearch }),
+      ...(deps.transferFileFilter === undefined
+        ? {}
+        : { transferFileFilter: deps.transferFileFilter }),
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
+      ...(deps.communityResolver === undefined ? {} : { communityResolver: deps.communityResolver }),
+      ...(deps.communityUnlock === undefined ? {} : { communityUnlock: deps.communityUnlock }),
+      ...(deps.communityUnlockStore === undefined ? {} : { communityUnlockStore: deps.communityUnlockStore }),
       workflowRun: {
         id: claimed.workflowRun.id,
         startedAt: claimed.workflowRun.startedAt,
@@ -1431,6 +1505,14 @@ export async function runQueuedSeriesInitialization(input: {
   selectionPreference?: string;
   /** Web-reference tools for the agent (see TitleResearchOptions). */
   titleResearch?: TitleResearchOptions;
+  /** 转存文件硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   storageParentDirectoryId: string;
   /** Separate landing parent for anime, so the 动漫 shelf is physically its own
    *  tree on 115 and never mixed into the TV shows directory. */
@@ -1515,7 +1597,13 @@ export async function runQueuedSeriesInitialization(input: {
         ...(deps.titleResearch === undefined
           ? {}
           : { titleResearch: deps.titleResearch }),
+      ...(deps.transferFileFilter === undefined
+        ? {}
+        : { transferFileFilter: deps.transferFileFilter }),
       ...(deps.drives === undefined ? {} : { drives: deps.drives }),
+      ...(deps.communityResolver === undefined ? {} : { communityResolver: deps.communityResolver }),
+      ...(deps.communityUnlock === undefined ? {} : { communityUnlock: deps.communityUnlock }),
+      ...(deps.communityUnlockStore === undefined ? {} : { communityUnlockStore: deps.communityUnlockStore }),
       workflowRun: {
         id: claimed.workflowRun.id,
         startedAt: claimed.workflowRun.startedAt,

@@ -68,3 +68,7 @@ docs/images/devto-cover.*
 
 # The updater/deploy shared lock file (scripts/deploy.sh + updater/run-update.sh).
 /.update.lock
+
+# MemPalace per-project files (issue #185)
+mempalace.yaml
+entities.json

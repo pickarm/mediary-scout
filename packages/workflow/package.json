@@ -45,6 +45,10 @@
       "types": "./dist/library/naming.d.ts",
       "default": "./dist/library/naming.js"
     },
+    "./transfer-filter": {
+      "types": "./dist/transfer-filter-config.d.ts",
+      "default": "./dist/transfer-filter-config.js"
+    },
     "./selection-preference": {
       "types": "./dist/selection-preference.d.ts",
       "default": "./dist/selection-preference.js"
@@ -64,6 +68,42 @@
     "./scraper": {
       "types": "./dist/scraper/index.d.ts",
       "default": "./dist/scraper/index.js"
+    },
+    "./xiaoya": {
+      "types": "./dist/xiaoya/index.d.ts",
+      "default": "./dist/xiaoya/index.js"
+    },
+    "./community-config": {
+      "types": "./dist/community/types.d.ts",
+      "default": "./dist/community/types.js"
+    },
+    "./community": {
+      "types": "./dist/community/index.d.ts",
+      "default": "./dist/community/index.js"
+    },
+    "./checkin-config": {
+      "types": "./dist/checkin/types.d.ts",
+      "default": "./dist/checkin/types.js"
+    },
+    "./checkin": {
+      "types": "./dist/checkin/index.d.ts",
+      "default": "./dist/checkin/index.js"
+    },
+    "./pan115-life-config": {
+      "types": "./dist/pan115-life/types.d.ts",
+      "default": "./dist/pan115-life/types.js"
+    },
+    "./pan115-life": {
+      "types": "./dist/pan115-life/index.d.ts",
+      "default": "./dist/pan115-life/index.js"
+    },
+    "./media-server-audit-config": {
+      "types": "./dist/media-server-audit/types.d.ts",
+      "default": "./dist/media-server-audit/types.js"
+    },
+    "./media-server-audit": {
+      "types": "./dist/media-server-audit/index.d.ts",
+      "default": "./dist/media-server-audit/index.js"
     }
   },
   "dependencies": {

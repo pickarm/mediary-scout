@@ -50,6 +50,12 @@ export async function register(): Promise<void> {
   startDoubanSyncWorker();
   const { startStrmWorker } = await import("./lib/strm-worker");
   startStrmWorker();
+  const { startMediaServerAuditWorker } = await import("./lib/media-server-audit-worker");
+  startMediaServerAuditWorker();
+  const { startCommunityMaintenanceWorker } = await import("./lib/community-maintenance-worker");
+  startCommunityMaintenanceWorker();
+  const { startPan115LifeWorker } = await import("./lib/pan115-life-worker");
+  startPan115LifeWorker();
 
   recordSystemLog({
     level: "info",

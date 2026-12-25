@@ -8,8 +8,14 @@ import {
   type V2BridgeMode,
   type V2BridgeSeasonIntent,
 } from "./workflow-v2-bridge.js";
+import type { CommunityUnlockStore } from "../community/unlock-cache-store.js";
+import type {
+  CandidateCommunityResolver,
+  CommunityUnlockRuntimeDeps,
+} from "./candidate-resolver.js";
 import type { DeadLinkStore } from "./dead-links.js";
 import type { JevJudge } from "../jev-judge.js";
+import type { TransferFileFilterConfig } from "../transfer-filter-config.js";
 import { runAcquisitionV2Workflow, type RunAcquisitionV2WorkflowRequest } from "./workflow-v2.js";
 import { getQualityGuidance, getSearchRecipe, searchProfile } from "./search-profile.js";
 import { cleanSelectionPreferenceForPrompt } from "../selection-preference.js";
@@ -53,6 +59,14 @@ export interface RunTvAcquisitionV2Request {
   /** Optional Jev candidate prefilter (Settings); resolved per account by the worker. */
   jevJudge?: JevJudge;
   deadLinkStore?: DeadLinkStore;
+  /** 所属账号 ID，用于社区解锁缓存隔离与死链失效 */
+  accountId?: string;
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   /** Agent memory (see orchestrator.memory). */
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   /** A replace_request run (see orchestrator.userRequest). */
@@ -69,6 +83,8 @@ export interface RunTvAcquisitionV2Request {
   titleResearch?: RunAcquisitionV2WorkflowRequest["titleResearch"];
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** 转存文件体积上下限与排除词硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
   /** Persisted proof that this season's 追完 was already published on a drive. */
   completionAlreadyNotified?: boolean;
   onProgress?: (event: AgentToolEvent) => void;
@@ -100,6 +116,8 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
       year: request.title.year ?? 0,
       aliases: request.title.aliases ?? [],
       tmdbId: request.title.tmdbId,
+      mediaType: request.title.type,
+      ...(request.title.originalTitle ? { originalTitle: request.title.originalTitle } : {}),
     },
     categoryParentId: request.categoryParentId,
     seasons: request.seasons.map((season) => ({
@@ -120,6 +138,10 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+    ...(request.accountId === undefined ? {} : { accountId: request.accountId }),
+    ...(request.communityResolver === undefined ? {} : { communityResolver: request.communityResolver }),
+    ...(request.communityUnlock === undefined ? {} : { communityUnlock: request.communityUnlock }),
+    ...(request.communityUnlockStore === undefined ? {} : { communityUnlockStore: request.communityUnlockStore }),
     ...(request.memory ? { memory: request.memory } : {}),
     ...(request.userRequest ? { userRequest: request.userRequest } : {}),
     ...(request.protectExisting ? { protectExisting: request.protectExisting } : {}),
@@ -128,6 +150,7 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     ...(request.stagingRecovery ? { stagingRecovery: request.stagingRecovery } : {}),
     ...(request.titleResearch === undefined ? {} : { titleResearch: request.titleResearch }),
     ...(request.drives === undefined ? {} : { drives: request.drives }),
+    ...(request.transferFileFilter === undefined ? {} : { transferFileFilter: request.transferFileFilter }),
     ...(request.onProgress ? { onProgress: request.onProgress } : {}),
   });
 

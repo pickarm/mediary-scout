@@ -2,7 +2,7 @@ import { driveConnectionBadge } from "../../lib/settings-badge";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { connection } from "next/server";
 import { Suspense } from "react";
-import { Bell, Bookmark, Bot, Cable, CalendarClock, Clapperboard, ExternalLink, FolderOpen, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Users } from "lucide-react";
+import { Bell, Bookmark, Bot, Cable, CalendarClock, Clapperboard, Coins, ExternalLink, Filter, FolderOpen, Gauge, KeyRound, Languages, Radio, RefreshCw, ShieldCheck, Subtitles, TriangleAlert, Users } from "lucide-react";
 import { AppSidebar } from "../../components/app-sidebar";
 import { AddDriveBrandTabs } from "../../components/add-drive-brand-tabs";
 import { TestConnectionButton } from "../../components/test-connection-button";
@@ -13,6 +13,12 @@ import { PreferredLanguageForm } from "../../components/preferred-language-form"
 import { SelectionPreferenceForm } from "../../components/selection-preference-form";
 import { MessagingSettingsForm } from "../../components/messaging-settings-form";
 import { DoubanWishSettings } from "../../components/douban-wish-settings";
+import { CheckinCenterPanel } from "../../components/checkin-center-panel";
+import { getCheckinOverviewForAccount } from "../../lib/checkin-runtime";
+import { Pan115LifePanel } from "../../components/pan115-life-panel";
+import { getPan115LifeOverviewForAccount } from "../../lib/pan115-life-runtime";
+import { MediaServerAuditPanel } from "../../components/media-server-audit-panel";
+import { getMediaServerAuditOverview } from "../../lib/media-server-audit-runtime";
 import { getDoubanWishConfigView, listDoubanSyncItemsForAccount } from "../../lib/douban-runtime";
 import { readMessagingConnections, messagingConnectionViews } from "../../lib/messaging/config";
 import { getMessagingConnectionHealthList } from "../../lib/messaging/worker";
@@ -23,6 +29,19 @@ import { AssrtTokenForm } from "../../components/assrt-token-form";
 import { ProwlarrConfigForm } from "../../components/prowlarr-config-form";
 import { HaisouConfigForm } from "../../components/haisou-config-form";
 import { JevPrefilterForm } from "../../components/jev-prefilter-form";
+import { NullbrConfigForm } from "../../components/nullbr-config-form";
+import { XiaoyaConfigForm } from "../../components/xiaoya-config-form";
+import { OnlineDocsConfigForm } from "../../components/online-docs-config-form";
+import { AnimeSourcesConfigForm } from "../../components/anime-sources-config-form";
+import { TransferFilterForm } from "../../components/transfer-filter-form";
+import { HdhiveConfigForm } from "../../components/hdhive-config-form";
+import { JuyingConfigForm } from "../../components/juying-config-form";
+import { CommunityUnlockBudgetForm } from "../../components/community-unlock-budget-form";
+import {
+  getCommunityUnlockBudgetView,
+  getHdhiveConfigView,
+  getJuyingConfigView,
+} from "../../lib/community-runtime";
 import { ServiceBlock } from "../../components/service-block";
 import { AgentMemoryNotes, AgentMemoryStats } from "../../components/agent-memory-panel";
 import {
@@ -32,7 +51,23 @@ import {
   memoryStatsForUi,
   toMemoryItem,
 } from "../../lib/agent-memory-server";
-import { assrtPills, haisouPills, isEnvBackedValue, jevPills, llmPills, pansouPills, prowlarrPills, tmdbPills } from "../../lib/service-status";
+import {
+  animeSourcesPills,
+  assrtPills,
+  haisouPills,
+  hdhivePills,
+  isEnvBackedValue,
+  jevPills,
+  juyingPills,
+  llmPills,
+  nullbrPills,
+  onlineDocsPills,
+  pansouPills,
+  prowlarrPills,
+  tmdbPills,
+  xiaoyaPills,
+} from "../../lib/service-status";
+import { canAccountManageGlobalXiaoya, getXiaoyaConfigView } from "../../lib/xiaoya-runtime";
 import { PanSouConfigForm } from "../../components/pansou-config-form";
 import { StrmRootConfigForm } from "../../components/strm-root-config-form";
 import { getStrmRootSettingStatus } from "../../lib/strm-runtime";
@@ -79,6 +114,10 @@ import {
   getProwlarrConfig,
   HAISOU_API_KEY_SETTING_KEY,
   getHaisouApiKey,
+  getNullbrConfigView,
+  getOnlineDocsConfigView,
+  getAnimeSourcesConfigView,
+  getTransferFileFilterConfigView,
   resolveAgentModelConfig,
   getJevConfig,
   getJevBaseUrlOverride,
@@ -110,7 +149,7 @@ import { isDemoMode } from "../../lib/demo-mode";
 export default function SettingsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ w?: string }>;
+  searchParams: Promise<{ w?: string; hdhive_oauth?: string; reason?: string }>;
 }) {
   return (
     <div className="app-shell">
@@ -162,7 +201,7 @@ export default function SettingsPage({
                     <TmdbApiKeySection />
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
-                    <ResourceProviderSection />
+                    <ResourceProviderSection searchParams={searchParams} />
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <SubtitleSourceSection />
@@ -177,6 +216,12 @@ export default function SettingsPage({
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <QualityPreferenceSection />
                   </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <TransferFileFilterSection />
+                  </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <CommunityUnlockBudgetSection />
+                  </Suspense>
                 </>
               }
               patrol={
@@ -185,7 +230,16 @@ export default function SettingsPage({
                     <DailySweepSection />
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <CheckinCenterSection />
+                  </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <Pan115LifeSection />
+                  </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <MediaServerRefreshSection />
+                  </Suspense>
+                  <Suspense fallback={<div className="skeleton skeleton-heading" />}>
+                    <MediaServerAuditSection />
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <PushNotificationSection />
@@ -344,6 +398,50 @@ async function QualityPreferenceSection() {
         </div>
       </div>
       <SelectionPreferenceForm initial={initial} saved={savedSelection !== null && savedSelection !== undefined} />
+    </section>
+  );
+}
+
+async function TransferFileFilterSection() {
+  await connection();
+  const initialConfig = await getTransferFileFilterConfigView(await getCurrentAccountId());
+
+  return (
+    <section id="transfer-filter" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <Filter size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            转存文件硬过滤
+          </h2>
+          <p className="panel-note">
+            在资源转存落地与移入目标目录前按体积和文件名排除词强制拦截，避免预告片、样片或小体积假资源入库；电影默认最小 500 MB，剧集与动漫可设单集体积上下限（0 表示不限）
+          </p>
+        </div>
+      </div>
+      <TransferFilterForm initialConfig={initialConfig} />
+    </section>
+  );
+}
+
+async function CommunityUnlockBudgetSection() {
+  await connection();
+  const budgetView = await getCommunityUnlockBudgetView(await getCurrentAccountId());
+
+  return (
+    <section id="community-unlock-budget" className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+      <div className="panel-header">
+        <div>
+          <h2 className="panel-title">
+            <Coins size={16} aria-hidden style={{ verticalAlign: "-2px", marginRight: 8 }} />
+            社区按需解锁预算
+          </h2>
+          <p className="panel-note">
+            默认关闭自动积分解锁（仅免费延迟取链）；开启后受单次与单作品双上限约束，且社区死链自动启用 24 小时防复试保护，防止重复扣分与无效重试
+          </p>
+        </div>
+      </div>
+      <CommunityUnlockBudgetForm initialConfig={budgetView} />
     </section>
   );
 }
@@ -607,9 +705,50 @@ async function TmdbApiKeySection() {
 const PANSOU_SELF_HOST_TUTORIAL_URL =
   "https://github.com/fancydirty/mediary-scout/blob/main/docs/pansou-self-host.md";
 
-async function ResourceProviderSection() {
+const HDHIVE_OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  demo_mode: "❌ 演示模式不支持 HDHive OAuth 授权。",
+  rehearsal_blocked: "❌ 演练模式已禁用 HDHive OAuth 授权。",
+  unauthenticated: "❌ 登录会话已失效，请重新登录后再试。",
+  missing_state_cookie: "❌ HDHive OAuth 授权校验失败（缺少状态 Cookie），请重新发起授权。",
+  invalid_state_cookie: "❌ HDHive OAuth 授权校验失败（状态签名无效），请重新发起授权。",
+  state_expired: "❌ HDHive OAuth 授权已超时，请重新发起授权。",
+  state_mismatch: "state_mismatch",
+  account_mismatch: "❌ 当前登录账号与发起授权账号不一致，请重新发起授权。",
+  provider_denied: "❌ HDHive 授权已被拒绝或取消。",
+  missing_code: "❌ HDHive 回调缺少授权码，请重试。",
+  token_exchange_failed: "❌ HDHive 授权码换取令牌失败，请检查应用配置或网络后重试。",
+};
+
+function resolveHdhiveOauthCallbackNotice(
+  status?: string,
+  reason?: string,
+): string | null {
+  const normalizedStatus = status?.trim();
+  if (!normalizedStatus) {
+    return null;
+  }
+  if (normalizedStatus === "ok" || normalizedStatus === "success") {
+    return "ok";
+  }
+  if (normalizedStatus === "error" || normalizedStatus === "failed") {
+    const normalizedReason = reason?.trim() ?? "";
+    return HDHIVE_OAUTH_ERROR_MESSAGES[normalizedReason] ?? "error";
+  }
+  return null;
+}
+
+async function ResourceProviderSection({
+  searchParams,
+}: {
+  searchParams: Promise<{ w?: string; hdhive_oauth?: string; reason?: string }>;
+}) {
   await connection();
   const accountId = await getCurrentAccountId();
+  const { hdhive_oauth: hdhiveOauthStatus, reason: hdhiveOauthReason } = await searchParams;
+  const hdhiveOauthCallbackStatus = resolveHdhiveOauthCallbackNotice(
+    hdhiveOauthStatus,
+    hdhiveOauthReason,
+  );
   const repository = getAccountScopedSettings(accountId);
   const pansouBaseURL = (await repository.getSetting(PANSOU_BASE_URL_SETTING_KEY)) ?? "";
   const pansouHealth = (await repository.getSetting(PANSOU_HEALTH_SETTING_KEY)) ?? "";
@@ -627,6 +766,15 @@ async function ResourceProviderSection() {
   // connected drive supports it. Shown for legacy/env-only setups (no
   // connected_storages rows) so we never hide it from a working 115.
   const drives = await getAccountConnectedStorages();
+  const [nullbrView, xiaoyaView, canManageXiaoya, onlineDocsView, animeSourcesView, hdhiveView, juyingView] = await Promise.all([
+    getNullbrConfigView(accountId),
+    getXiaoyaConfigView(),
+    canAccountManageGlobalXiaoya(accountId),
+    getOnlineDocsConfigView(accountId),
+    getAnimeSourcesConfigView(accountId),
+    getHdhiveConfigView(accountId),
+    getJuyingConfigView(accountId),
+  ]);
   const showProwlarr = drives.length === 0 || drives.some((drive) => brandSupportsProwlarr(drive.provider));
   const isDesktop = resolveIsDesktop();
   const magnetBrands = brandsSupportingProwlarr().join(" / ");
@@ -735,6 +883,137 @@ async function ResourceProviderSection() {
           <ProwlarrConfigForm baseURL={prowlarrBaseURL} apiKeySet={prowlarrApiKeySet} />
         </ServiceBlock>
       ) : null}
+      <ServiceBlock
+        name="Nullbr 资源库"
+        pills={nullbrPills({
+          appIdSet: nullbrView.appIdSet,
+          apiKeySet: nullbrView.apiKeySet,
+          fromEnv: nullbrView.fromEnv,
+        })}
+        summary="按 TMDB 编号直查或关键词搜索 115 分享与磁力资源；仅在已连接 115 或支持磁力的网盘时参与检索。"
+        details={
+          <p>
+            Nullbr 提供稳定的结构化影视分享与磁力检索接口，需同时填写 App ID 与 API Key。优先按作品 TMDB ID 精确查询并自动筛选对应季，无精确匹配时自动回退关键词搜索。服务地址留空则使用官方默认地址或环境变量配置。
+          </p>
+        }
+      >
+        <NullbrConfigForm
+          appIdSet={nullbrView.appIdSet}
+          apiKeySet={nullbrView.apiKeySet}
+          initialBaseUrl={nullbrView.dbBaseUrl}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="小雅离线索引库"
+        pills={xiaoyaPills({
+          enabled: xiaoyaView.enabled,
+          lastResult: xiaoyaView.status.lastResult,
+          mountCount: xiaoyaView.status.mountCount,
+          entryCount: xiaoyaView.status.entryCount,
+          fromEnv: xiaoyaView.fromEnv,
+        })}
+        summary="实例级共享离线索引：流式增量拉取公开索引与挂载表并写入本地数据库，支持 115、夸克、123 分享链毫秒级匹配。"
+        details={
+          <p>
+            开启后后台会按设定周期基于 ETag 增量同步索引清单（仅在远端更新时写入数据库，默认地址为 https://ailg.ggbond.org，留空可回退环境变量或默认地址）。检索时优先结合豆瓣映射与归一化片名匹配。此项为全实例共享配置，仅站主或单用户模式管理员可修改与触发手动同步。
+          </p>
+        }
+      >
+        <XiaoyaConfigForm
+          initialEnabled={xiaoyaView.enabled}
+          initialBaseUrl={xiaoyaView.dbBaseUrl}
+          initialSyncIntervalHours={xiaoyaView.syncIntervalHours}
+          initialStatus={xiaoyaView.status}
+          canEdit={!isDemoMode() && canManageXiaoya}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="在线文档共享源"
+        pills={onlineDocsPills({
+          totalCount: onlineDocsView.sources.length,
+          enabledCount: onlineDocsView.sources.filter((item) => item.enabled).length,
+        })}
+        summary="直接解析腾讯文档与金山文档公开共享表格中的网盘分享与提取码，可为每份表格单独限定生效网盘。"
+        details={
+          <p>
+            支持添加多个腾讯文档（docs.qq.com）或金山文档（kdocs.cn）公开只读表格链接。检索时会在内存中短时缓存表格行，匹配片名及别名后提取分享链接与独立提取码，并仅输出命中该文档所选网盘且当前账号已连接网盘的候选资源。
+          </p>
+        }
+      >
+        <OnlineDocsConfigForm initialSources={onlineDocsView.sources} />
+      </ServiceBlock>
+      <ServiceBlock
+        name="动漫专源（AnimeGarden + Mikan）"
+        pills={animeSourcesPills({
+          enabled: animeSourcesView.enabled,
+          fromEnv: animeSourcesView.fromEnv,
+        })}
+        summary="专为新番与动画设计的双源磁力聚合；仅在作品类型为动漫且已连接支持磁力的网盘（115 / 123 / 光鸭）时触发。"
+        details={
+          <p>
+            开启后，遇到动漫类任务时同步请求 AnimeGarden 接口与蜜柑计划（Mikan）RSS 并按哈希去重合并。普通电影、剧集或未连接磁力网盘时不会发出任何请求。两个服务地址均可留空以沿用官方默认地址或环境变量。
+          </p>
+        }
+      >
+        <AnimeSourcesConfigForm
+          initialEnabled={animeSourcesView.enabled}
+          initialAnimeGardenBaseUrl={animeSourcesView.dbAnimeGardenBaseUrl}
+          initialMikanBaseUrl={animeSourcesView.dbMikanBaseUrl}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="HDHive（影巢）"
+        pills={hdhivePills({
+          enabled: hdhiveView.enabled,
+          authMode: hdhiveView.authMode,
+          tokenValid: hdhiveView.tokenValid,
+          fromEnv: hdhiveView.fromEnv,
+        })}
+        summary="社区影巢 OpenAPI 资源源：支持自有应用、OAuth 中转或手动令牌，按需延迟取链与可控积分解锁。"
+        details={
+          <p>
+            开启后可在搜索资源时从 HDHive（影巢）检索网盘分享。支持自有 OpenAPI 应用、自定义 OAuth Broker 中转与手动导入 Token 三种互不冲突的接入模式；付费积分资源默认绝不自动扣分，需在「获取偏好 → 社区按需解锁预算」中主动开启并设置预算上限。
+          </p>
+        }
+      >
+        <HdhiveConfigForm
+          initialEnabled={hdhiveView.enabled}
+          initialAuthMode={hdhiveView.authMode}
+          initialBaseUrl={hdhiveView.dbBaseUrl}
+          initialClientId={hdhiveView.clientId}
+          clientSecretSet={hdhiveView.clientSecretSet}
+          apiKeySet={hdhiveView.apiKeySet}
+          initialOauthBrokerUrl={hdhiveView.oauthBrokerUrl}
+          oauthBrokerSecretSet={hdhiveView.oauthBrokerSecretSet}
+          accessTokenSet={hdhiveView.accessTokenSet}
+          refreshTokenSet={hdhiveView.refreshTokenSet}
+          tokenExpiresAt={hdhiveView.tokenExpiresAt}
+          oauthCallbackStatus={hdhiveOauthCallbackStatus}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="聚影（JuYing）"
+        pills={juyingPills({
+          enabled: juyingView.enabled,
+          baseUrl: juyingView.baseUrl,
+          username: juyingView.username,
+          passwordSet: juyingView.passwordSet,
+          fromEnv: juyingView.fromEnv,
+        })}
+        summary="聚影站点 WebAPI 资源源：使用站内账号密码维持登录会话，按片名与 TMDB 编号检索网盘分享。"
+        details={
+          <p>
+            开启后搜索流程会自动登录你配置好的聚影站点并拉取网盘分享；密码仅保存在服务端，界面绝不回显明文。按需取链策略与 24 小时社区死链防复试保护均受「获取偏好 → 社区按需解锁预算」统一控制。
+          </p>
+        }
+      >
+        <JuyingConfigForm
+          initialEnabled={juyingView.enabled}
+          initialBaseUrl={juyingView.dbBaseUrl}
+          initialUsername={juyingView.username}
+          passwordSet={juyingView.passwordSet}
+        />
+      </ServiceBlock>
     </section>
   );
 }
@@ -1109,4 +1388,29 @@ async function DoubanWishSection() {
       />
     </section>
   );
+}
+
+async function CheckinCenterSection() {
+  await connection();
+  const accountId = await getCurrentAccountId();
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID || isDemoMode()) return null;
+  const overview = await getCheckinOverviewForAccount(accountId, { days: 14 });
+  return <CheckinCenterPanel initialOverview={overview} />;
+}
+
+async function Pan115LifeSection() {
+  await connection();
+  const accountId = await getCurrentAccountId();
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID || isDemoMode()) return null;
+  const overview = await getPan115LifeOverviewForAccount(accountId);
+  return <Pan115LifePanel initialOverview={overview} />;
+}
+
+async function MediaServerAuditSection() {
+  await connection();
+  if (!(await resolveCurrentIsOwner()) || isDemoMode()) return null;
+  const accountId = await getCurrentAccountId();
+  if (accountId === UNAUTHENTICATED_ACCOUNT_ID) return null;
+  const overview = await getMediaServerAuditOverview(accountId);
+  return <MediaServerAuditPanel initialOverview={overview} />;
 }

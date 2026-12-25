@@ -1808,9 +1808,19 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const expiresAt = input.permanent
       ? null
       : new Date(new Date(recordedAt).getTime() + (input.ttlMs ?? MAGNET_DEAD_LINK_TTL_MS)).toISOString();
-    // Idempotent: keep the first record (when it was first proven dead).
+    // 永久死链和未过期的软死链保持幂等；已过期的软死链再次失效时允许刷新 reason、expires_at 和 recorded_at。
     await this.pool.query(
-      "INSERT INTO dead_links (key, kind, reason, permanent, expires_at, recorded_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (key) DO NOTHING",
+      `INSERT INTO dead_links (key, kind, reason, permanent, expires_at, recorded_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (key) DO UPDATE SET
+         kind = EXCLUDED.kind,
+         reason = EXCLUDED.reason,
+         permanent = EXCLUDED.permanent,
+         expires_at = EXCLUDED.expires_at,
+         recorded_at = EXCLUDED.recorded_at
+       WHERE dead_links.permanent = false
+         AND dead_links.expires_at IS NOT NULL
+         AND dead_links.expires_at <= EXCLUDED.recorded_at`,
       [input.key, input.kind, input.reason, input.permanent, expiresAt, recordedAt],
     );
   }

@@ -4,6 +4,7 @@ import { Storage115Simulator } from "../src/acquisition-v2/storage-115-simulator
 import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import { RealResourceProviderV2 } from "../src/acquisition-v2/real-provider-adapter.js";
 import { CandidateRegistry } from "../src/acquisition-v2/candidate-registry.js";
+import { DEFAULT_TRANSFER_FILE_FILTER_CONFIG } from "../src/transfer-filter-config.js";
 import type { ResourceProvider } from "../src/ports.js";
 import type { ResourceSnapshot } from "../src/domain.js";
 
@@ -812,6 +813,7 @@ describe("TaskSandbox — replace: reject before transfer", () => {
     const sandbox = new TaskSandbox({
       provider: new FakeResourceProviderV2({ results: { film: [{ id: "good_share", title: "Film 2160p" }] } }),
       storage, stagingDirectoryId: movieDir, targetMovieDirectoryId: movieDir, need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
       replace: { requestedEpisodes: ["MOVIE"], hasMessages: true, untaggedMessages: 0, onReject: async () => {}, onReport: async () => {} },
     });
     await sandbox.captureProtectedFiles();
@@ -898,6 +900,7 @@ describe("TaskSandbox — replace: a failed attempt that still landed files", ()
     const sandbox = new TaskSandbox({
       provider: new FakeResourceProviderV2({ results: { film: [{ id: "good_share", title: "Film 2160p" }] } }),
       storage, stagingDirectoryId: movieDir, targetMovieDirectoryId: movieDir, need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
       replace: { requestedEpisodes: ["MOVIE"], hasMessages: true, untaggedMessages: 0, onReject: async () => {}, onReport: async (r) => { results.push(...r); } },
     });
     await sandbox.captureProtectedFiles();
@@ -1355,6 +1358,7 @@ describe("TaskSandbox — replace (movie: the movie dir is also staging)", () =>
       stagingDirectoryId: movieDir,
       targetMovieDirectoryId: movieDir,
       need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
       replace: {
         requestedEpisodes: ["MOVIE"],
         hasMessages: true,

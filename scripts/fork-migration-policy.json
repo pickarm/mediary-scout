@@ -35,7 +35,27 @@
     "PROWLARR_API_KEY",
     "HAISOU_API_KEY",
     "PANSOU_BASE_URL",
-    "REDIS_URL"
+    "REDIS_URL",
+    "NULLBR_APP_ID",
+    "NULLBR_API_KEY",
+    "NULLBR_BASE_URL",
+    "XIAOYA_BASE_URL",
+    "ANIME_GARDEN_BASE_URL",
+    "MIKAN_BASE_URL",
+    "HDHIVE_BASE_URL",
+    "HDHIVE_CLIENT_ID",
+    "HDHIVE_CLIENT_SECRET",
+    "HDHIVE_API_KEY",
+    "HDHIVE_ACCESS_TOKEN",
+    "HDHIVE_REFRESH_TOKEN",
+    "HDHIVE_OAUTH_BROKER_URL",
+    "HDHIVE_OAUTH_BROKER_SECRET",
+    "JUYING_BASE_URL",
+    "JUYING_USERNAME",
+    "JUYING_PASSWORD",
+    "QUARK_CHECKIN_KPS",
+    "QUARK_CHECKIN_SIGN",
+    "QUARK_CHECKIN_VCODE"
   ],
   "rehearsalAllowedEnv": [
     "PATH",
@@ -443,6 +463,110 @@
         "account_id", "mapping_id", "dir_path", "dir_modified", "entries_json", "indexed_at"
       ],
       "group": "strm",
+      "required": false
+    },
+    {
+      "id": "xiaoya_share_mounts",
+      "table": "xiaoya_share_mounts",
+      "columns": ["mount_path", "share_kind", "share_id", "share_pwd", "folder_id", "source_file", "synced_at"],
+      "group": "community",
+      "required": false
+    },
+    {
+      "id": "xiaoya_index_entries",
+      "table": "xiaoya_index_entries",
+      "columns": ["entry_key", "raw_title", "normalized_title", "douban_id", "media_type", "year", "share_kind", "mount_path", "share_id", "share_pwd", "folder_id", "entry_path", "file_size_bytes", "updated_at"],
+      "group": "community",
+      "required": false
+    },
+    {
+      "id": "community_unlock_cache",
+      "table": "community_unlock_cache",
+      "columns": [
+        "account_id",
+        "source",
+        "slug",
+        "tmdb_id",
+        "media_type",
+        "title_key",
+        "unlock_cost",
+        "status",
+        "unlocked_url",
+        "drive_brand",
+        "provider_payload",
+        "error_message",
+        "unlocked_at",
+        "expires_at",
+        "created_at",
+        "updated_at"
+      ],
+      "group": "community",
+      "required": false
+    },
+    {
+      "id": "checkin_logs",
+      "table": "checkin_logs",
+      "columns": [
+        "id",
+        "account_id",
+        "channel",
+        "checkin_date",
+        "status",
+        "trigger_source",
+        "reward_summary",
+        "error_message",
+        "attempt_count",
+        "details",
+        "started_at",
+        "finished_at",
+        "updated_at"
+      ],
+      "group": "community",
+      "required": false
+    },
+    {
+      "id": "pan115_life_cursors",
+      "table": "pan115_life_cursors",
+      "columns": [
+        "account_id",
+        "connected_storage_id",
+        "enabled",
+        "poll_interval_seconds",
+        "debounce_seconds",
+        "last_event_id",
+        "last_event_time",
+        "consecutive_405_count",
+        "cooldown_until",
+        "circuit_state",
+        "last_error",
+        "last_error_code",
+        "last_polled_at",
+        "last_success_at",
+        "last_event_count",
+        "updated_at"
+      ],
+      "group": "pan115-life",
+      "required": false
+    },
+    {
+      "id": "media_server_audit_state",
+      "table": "media_server_audit_state",
+      "columns": [
+        "account_id",
+        "server_kind",
+        "item_key",
+        "audit_kind",
+        "media_type",
+        "tmdb_id",
+        "season_number",
+        "signature",
+        "status",
+        "last_enqueued_at",
+        "last_workflow_run_id",
+        "payload",
+        "updated_at"
+      ],
+      "group": "media-server-audit",
       "required": false
     }
   ],

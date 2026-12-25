@@ -2,6 +2,7 @@ import {
   FallbackResourceProvider,
   PanSouResourceProvider,
   type ResourceProvider,
+  type ResourceSearchInput,
   type ResourceType,
 } from "@media-track/workflow";
 
@@ -118,7 +119,7 @@ export function observeHealth(
   report: (healthy: boolean) => void,
 ): ResourceProvider {
   return {
-    search: async (searchInput) => {
+    search: async (searchInput: ResourceSearchInput) => {
       try {
         const snapshot = await provider.search(searchInput);
         const status = snapshot.sourceHealth?.status ?? "healthy";

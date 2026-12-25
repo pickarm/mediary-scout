@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { TaskSandbox } from "../src/acquisition-v2/sandbox.js";
 import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import { Storage115Simulator } from "../src/acquisition-v2/storage-115-simulator.js";
+import { DEFAULT_TRANSFER_FILE_FILTER_CONFIG } from "../src/transfer-filter-config.js";
 
 describe("TaskSandbox.discardStaging — harnessed wholesale staging wipe (TV/anime)", () => {
   it("wipes the whole staging dir after the agent distributed what it needs; the season dir survives", async () => {
@@ -72,6 +73,7 @@ describe("TaskSandbox.flattenMovie — automatic video+subtitle extraction (movi
       stagingDirectoryId: movieDir,
       targetMovieDirectoryId: movieDir,
       need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
     });
     const search = await sandbox.searchResources("x");
     await sandbox.transferCandidate({ snapshotId: search.snapshot!.id, candidateId: "film" });
@@ -103,6 +105,7 @@ describe("TaskSandbox.flattenMovie — automatic video+subtitle extraction (movi
       stagingDirectoryId: movieDir,
       targetMovieDirectoryId: movieDir,
       need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
     });
     const search = await sandbox.searchResources("x");
     await sandbox.transferCandidate({ snapshotId: search.snapshot!.id, candidateId: "film" });

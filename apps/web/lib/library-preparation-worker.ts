@@ -24,6 +24,64 @@ interface NativeRunRow {
   title: string;
   aliases: unknown;
   year: number;
+  original_title: string | null;
+  origin_countries: unknown;
+  season_number: number | null;
+  audit_events: unknown;
+}
+
+/** 与 workflow-runtime.ts 的 extractPreparationSeasons 保持完全一致，确保提前准备入队与消费端 descriptor 对称。 */
+function extractPreparationSeasons(
+  mediaType: string,
+  seasonNumber: number | null,
+  auditEvents: unknown,
+): number[] | undefined {
+  if (mediaType === "movie") return undefined;
+  if (Array.isArray(auditEvents)) {
+    const queued = auditEvents.find(
+      (event): event is { type?: unknown; data?: { seasons?: unknown } } =>
+        typeof event === "object" && event !== null && (event as { type?: unknown }).type === "series_init_queued",
+    );
+    const rawSeasons = queued?.data?.seasons;
+    if (Array.isArray(rawSeasons)) {
+      const nums = rawSeasons
+        .map((item) =>
+          typeof item === "number"
+            ? item
+            : typeof item === "object" && item !== null && typeof (item as { seasonNumber?: unknown }).seasonNumber === "number"
+              ? (item as { seasonNumber: number }).seasonNumber
+              : Number.NaN,
+        )
+        .filter((n) => Number.isSafeInteger(n) && n >= 0 && n <= 1000);
+      if (nums.length > 0) {
+        return [...new Set(nums)];
+      }
+    }
+  }
+  if (seasonNumber !== null && Number.isSafeInteger(seasonNumber) && seasonNumber >= 0 && seasonNumber <= 1000) {
+    return [seasonNumber];
+  }
+  return undefined;
+}
+
+export function toPreparationPageRun(candidate: NativeRunRow) {
+  const seasons = extractPreparationSeasons(candidate.media_type, candidate.season_number, candidate.audit_events);
+  return {
+    workflowRunId: candidate.id,
+    accountId: candidate.account_id,
+    connectedStorageId: candidate.connected_storage_id === null || candidate.connected_storage_id === UNSCOPED_STORAGE ? null : candidate.connected_storage_id,
+    kind: candidate.workflow_kind,
+    status: candidate.workflow_status,
+    nextAttemptAt: candidate.next_attempt_at,
+    mediaType: candidate.media_type,
+    tmdbId: candidate.tmdb_id,
+    title: candidate.title,
+    aliases: candidate.aliases,
+    year: candidate.year,
+    ...(candidate.original_title ? { originalTitle: candidate.original_title } : {}),
+    ...(seasons !== undefined ? { seasons } : {}),
+    ...(candidate.origin_countries !== undefined && candidate.origin_countries !== null ? { originCountries: candidate.origin_countries } : {}),
+  };
 }
 
 /** Starts an independent bounded scanner/queue drain. It never claims workflow_runs. */
@@ -60,19 +118,7 @@ async function registerNextPage(): Promise<void> {
   if (rows.length === 0 || rows.length < PAGE_SIZE) cursor = "";
   else cursor = rows[rows.length - 1]!.id;
   if (isUpdateHoldActive(Date.now())) return;
-  const descriptorRows = rows.map((candidate) => ({
-    workflowRunId: candidate.id,
-    accountId: candidate.account_id,
-    connectedStorageId: candidate.connected_storage_id === null || candidate.connected_storage_id === UNSCOPED_STORAGE ? null : candidate.connected_storage_id,
-    kind: candidate.workflow_kind,
-    status: candidate.workflow_status,
-    nextAttemptAt: candidate.next_attempt_at,
-    mediaType: candidate.media_type,
-    tmdbId: candidate.tmdb_id,
-    title: candidate.title,
-    aliases: candidate.aliases,
-    year: candidate.year,
-  }));
+  const descriptorRows = rows.map(toPreparationPageRun);
   const descriptors = await resolveLibraryPreparationDescriptorsForPage(descriptorRows);
   for (const descriptor of descriptors) {
     if (isUpdateHoldActive(Date.now())) return;
@@ -93,7 +139,9 @@ export async function findPreparationNativeRunPage(pool: Pool, cursor: string, p
     `SELECT wr.id,wr.account_id,wr.connected_storage_id,wr.payload->>'kind' AS workflow_kind,
             wr.payload->>'status' AS workflow_status,wr.payload->>'nextAttemptAt' AS next_attempt_at,
             mt.payload->>'type' AS media_type,(mt.payload->>'tmdbId')::integer AS tmdb_id,
-            mt.payload->>'title' AS title,mt.payload->'aliases' AS aliases,(mt.payload->>'year')::integer AS year
+            mt.payload->>'title' AS title,mt.payload->'aliases' AS aliases,(mt.payload->>'year')::integer AS year,
+            mt.payload->>'originalTitle' AS original_title,mt.payload->'originCountries' AS origin_countries,
+            (ts.payload->>'seasonNumber')::integer AS season_number,wr.payload->'auditEvents' AS audit_events
        FROM workflow_runs wr
        JOIN tracked_seasons ts ON ts.id=wr.tracked_season_id AND ts.account_id=wr.account_id AND ts.connected_storage_id=wr.connected_storage_id
        JOIN media_titles mt ON mt.id=ts.media_title_id

@@ -151,6 +151,13 @@ export class ScanStoreInputError extends Error {
   constructor(message: string) { super(message); this.name = "ScanStoreInputError"; }
 }
 
+export interface AuthorizedSubdirRootInput {
+  directoryId: string;
+  name: string;
+  anchorRootId: string;
+  parentDirectoryId?: string | null;
+}
+
 /** PostgreSQL checkpoint store. Each page and all facts/children in it commit atomically. */
 export class PostgresScanStore implements ScanStore {
   private readonly pool: Pool;
@@ -340,6 +347,211 @@ export class PostgresScanStore implements ScanStore {
         [input.scope.accountId, input.scope.connectedStorageId, input.taskId, input.roots.length]);
       return (await this.selectTask(client, input.scope, input.taskId))!;
     });
+  }
+
+  /**
+   * 为 115 生活事件局部增量触发创建受严格祖先校验保护的子目录扫描任务：
+   * - 持 `FOR UPDATE` 行锁校验 `configuration` 完全一致；
+   * - 校验每个 `anchorRootId` 属于 `saved.sourceRoots`；
+   * - 若 `directoryId !== anchorRootId`，在事务内查 `library_scan_files` 向上溯源到 `anchorRootId`；
+   *   已知属于其他树时直接抛 `ScanStorageScopeError`；新建目录尚未入库则安全回退到已落库最近祖先或 `anchorRootId`。
+   */
+  async createAuthorizedSubdirTask(input: {
+    taskId: string;
+    scope: ScanScope;
+    configuration: ScanConfiguration;
+    subdirRoots: readonly AuthorizedSubdirRootInput[];
+    now: string;
+  }): Promise<ScanTask | null> {
+    if (!input.taskId.trim() || input.subdirRoots.length === 0) {
+      throw new ScanStoreInputError("task id and at least one subdir root are required");
+    }
+    await this.ensureSchema();
+    return this.withTransaction(async (client) => {
+      await this.assertOwnership(client, input.scope);
+      const config = await client.query<{ configuration: ScanConfiguration; matches: boolean }>(
+        "SELECT configuration,configuration=$4::jsonb AS matches FROM library_scan_configs WHERE account_id=$1 AND connected_storage_id=$2 AND config_id=$3 FOR UPDATE",
+        [
+          input.scope.accountId,
+          input.scope.connectedStorageId,
+          input.configuration.configId,
+          JSON.stringify(input.configuration),
+        ],
+      );
+      const saved = config.rows[0]?.configuration;
+      if (!saved || config.rows[0]?.matches !== true) {
+        throw new ScanStorageScopeError("扫描配置与已保存授权配置不匹配");
+      }
+
+      const savedRootsById = new Map(saved.sourceRoots.map((root) => [root.directoryId, root]));
+      const resolvedRootsMap = new Map<string, { directoryId: string; parentDirectoryId: string | null; path: string }>();
+
+      for (const subdir of input.subdirRoots) {
+        const dirId = subdir.directoryId.trim();
+        const anchorId = subdir.anchorRootId.trim();
+        if (!dirId || !subdir.name.trim() || !anchorId) {
+          throw new ScanStoreInputError("subdir root directoryId, name, and anchorRootId are required");
+        }
+        const anchorRoot = savedRootsById.get(anchorId);
+        if (!anchorRoot) {
+          throw new ScanStorageScopeError("子目录锚定的根目录不在已保存授权配置范围内");
+        }
+
+        if (dirId === anchorRoot.directoryId) {
+          resolvedRootsMap.set(anchorRoot.directoryId, {
+            directoryId: anchorRoot.directoryId,
+            parentDirectoryId: null,
+            path: anchorRoot.name,
+          });
+          continue;
+        }
+
+        const lineage = await this.verifyKnownDirectoryLineage(
+          client,
+          input.scope,
+          dirId,
+          anchorRoot.directoryId,
+        );
+        if (lineage.found) {
+          if (!lineage.descendsFromAnchor) {
+            throw new ScanStorageScopeError("目标子目录不在指定授权扫描根范围内");
+          }
+          resolvedRootsMap.set(dirId, {
+            directoryId: dirId,
+            parentDirectoryId: lineage.parentDirectoryId,
+            path: lineage.path || subdir.name,
+          });
+          continue;
+        }
+
+        // 目录尚未入库：仅在 parentDirectoryId 也能在库中溯源到 anchorRootId 时回退到最近祖先，否则回退 anchorRoot 本身
+        const parentId = subdir.parentDirectoryId?.trim() || "";
+        if (parentId && parentId !== anchorRoot.directoryId) {
+          const parentLineage = await this.verifyKnownDirectoryLineage(
+            client,
+            input.scope,
+            parentId,
+            anchorRoot.directoryId,
+          );
+          if (parentLineage.found) {
+            if (!parentLineage.descendsFromAnchor) {
+              throw new ScanStorageScopeError("目标子目录的父目录不在指定授权扫描根范围内");
+            }
+            resolvedRootsMap.set(parentId, {
+              directoryId: parentId,
+              parentDirectoryId: parentLineage.parentDirectoryId,
+              path: parentLineage.path || anchorRoot.name,
+            });
+            continue;
+          }
+        }
+
+        resolvedRootsMap.set(anchorRoot.directoryId, {
+          directoryId: anchorRoot.directoryId,
+          parentDirectoryId: null,
+          path: anchorRoot.name,
+        });
+      }
+
+      const existing = await this.selectTask(client, input.scope, input.taskId);
+      if (existing) {
+        if (existing.configId !== input.configuration.configId) {
+          throw new ScanStoreInputError("task id is already used by another configuration");
+        }
+        return existing;
+      }
+
+      const active = await client.query(
+        "SELECT 1 FROM library_scan_tasks WHERE account_id=$1 AND connected_storage_id=$2 AND config_id=$3 AND status IN ('queued','running','paused','cancelling') LIMIT 1",
+        [input.scope.accountId, input.scope.connectedStorageId, input.configuration.configId],
+      );
+      if (active.rowCount === 1) return null;
+
+      const resolvedRoots = [...resolvedRootsMap.values()];
+      await client.query(
+        "INSERT INTO library_scan_tasks (account_id,connected_storage_id,task_id,config_id,status,created_at,updated_at) VALUES ($1,$2,$3,$4,'queued',$5,$5)",
+        [input.scope.accountId, input.scope.connectedStorageId, input.taskId, input.configuration.configId, input.now],
+      );
+      for (const root of resolvedRoots) {
+        await client.query(
+          "INSERT INTO library_scan_directories (account_id,connected_storage_id,task_id,directory_id,parent_directory_id,path,next_page,status) VALUES ($1,$2,$3,$4,$5,$6,0,'pending') ON CONFLICT DO NOTHING",
+          [input.scope.accountId, input.scope.connectedStorageId, input.taskId, root.directoryId, root.parentDirectoryId, root.path],
+        );
+      }
+      await client.query(
+        "UPDATE library_scan_tasks SET directories_discovered=$4 WHERE account_id=$1 AND connected_storage_id=$2 AND task_id=$3",
+        [input.scope.accountId, input.scope.connectedStorageId, input.taskId, resolvedRoots.length],
+      );
+      return (await this.selectTask(client, input.scope, input.taskId))!;
+    });
+  }
+
+  private async verifyKnownDirectoryLineage(
+    client: PoolClient,
+    scope: ScanScope,
+    directoryId: string,
+    anchorRootId: string,
+  ): Promise<{ found: boolean; descendsFromAnchor: boolean; parentDirectoryId: string | null; path: string }> {
+    const first = await client.query<{
+      file_id: string;
+      parent_directory_id: string;
+      is_directory: boolean;
+      path: string;
+    }>(
+      "SELECT file_id,parent_directory_id,is_directory,path FROM library_scan_files WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=$3 LIMIT 1",
+      [scope.accountId, scope.connectedStorageId, directoryId],
+    );
+    const startRow = first.rows[0];
+    if (!startRow || !startRow.is_directory) {
+      return { found: false, descendsFromAnchor: false, parentDirectoryId: null, path: "" };
+    }
+
+    const visited = new Set<string>([directoryId]);
+    let cursorParent = startRow.parent_directory_id;
+    for (let depth = 0; depth < 64; depth += 1) {
+      if (cursorParent === anchorRootId) {
+        return {
+          found: true,
+          descendsFromAnchor: true,
+          parentDirectoryId: startRow.parent_directory_id || null,
+          path: startRow.path,
+        };
+      }
+      if (!cursorParent || cursorParent === "0" || visited.has(cursorParent)) {
+        return {
+          found: true,
+          descendsFromAnchor: false,
+          parentDirectoryId: startRow.parent_directory_id || null,
+          path: startRow.path,
+        };
+      }
+      visited.add(cursorParent);
+      const parentRes = await client.query<{
+        file_id: string;
+        parent_directory_id: string;
+        is_directory: boolean;
+      }>(
+        "SELECT file_id,parent_directory_id,is_directory FROM library_scan_files WHERE account_id=$1 AND connected_storage_id=$2 AND file_id=$3 LIMIT 1",
+        [scope.accountId, scope.connectedStorageId, cursorParent],
+      );
+      const parentRow = parentRes.rows[0];
+      if (!parentRow || !parentRow.is_directory) {
+        return {
+          found: true,
+          descendsFromAnchor: false,
+          parentDirectoryId: startRow.parent_directory_id || null,
+          path: startRow.path,
+        };
+      }
+      cursorParent = parentRow.parent_directory_id;
+    }
+
+    return {
+      found: true,
+      descendsFromAnchor: false,
+      parentDirectoryId: startRow.parent_directory_id || null,
+      path: startRow.path,
+    };
   }
 
   async getTask(scope: ScanScope, taskId: string): Promise<ScanTask | null> {

@@ -11,7 +11,19 @@
  */
 export const DEFAULT_LOCAL_ORIGIN = "http://localhost:3300";
 
-const HOST_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:(\d{1,5}))?$/i;
+const HOST_RE = /^(?:\[([0-9a-f:.]+)\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?$/i;
+
+function isValidIpv6Literal(address: string): boolean {
+  if (!address.includes(":")) {
+    return false;
+  }
+  try {
+    const parsed = new URL(`http://[${address}]`);
+    return parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]");
+  } catch {
+    return false;
+  }
+}
 
 export function resolveRequestOrigin(headers: {
   get(name: string): string | null;
@@ -31,14 +43,18 @@ export function resolveRequestOriginOrNull(headers: {
     .toLowerCase()
     .replace(/:$/, "");
   const proto = protoRaw === "https" ? "https" : "http";
-  const hostRaw = (
-    headers.get("x-forwarded-host")?.split(",")[0] ?? headers.get("host")
-  )?.trim();
+  const forwardedHost = headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const directHost = headers.get("host")?.split(",")[0]?.trim();
+  const hostRaw = forwardedHost || directHost || "";
   const match = hostRaw ? HOST_RE.exec(hostRaw) : null;
   if (match) {
+    const ipv6Address = match[1];
+    if (ipv6Address !== undefined && !isValidIpv6Literal(ipv6Address)) {
+      return null;
+    }
     // 端口还得落在合法区间：\d{1,5} 本身放行 :0 和 :99999，那种 origin 会被
     // 原样写进升级提示词，让冷启动的 agent 去连一个不存在的地址。
-    const port = match[3];
+    const port = match[2];
     if (port !== undefined) {
       const n = Number(port);
       if (!Number.isInteger(n) || n < 1 || n > 65535) return null;

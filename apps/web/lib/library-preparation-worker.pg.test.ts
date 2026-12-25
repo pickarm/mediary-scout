@@ -97,14 +97,10 @@ integration("native preparation discovery and consume", () => {
     expect(discovered.map((row) => row.connected_storage_id)).toContain("__unscoped__");
     expect(discovered.some((row) => row.account_id === noGuangYaAccountId)).toBe(false);
 
-    const descriptorRows = discovered.map((row) => ({
-      workflowRunId: row.id, accountId: row.account_id,
-      connectedStorageId: row.connected_storage_id === "__unscoped__" ? null : row.connected_storage_id,
-      kind: row.workflow_kind, status: row.workflow_status, nextAttemptAt: row.next_attempt_at,
-      mediaType: row.media_type, tmdbId: row.tmdb_id, title: row.title, aliases: row.aliases, year: row.year,
-    }));
+    const descriptorRows = discovered.map(workerRuntime.toPreparationPageRun);
     const descriptors = await workflowRuntime.resolveLibraryPreparationDescriptorsForPage(descriptorRows);
     expect(descriptors).toHaveLength(5);
+    expect(descriptors.every((descriptor) => Boolean(descriptor.originalTitle))).toBe(true);
     expect(descriptors.some((descriptor) => descriptor.workflowRunId === `z_invalid_${suffix}_year`)).toBe(false);
     expect(descriptors.map((descriptor) => descriptor.connectedStorageId)).toContain(firstStorageId);
     expect(descriptors.map((descriptor) => descriptor.connectedStorageId)).toContain(secondStorageId);
@@ -117,7 +113,15 @@ integration("native preparation discovery and consume", () => {
       store,
       context: { async refresh(job) {
         return {
-          target: { title: job.title, aliases: job.aliases, ...(job.year === undefined ? {} : { year: job.year }), searchConfigFingerprint: job.searchConfigFingerprint },
+          target: {
+            title: job.title,
+            aliases: job.aliases,
+            ...(job.year === undefined ? {} : { year: job.year }),
+            ...(job.originalTitle === undefined ? {} : { originalTitle: job.originalTitle }),
+            ...(job.seasons === undefined ? {} : { seasons: job.seasons }),
+            ...(job.originCountries === undefined ? {} : { originCountries: job.originCountries }),
+            searchConfigFingerprint: job.searchConfigFingerprint,
+          },
           searchLane: "other" as const, searchServiceKey: "fake-provider", aiServiceKey: "fake-jev",
           resourceProvider: { async search({ keyword, workflowRunId }) {
             searched.push(workflowRunId ?? "");

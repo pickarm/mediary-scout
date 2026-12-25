@@ -2,7 +2,7 @@ import pg from "pg";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LibraryScanScheduler } from "./scan-scheduler.js";
-import { PostgresScanStore } from "./scan-store.js";
+import { PostgresScanStore, ScanStorageScopeError } from "./scan-store.js";
 import { LibraryScanner, type ScanConfiguration, type ScanScope } from "./scanner.js";
 import { initializeWorkflowPostgresSchema } from "../postgres.js";
 
@@ -110,5 +110,75 @@ integration("PostgresLibraryScanScheduler", () => {
     expect(resumed).not.toContain("cancelled");
     expect((await store.getTask(scope, "paused"))?.status).toBe("paused");
     expect((await store.getTask(scope, "cancelled"))?.status).toBe("cancelled");
+  });
+
+  it("enforces ancestor lineage in createAuthorizedSubdirTask and rejects out-of-scope directories", async () => {
+    const { scope, config, store } = await fixture(false);
+    const rootId = config.sourceRoots[0]!.directoryId;
+
+    // 预写入一条已有扫描树中的子目录，以及一条属于其他未授权根目录的目录
+    await pool.query(
+      `INSERT INTO library_scan_files
+         (account_id, connected_storage_id, file_id, parent_directory_id, name, is_directory, size_bytes, path, modified_at)
+       VALUES
+         ($1, $2, 'subdir_authorized', $3, 'Season 01', true, NULL, 'Library/Season 01', NULL),
+         ($1, $2, 'subdir_foreign', 'other_root_999', 'Secret', true, NULL, 'Other/Secret', NULL)`,
+      [scope.accountId, scope.connectedStorageId, rootId],
+    );
+
+    // 1. 合法子目录溯源成功，直接以子目录创建扫描任务
+    const authorizedTask = await store.createAuthorizedSubdirTask({
+      taskId: "life-subdir-ok",
+      scope,
+      configuration: config,
+      subdirRoots: [{ directoryId: "subdir_authorized", name: "Season 01", anchorRootId: rootId }],
+      now: "2026-12-25T00:00:00.000Z",
+    });
+    expect(authorizedTask).not.toBeNull();
+    const dirs = await store.listTaskDirectories(scope, "life-subdir-ok", { limit: 10 });
+    expect(dirs.map((d) => d.directoryId)).toEqual(["subdir_authorized"]);
+    await store.transitionTaskStatus(scope, "life-subdir-ok", "queued", "cancelled", "2026-12-25T00:00:01.000Z");
+
+    // 2. 尚未入库的新子目录：若父目录在库中且属于授权根，安全回退至已落库最近祖先；否则回退 anchorRootId
+    const fallbackTask = await store.createAuthorizedSubdirTask({
+      taskId: "life-subdir-fallback",
+      scope,
+      configuration: config,
+      subdirRoots: [
+        {
+          directoryId: "brand_new_dir",
+          name: "NewShow",
+          anchorRootId: rootId,
+          parentDirectoryId: "subdir_authorized",
+        },
+      ],
+      now: "2026-12-25T00:01:00.000Z",
+    });
+    expect(fallbackTask).not.toBeNull();
+    const fallbackDirs = await store.listTaskDirectories(scope, "life-subdir-fallback", { limit: 10 });
+    expect(fallbackDirs.map((d) => d.directoryId)).toEqual(["subdir_authorized"]);
+    await store.transitionTaskStatus(scope, "life-subdir-fallback", "queued", "cancelled", "2026-12-25T00:01:01.000Z");
+
+    // 3. 属于其他未授权根目录的子目录必须抛 ScanStorageScopeError
+    await expect(
+      store.createAuthorizedSubdirTask({
+        taskId: "life-subdir-forbidden",
+        scope,
+        configuration: config,
+        subdirRoots: [{ directoryId: "subdir_foreign", name: "Secret", anchorRootId: rootId }],
+        now: "2026-12-25T00:02:00.000Z",
+      }),
+    ).rejects.toBeInstanceOf(ScanStorageScopeError);
+
+    // 4. anchorRootId 本身不在 saved.sourceRoots 中必须抛 ScanStorageScopeError
+    await expect(
+      store.createAuthorizedSubdirTask({
+        taskId: "life-anchor-forbidden",
+        scope,
+        configuration: config,
+        subdirRoots: [{ directoryId: "subdir_authorized", name: "Season 01", anchorRootId: "other_root_999" }],
+        now: "2026-12-25T00:02:00.000Z",
+      }),
+    ).rejects.toBeInstanceOf(ScanStorageScopeError);
   });
 });

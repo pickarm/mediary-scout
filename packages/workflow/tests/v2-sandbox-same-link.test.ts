@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { TaskSandbox } from "../src/acquisition-v2/sandbox.js";
 import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import { Storage115Simulator, type StorageV2 } from "../src/acquisition-v2/storage-115-simulator.js";
+import { DEFAULT_TRANSFER_FILE_FILTER_CONFIG } from "../src/transfer-filter-config.js";
 
 /**
  * One PanSou link shows up under two titles. The agent never sees the url, so
@@ -59,6 +60,7 @@ async function movieSandbox(options: {
     targetMovieDirectoryId: movieDir,
     need: ["MOVIE"],
     linkOf: options.linkOf,
+    transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
   });
   await sandbox.searchResources("film");
   return { sandbox };
@@ -300,6 +302,7 @@ async function aliasedSandbox(options: {
 /** A returns succeeded with nothing materialized — the status flag without files. */
 async function emptySuccessSandbox(kind: "tv" | "movie"): Promise<{ sandbox: TaskSandbox; snapshotId: string; transferred: string[] }> {
   const transferred: string[] = [];
+  let bLanded = false;
   const storage: StorageV2 = {
     async createDirectory() {
       return "dir";
@@ -307,11 +310,14 @@ async function emptySuccessSandbox(kind: "tv" | "movie"): Promise<{ sandbox: Tas
     async transferCandidate(input) {
       transferred.push(input.candidateId);
       if (input.candidateId === "a") return { status: "succeeded", materializedFileIds: [] };
+      bLanded = true;
       return { status: "succeeded", materializedFileIds: ["b-file"] };
     },
     candidateLinkKind: () => "share",
     async listTree() {
-      return [];
+      return bLanded
+        ? [{ id: "b-file", path: "B.mkv", sizeBytes: 1, isVideo: true, isSubtitle: false }]
+        : [];
     },
     async listSubdirectories() {
       return [];
@@ -337,7 +343,12 @@ async function emptySuccessSandbox(kind: "tv" | "movie"): Promise<{ sandbox: Tas
     provider,
     storage,
     stagingDirectoryId: "staging",
-    ...(kind === "movie" ? { targetMovieDirectoryId: "staging" } : { targetSeasonDirectoryIds: { 1: "season" } }),
+    ...(kind === "movie"
+      ? {
+          targetMovieDirectoryId: "staging",
+          transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
+        }
+      : { targetSeasonDirectoryIds: { 1: "season" } }),
     need: kind === "movie" ? ["MOVIE"] : ["S01E01"],
     linkOf: () => SAME,
   });

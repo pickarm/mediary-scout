@@ -911,10 +911,18 @@ export async function initializeNativeSchema(connectionString) {
   let base;
   let library;
   let strm;
+  let xiaoya;
+  let community;
+  let checkin;
+  let pan115Life;
   try {
     base = await import("@media-track/workflow");
     library = await import("@media-track/workflow/library");
     strm = await import("@media-track/workflow/strm");
+    xiaoya = await import("@media-track/workflow/xiaoya");
+    community = await import("@media-track/workflow/community");
+    checkin = await import("@media-track/workflow/checkin");
+    pan115Life = await import("@media-track/workflow/pan115-life");
   } catch (error) {
     throw new MigrationInputError(
       `无法加载原生 workflow 构建产物，请先执行 npm run build:workflow（${safeErrorMessage(error)}）`,
@@ -940,6 +948,10 @@ export async function initializeNativeSchema(connectionString) {
     await new library.PostgresAcquisitionNamingDatabase(pool).ensureSchema();
     await new library.PostgresOrganizedIndexStore(pool).ensureSchema();
     await new strm.PostgresStrmStore(pool).ensureSchema();
+    await new xiaoya.PostgresXiaoyaStore(pool).ensureSchema();
+    await new community.PostgresCommunityUnlockStore(pool).ensureSchema();
+    await new checkin.PostgresCheckinStore(pool).ensureSchema();
+    await new pan115Life.PostgresPan115LifeCursorStore(pool).ensureSchema();
   } finally {
     await pool.end();
   }

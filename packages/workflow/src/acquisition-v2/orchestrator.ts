@@ -1,12 +1,20 @@
+import { readCommunityCandidatePayload } from "../community/types.js";
+import type { CommunityUnlockStore } from "../community/unlock-cache-store.js";
 import { memoryTitleKey, type AgentMemory, type AgentMemoryStore } from "../agent-memory.js";
 import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
 import { getStorageBrand, isRegisteredStorageProvider, shortDriveLabel } from "../storage-brands.js";
 import type { LanguageModel } from "ai";
-import type { AgentDecision, AuditEvent, ResourceSnapshot, TransferAttempt } from "../domain.js";
-import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
+import { DEFAULT_ACCOUNT_ID, type AgentDecision, type AuditEvent, type MediaType, type ResourceSnapshot, type TransferAttempt } from "../domain.js";
+import type { AcquisitionDriveContext, ResourceProvider, SearchMediaContext, StorageExecutor } from "../ports.js";
+import type { TransferFileFilterConfig } from "../transfer-filter-config.js";
 import type { AcquisitionAgentResult } from "./agent-loop.js";
 import type { AgentToolEvent } from "./activity.js";
 import { CandidateRegistry } from "./candidate-registry.js";
+import {
+  createCandidateResolver,
+  type CandidateCommunityResolver,
+  type CommunityUnlockRuntimeDeps,
+} from "./candidate-resolver.js";
 import type { DeadLinkStore } from "./dead-links.js";
 import { linkHistoryByKey } from "./link-history.js";
 import { resourceLinkKey } from "./resource-link.js";
@@ -57,9 +65,19 @@ import {
  * workflow still owns resolving the handles (show/staging/season dirs) from the
  * media DB and persisting the trace.
  */
+export interface AcquisitionV2TargetMetadata {
+  /** 细分媒体类型（用于准确区分 tv 与 anime 等上下文场景） */
+  mediaType?: MediaType;
+  /** 作品原名 */
+  originalTitle?: string;
+  doubanId?: string;
+  imdbId?: string;
+  originCountries?: readonly string[];
+}
+
 export type AcquisitionV2Target =
-  | ({ kind: "tv" } & TvAnimeTarget)
-  | ({ kind: "movie" } & MovieTarget);
+  | ({ kind: "tv" } & TvAnimeTarget & AcquisitionV2TargetMetadata)
+  | ({ kind: "movie" } & MovieTarget & AcquisitionV2TargetMetadata);
 
 export interface RunAcquisitionV2Request {
   provider: ResourceProvider;
@@ -96,6 +114,14 @@ export interface RunAcquisitionV2Request {
   /** Filters known-dead candidates from search results before the agent sees them,
    *  and records newly-proven-dead links from failed transfers (#15). */
   deadLinkStore?: DeadLinkStore;
+  /** 所属账号 ID，用于社区解锁缓存隔离、积分预算校验与死链联动失效 */
+  accountId?: string;
+  /** 显式注入的社区延迟取链/解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包，由 orchestrator 结合目标作品绑定按需解析器 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库（仅用于网盘证实死链时联动失效旧缓存） */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   /** assrt token (Settings → 字幕来源). When set AND origin is non-CN AND the
    *  drive is 115, the orchestrator pre-warms a subtitle snapshot and the agent
    *  gets viewSubtitleSnapshot/transferSubtitle tools. Undefined/empty = no
@@ -180,6 +206,8 @@ export interface RunAcquisitionV2Request {
    *  When present, `MultiDriveStorageV2` owns the per-drive lazy directory lifecycle
    *  and routes transfers by candidate brand / explicit `storageId`. */
   multiDriveCoordinator?: MultiDriveStorageV2;
+  /** 转存文件体积上下限与排除词硬过滤配置；缺省由 TaskSandbox 使用默认保护规则。 */
+  transferFileFilter?: TransferFileFilterConfig;
   /** Filled with the sandbox reader as soon as the sandbox exists, including when
    *  the agent loop later throws. The harness cleanup reads it from `finally`. */
   unmovedStaging?: { read: (() => string[]) | null };
@@ -303,10 +331,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const searchProvider = request.jevJudge
     ? new JevPrefilterProvider({ inner: request.provider, target: jevTargetOf(request.target), judge: request.jevJudge })
     : request.provider;
+  const mediaContext = buildSearchMediaContext(request);
   const provider = new RealResourceProviderV2({
     provider: searchProvider,
     registry,
     workflowRunId: request.workflowRunId,
+    mediaContext,
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
     // Re-read on every search (closure over the collectors declared below; first
     // called only once the agent searches).
@@ -428,6 +458,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(memoryBinding ? { memory: memoryBinding } : {}),
     ...(protectExisting ? { protectExistingFiles: true } : {}),
     ...(request.stagingRecovery ? { stagingListDepth: JANITOR_LIST_DEPTH } : {}),
+    ...(request.transferFileFilter === undefined ? {} : { transferFileFilter: request.transferFileFilter }),
     ...(rejectedSource
       ? {
           isRejected: async (candidate: { id: string; title: string }) => {
@@ -944,6 +975,25 @@ function createStorageAdapter(
   if (request.multiDriveCoordinator) {
     return request.multiDriveCoordinator;
   }
+  const effectiveAccountId =
+    request.accountId ?? request.memory?.accountId ?? DEFAULT_ACCOUNT_ID;
+  const effectiveUnlockStore =
+    request.communityUnlockStore ?? request.communityUnlock?.unlockStore;
+  const effectiveCommunityResolver =
+    request.communityResolver ??
+    (request.communityUnlock
+      ? createCandidateResolver({
+          accountId: effectiveAccountId,
+          tmdbId: request.target.tmdbId ?? null,
+          mediaType: request.target.mediaType ?? request.target.kind,
+          title: request.target.title,
+          unlockStore: request.communityUnlock.unlockStore,
+          unlocker: request.communityUnlock.unlocker,
+          budget: request.communityUnlock.budget,
+          ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+        })
+      : undefined);
+
   if (request.drives && request.drives.length > 0 && !request.stagingRecovery) {
     let categoryKey: "tv" | "anime" | "movies" = "tv";
     if (request.target.kind === "movie") {
@@ -968,7 +1018,15 @@ function createStorageAdapter(
           executor: drive.storage,
           registry,
           workflowRunId: request.workflowRunId,
+          accountId: effectiveAccountId,
+          storageProvider: drive.provider,
           ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+          ...(effectiveCommunityResolver
+            ? { communityResolver: effectiveCommunityResolver }
+            : {}),
+          ...(effectiveUnlockStore
+            ? { communityUnlockStore: effectiveUnlockStore }
+            : {}),
         }),
       resolveCandidate: (candidateId) => {
         const c = registry.get(candidateId);
@@ -977,7 +1035,14 @@ function createStorageAdapter(
         const rawSize = c.providerPayload?.["sizeBytes"];
         const sizeBytes =
           typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
-        return { url, ...(sizeBytes === undefined ? {} : { sizeBytes }) };
+        const community = readCommunityCandidatePayload(c.providerPayload);
+        return {
+          url,
+          ...(sizeBytes === undefined ? {} : { sizeBytes }),
+          ...(community?.driveBrandHint ? { driveBrandHint: community.driveBrandHint } : {}),
+          ...(community?.requiresUnlock ? { requiresUnlock: true } : {}),
+          ...(community?.communitySource ? { communitySource: community.communitySource } : {}),
+        };
       },
     });
   }
@@ -985,7 +1050,15 @@ function createStorageAdapter(
     executor: request.executor,
     registry,
     workflowRunId: request.workflowRunId,
+    accountId: effectiveAccountId,
+    ...(request.storageProvider ? { storageProvider: request.storageProvider } : {}),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+    ...(effectiveCommunityResolver
+      ? { communityResolver: effectiveCommunityResolver }
+      : {}),
+    ...(effectiveUnlockStore
+      ? { communityUnlockStore: effectiveUnlockStore }
+      : {}),
   });
 }
 
@@ -1049,6 +1122,43 @@ export function parseSeasonNumberForOldFile(path: string, episode: string): numb
   if (fromPath) return Number(fromPath[1]);
   const fromEpisode = /^S(\d{2,})E\d{2,}$/.exec(episode);
   return fromEpisode ? Number(fromEpisode[1]) : undefined;
+}
+
+/** 根据编排入参构建透传至资源源的检索上下文。 */
+function buildSearchMediaContext(request: RunAcquisitionV2Request): SearchMediaContext {
+  const { target } = request;
+  const mediaType: MediaType =
+    target.mediaType ??
+    (target.kind === "movie"
+      ? "movie"
+      : request.searchProfile?.endsWith("-anime")
+        ? "anime"
+        : "tv");
+  const seasons =
+    target.kind === "tv" && target.seasons.length > 0 ? target.seasons : undefined;
+  const originCountries = target.originCountries ?? request.originCountries;
+  const year =
+    typeof target.year === "number" && Number.isFinite(target.year) && target.year > 0
+      ? target.year
+      : undefined;
+
+  return {
+    ...(typeof target.tmdbId === "number" && target.tmdbId > 0 ? { tmdbId: target.tmdbId } : {}),
+    ...(target.doubanId ? { doubanId: target.doubanId } : {}),
+    ...(target.imdbId ? { imdbId: target.imdbId } : {}),
+    mediaType,
+    title: target.title,
+    ...(target.originalTitle ? { originalTitle: target.originalTitle } : {}),
+    ...(target.aliases.length > 0 ? { aliases: target.aliases } : {}),
+    ...(year !== undefined ? { year } : {}),
+    ...(seasons
+      ? {
+          seasons,
+          ...(seasons.length === 1 && seasons[0] !== undefined ? { seasonNumber: seasons[0] } : {}),
+        }
+      : {}),
+    ...(originCountries && originCountries.length > 0 ? { originCountries } : {}),
+  };
 }
 
 /** The judge sees only what identifies the work: title, aliases, kind, and the

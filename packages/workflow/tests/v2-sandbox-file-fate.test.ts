@@ -7,6 +7,7 @@ import { Storage115Simulator, type SimTreeFile, type StorageV2 } from "../src/ac
 import { runAcquisitionV2 } from "../src/acquisition-v2/orchestrator.js";
 import { FakeStorageExecutor } from "../src/fakes.js";
 import { InMemoryWorkflowRepository } from "../src/repository.js";
+import { DEFAULT_TRANSFER_FILE_FILTER_CONFIG } from "../src/transfer-filter-config.js";
 import type { ResourceProvider } from "../src/ports.js";
 import type { VerifiedFile } from "../src/domain.js";
 
@@ -95,6 +96,7 @@ describe("reflection digest — what became of the transferred files", () => {
       stagingDirectoryId: movieDir,
       targetMovieDirectoryId: movieDir,
       need: ["MOVIE"],
+      transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
     });
     const snapshotId = (await sandbox.searchResources("film")).snapshot!.id;
     const transfer = await sandbox.transferCandidate({ snapshotId, candidateId: "film" });
@@ -240,6 +242,7 @@ async function flattenFateSandbox(removed: string[]): Promise<TaskSandbox> {
     stagingDirectoryId: "movie",
     targetMovieDirectoryId: "movie",
     need: ["MOVIE"],
+    transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
   });
   const snapshotId = (await sandbox.searchResources("film")).snapshot!.id;
   await sandbox.transferCandidate({ snapshotId, candidateId: "film" });
@@ -287,6 +290,7 @@ async function flattenMoveSandbox(options: {
     stagingDirectoryId: "movie",
     targetMovieDirectoryId: "movie",
     need: ["MOVIE"],
+    transferFileFilter: { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, movieMinSizeMb: 0 },
   });
   const snapshotId = (await sandbox.searchResources("film")).snapshot!.id;
   await sandbox.transferCandidate({ snapshotId, candidateId: "film" });

@@ -1,6 +1,6 @@
 import type { JevJudge, JevJudgeResult } from "../jev-judge.js";
 import type { ResourceSnapshot } from "../domain.js";
-import type { ResourceProvider } from "../ports.js";
+import type { ResourceProvider, SearchMediaContext } from "../ports.js";
 import {
   PostgresPreparationStore,
   type PreparationDescriptor,
@@ -15,6 +15,9 @@ export interface PreparationTarget {
   title: string;
   aliases: string[];
   year?: number;
+  originalTitle?: string;
+  seasons?: number[];
+  originCountries?: string[];
   searchConfigFingerprint: string;
 }
 /** Read-only metadata/config refresh port. Implementations must not probe storage or create executors. */
@@ -95,12 +98,28 @@ export class PreparationService {
       const { target } = context;
       if (!targetMatchesDescriptor(target, job)) { await this.options.store.stale(job, this.now()); return false; }
       if (!target.title.trim() || target.title.length > 300 || target.aliases.length > 20) throw new Error("PREPARATION_TARGET_INVALID");
-      // This deliberately performs only the original workflow's one raw title search.
+      if (target.originalTitle !== undefined && target.originalTitle.length > 300) throw new Error("PREPARATION_TARGET_INVALID");
+      // 仅执行与原工作流一致的裸片名搜索，并携带完整作品上下文供多源检索使用。
+      const mediaContext: SearchMediaContext = {
+        tmdbId: job.tmdbId,
+        mediaType: job.mediaType,
+        title: target.title,
+        aliases: target.aliases,
+        ...(target.originalTitle ? { originalTitle: target.originalTitle } : {}),
+        ...(target.year !== undefined ? { year: target.year } : {}),
+        ...(target.seasons ? { seasons: target.seasons } : {}),
+        ...(target.seasons && target.seasons.length === 1 ? { seasonNumber: target.seasons[0] } : {}),
+        ...(target.originCountries ? { originCountries: target.originCountries } : {}),
+      };
       const searchLane: Lane = context.searchLane === "pansou" ? "pansou" : "search";
       const searchKey = safeServiceKey(context.searchServiceKey);
       const snapshot = await withLane(`${searchLane}:${searchKey}`, searchLane === "pansou" ? this.limits.pansou : this.limits.search, async () => {
         if (stopped || !(await this.options.store.isLive(job))) return null;
-        return context.resourceProvider.search({ keyword: target.title, workflowRunId: job.workflowRunId });
+        return context.resourceProvider.search({
+          keyword: target.title,
+          workflowRunId: job.workflowRunId,
+          mediaContext,
+        });
       });
       if (!snapshot) return false;
       if (stopped || !(await this.options.store.isLive(job))) return false;
@@ -180,8 +199,16 @@ function targetMatchesDescriptor(target: PreparationTarget, job: PreparationDesc
   return target.searchConfigFingerprint === job.searchConfigFingerprint
     && target.title === job.title
     && target.year === job.year
-    && target.aliases.length === job.aliases.length
-    && target.aliases.every((alias, index) => alias === job.aliases[index]);
+    && target.originalTitle === job.originalTitle
+    && sameOptionalItems(target.aliases, job.aliases)
+    && sameOptionalItems(target.seasons, job.seasons)
+    && sameOptionalItems(target.originCountries, job.originCountries);
+}
+
+function sameOptionalItems<T>(a: readonly T[] | undefined, b: readonly T[] | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return a.length === b.length && a.every((item, index) => item === b[index]);
 }
 
 function bounded(value: number, min: number, max: number): number {

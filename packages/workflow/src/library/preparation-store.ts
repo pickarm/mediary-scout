@@ -13,6 +13,12 @@ export interface PreparationDescriptor {
   title: string;
   aliases: string[];
   year?: number;
+  /** 作品原名，供提前准备搜索透传至各资源源。 */
+  originalTitle?: string;
+  /** 跟踪季号列表，供资源源按季过滤与匹配。 */
+  seasons?: number[];
+  /** 制作国家/地区代码列表（如 ["JP"]、["CN"]）。 */
+  originCountries?: string[];
   searchConfigFingerprint: string;
 }
 export interface PreparedJevResult {
@@ -243,6 +249,9 @@ function validateDescriptor(value: PreparationDescriptor): void {
   if (!Number.isSafeInteger(value.tmdbId) || value.tmdbId < 1 || !["movie","tv","anime"].includes(value.mediaType)) throw new Error("PREPARATION_IDENTITY_INVALID");
   if (!value.title.trim() || value.title.length > 300 || value.aliases.length > 20 || value.aliases.some((alias) => typeof alias !== "string" || alias.length > 300) || value.searchConfigFingerprint.length < 8 || value.searchConfigFingerprint.length > 256) throw new Error("PREPARATION_DESCRIPTOR_INVALID");
   if (value.year !== undefined && (!Number.isInteger(value.year) || value.year < 1800 || value.year > 2200)) throw new Error("PREPARATION_YEAR_INVALID");
+  if (value.originalTitle !== undefined && (typeof value.originalTitle !== "string" || value.originalTitle.length > 300)) throw new Error("PREPARATION_DESCRIPTOR_INVALID");
+  if (value.seasons !== undefined && (!Array.isArray(value.seasons) || value.seasons.length > 100 || value.seasons.some((season) => !Number.isSafeInteger(season) || season < 0 || season > 1000))) throw new Error("PREPARATION_DESCRIPTOR_INVALID");
+  if (value.originCountries !== undefined && (!Array.isArray(value.originCountries) || value.originCountries.length > 20 || value.originCountries.some((country) => typeof country !== "string" || !country.trim() || country.length > 16))) throw new Error("PREPARATION_DESCRIPTOR_INVALID");
   if (Buffer.byteLength(JSON.stringify(value), "utf8") > 8192) throw new Error("PREPARATION_DESCRIPTOR_TOO_LARGE");
 }
 export { validateDescriptor as validatePreparationDescriptor };
@@ -256,6 +265,9 @@ function toStoredDescriptor(value: PreparationDescriptor): PreparationDescriptor
     title: value.title,
     aliases: [...value.aliases],
     ...(value.year === undefined ? {} : { year: value.year }),
+    ...(value.originalTitle === undefined ? {} : { originalTitle: value.originalTitle }),
+    ...(value.seasons === undefined ? {} : { seasons: [...value.seasons] }),
+    ...(value.originCountries === undefined ? {} : { originCountries: [...value.originCountries] }),
     searchConfigFingerprint: value.searchConfigFingerprint,
   };
 }

@@ -25,6 +25,12 @@ import {
 } from "../agent-memory.js";
 import { indexSubtitleFiles, selectSubtitleChunk } from "./subtitle-renewal.js";
 import { candidateDriveLabel } from "./resource-link.js";
+import {
+  DEFAULT_TRANSFER_FILE_FILTER_CONFIG,
+  normalizeTransferFileFilterConfig,
+  type TransferFileFilterConfig,
+} from "../transfer-filter-config.js";
+import { evaluateTransferFileFilter } from "./transfer-file-filter.js";
 
 /** Quality / subtitle / source tokens that PanSou share titles almost never carry,
  *  so appending them collapses recall (实测归零). Case-insensitive; word-ish so
@@ -363,6 +369,8 @@ export interface TaskSandboxOptions {
   /** Listings of the staging directory use this maxDepth. A recovery sets
    *  JANITOR_LIST_DEPTH. Absent: the storage default (ordinary runs). */
   stagingListDepth?: number;
+  /** 转存文件硬过滤规则；缺省使用 DEFAULT_TRANSFER_FILE_FILTER_CONFIG（含电影 500MB 与预告片默认保护）。 */
+  transferFileFilter?: TransferFileFilterConfig;
 }
 
 /** What the models see of a memory entry (no persistence identifiers). */
@@ -551,6 +559,9 @@ export class TaskSandbox {
   private readonly isRejected: TaskSandboxOptions["isRejected"];
   private readonly protectExistingFiles: boolean;
   private readonly stagingListDepth: number | undefined;
+  private readonly transferFileFilter: TransferFileFilterConfig;
+  /** 本次运行中已被硬过滤拦截的文件 ID（部分过滤或清理失败时防止误移入或提级）。 */
+  private readonly filteredOutFileIds = new Set<string>();
   /** Set once captureProtectedFiles has listed the target dirs (see assertRejectedFirst). */
   private protectedCaptured = false;
   /** Replace runs: every file in a target dir when the run started (the user's
@@ -631,6 +642,12 @@ export class TaskSandbox {
     this.linkOf = options.linkOf;
     this.protectExistingFiles = options.protectExistingFiles === true;
     this.stagingListDepth = options.stagingListDepth;
+    this.transferFileFilter = options.transferFileFilter
+      ? normalizeTransferFileFilterConfig(options.transferFileFilter)
+      : {
+          ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG,
+          excludeKeywords: [...DEFAULT_TRANSFER_FILE_FILTER_CONFIG.excludeKeywords],
+        };
   }
 
   /** A listing. The staging directory of a recovery is walked to the depth the
@@ -667,6 +684,10 @@ export class TaskSandbox {
    *  dirs, even single-season, so their staging is a separate directory. */
   private isMovieRun(): boolean {
     return this.movieDir !== undefined && this.seasonDirs.size === 0;
+  }
+
+  private filterMediaKind(): "movie" | "tv" {
+    return this.isMovieRun() ? "movie" : "tv";
   }
 
   /** Remember which candidate materialized which files this run (reportReplacement
@@ -1199,6 +1220,7 @@ export class TaskSandbox {
   private async cleanupJunkMaterializedFiles(
     fileIds: readonly string[],
     stagingSnapshot: readonly SimTreeFile[],
+    filteredIds?: ReadonlySet<string>,
   ): Promise<string[]> {
     if (!this.storage || !this.stagingDirectoryId || fileIds.length === 0) return [];
     const requested = new Set(fileIds);
@@ -1207,7 +1229,7 @@ export class TaskSandbox {
         (file) =>
           requested.has(file.id) &&
           !this.protectedFiles.has(file.id) &&
-          (!file.isVideo || file.sizeBytes <= 0),
+          (!file.isVideo || file.sizeBytes <= 0 || Boolean(filteredIds?.has(file.id))),
       )
       .map((file) => file.id);
     if (removable.length === 0) return [];
@@ -1367,9 +1389,86 @@ export class TaskSandbox {
     } else if (attempt.status === "succeeded" || attempt.materializedFileIds.length > 0) {
       const check = inspectLandedVideo(attempt, staging);
       if (check.valid) {
-        this.succeededCandidates.add(input.candidateId);
-        this.recordMaterialized(input.candidateId, attempt.materializedFileIds);
-        this.keepLink(input.candidateId);
+        const materializedSet = new Set(attempt.materializedFileIds);
+        const materializedFiles = staging.filter((file) => materializedSet.has(file.id));
+        const filterEval = evaluateTransferFileFilter(
+          materializedFiles,
+          this.filterMediaKind(),
+          this.transferFileFilter,
+        );
+        if (filterEval.allVideosFilteredOut) {
+          this.releaseLink(input.candidateId);
+          const filteredIds = filterEval.filteredVideos.map((item) => item.file.id);
+          const filteredIdSet = new Set(filteredIds);
+          for (const id of filteredIds) this.filteredOutFileIds.add(id);
+          const removedIds = await this.cleanupJunkMaterializedFiles(
+            attempt.materializedFileIds,
+            staging,
+            filteredIdSet,
+          );
+          if (removedIds.length > 0) {
+            const removedSet = new Set(removedIds);
+            staging = staging.filter((file) => !removedSet.has(file.id));
+          }
+          const detailSummary = filterEval.filteredVideos
+            .map((item) => `${item.file.path}（${item.reason}）`)
+            .join("；");
+          landingWarning = `本次落盘文件全部未通过硬过滤（${detailSummary}），已判定无有效正片落地并清理残留。请立即顺延尝试下一顺位候选（包括切换其他可用网盘）。`;
+          this.auditEvents.push({
+            type: "transfer_file_filtered_out",
+            message: `候选 ${input.candidateId} 转存文件全部被硬过滤拦截：${detailSummary}`,
+            data: {
+              candidateId: input.candidateId,
+              filteredCount: filterEval.filteredVideos.length,
+              filteredFiles: filterEval.filteredVideos.map((item) => ({
+                id: item.file.id,
+                path: item.file.path,
+                sizeBytes: item.file.sizeBytes,
+                reason: item.reason,
+              })),
+            },
+          });
+          this.recordCandidateFailure({
+            candidateId: input.candidateId,
+            driveLabel: driveInfo?.label,
+            reason: landingWarning,
+          });
+        } else if (filterEval.filteredVideos.length > 0) {
+          const filteredIds = filterEval.filteredVideos.map((item) => item.file.id);
+          const filteredIdSet = new Set(filteredIds);
+          for (const id of filteredIds) this.filteredOutFileIds.add(id);
+          const removedIds = await this.cleanupJunkMaterializedFiles(
+            filteredIds,
+            staging,
+            filteredIdSet,
+          );
+          if (removedIds.length > 0) {
+            const removedSet = new Set(removedIds);
+            staging = staging.filter((file) => !removedSet.has(file.id));
+          }
+          const keptMaterializedIds = attempt.materializedFileIds.filter(
+            (id) => !filteredIdSet.has(id),
+          );
+          const detailSummary = filterEval.filteredVideos
+            .map((item) => `${item.file.path}（${item.reason}）`)
+            .join("；");
+          this.auditEvents.push({
+            type: "transfer_file_partial_filtered",
+            message: `候选 ${input.candidateId} 已保留正片并清理 ${filterEval.filteredVideos.length} 个被过滤视频文件：${detailSummary}`,
+            data: {
+              candidateId: input.candidateId,
+              filteredCount: filterEval.filteredVideos.length,
+              keptVideoCount: filterEval.keptVideos.length,
+            },
+          });
+          this.succeededCandidates.add(input.candidateId);
+          this.recordMaterialized(input.candidateId, keptMaterializedIds);
+          this.keepLink(input.candidateId);
+        } else {
+          this.succeededCandidates.add(input.candidateId);
+          this.recordMaterialized(input.candidateId, attempt.materializedFileIds);
+          this.keepLink(input.candidateId);
+        }
       } else {
         // 验货未通过（空包/纯垃圾/回读滞后）：严禁提前写入 succeededCandidates，
         // 防止击穿替换任务的 SANDBOX_REPLACEMENT_NOT_LANDED 防伪门禁。
@@ -1582,12 +1681,14 @@ export class TaskSandbox {
       }
 
       if (attempt.status === "succeeded") {
-        const stagingAfter = await this.listTreeOf(this.stagingDirectoryId);
+        let stagingAfter = await this.listTreeOf(this.stagingDirectoryId);
         const hasMoreCandidates = i < input.candidateIds.length - 1;
+        // 只要本次转存声明了物化文件，无论是否单候选/末条候选或目录回读暂为空，
+        // 都必须执行落盘验货与硬过滤，防止回读滞后或违规文件被直接放行。
         const shouldEnforceLandingVideo =
           multiDrive ||
           hasMoreCandidates ||
-          (attempt.materializedFileIds.length > 0 && stagingAfter.length > 0);
+          attempt.materializedFileIds.length > 0;
         const check = inspectLandedVideo(attempt, stagingAfter);
         if (shouldEnforceLandingVideo && !check.valid) {
           this.releaseLink(candidateId);
@@ -1613,14 +1714,78 @@ export class TaskSandbox {
           recordAttemptFailure(candidateId, driveInfo?.label, detail);
           continue;
         }
+        let keptMaterializedIds = attempt.materializedFileIds;
+        if (check.valid) {
+          const materializedSet = new Set(attempt.materializedFileIds);
+          const materializedFiles = stagingAfter.filter((file) => materializedSet.has(file.id));
+          const filterEval = evaluateTransferFileFilter(
+            materializedFiles,
+            this.filterMediaKind(),
+            this.transferFileFilter,
+          );
+          if (filterEval.allVideosFilteredOut) {
+            this.releaseLink(candidateId);
+            const filteredIds = filterEval.filteredVideos.map((item) => item.file.id);
+            const filteredIdSet = new Set(filteredIds);
+            for (const id of filteredIds) this.filteredOutFileIds.add(id);
+            await this.cleanupJunkMaterializedFiles(
+              attempt.materializedFileIds,
+              stagingAfter,
+              filteredIdSet,
+            );
+            const detailSummary = filterEval.filteredVideos
+              .map((item) => `${item.file.path}（${item.reason}）`)
+              .join("；");
+            const filterReason = `落盘硬过滤拦截（无有效正片）：${detailSummary}`;
+            this.auditEvents.push({
+              type: "transfer_file_filtered_out",
+              message: `候选 ${candidateId} 转存文件全部被硬过滤拦截：${detailSummary}`,
+              data: {
+                candidateId,
+                filteredCount: filterEval.filteredVideos.length,
+              },
+            });
+            recordAttemptFailure(candidateId, driveInfo?.label, filterReason);
+            continue;
+          }
+          if (filterEval.filteredVideos.length > 0) {
+            const filteredIds = filterEval.filteredVideos.map((item) => item.file.id);
+            const filteredIdSet = new Set(filteredIds);
+            for (const id of filteredIds) this.filteredOutFileIds.add(id);
+            const removedIds = await this.cleanupJunkMaterializedFiles(
+              filteredIds,
+              stagingAfter,
+              filteredIdSet,
+            );
+            if (removedIds.length > 0) {
+              const removedSet = new Set(removedIds);
+              stagingAfter = stagingAfter.filter((file) => !removedSet.has(file.id));
+            }
+            keptMaterializedIds = attempt.materializedFileIds.filter(
+              (id) => !filteredIdSet.has(id),
+            );
+            const detailSummary = filterEval.filteredVideos
+              .map((item) => `${item.file.path}（${item.reason}）`)
+              .join("；");
+            this.auditEvents.push({
+              type: "transfer_file_partial_filtered",
+              message: `候选 ${candidateId} 已保留正片并清理 ${filterEval.filteredVideos.length} 个被过滤视频文件：${detailSummary}`,
+              data: {
+                candidateId,
+                filteredCount: filterEval.filteredVideos.length,
+                keptVideoCount: filterEval.keptVideos.length,
+              },
+            });
+          }
+        }
         attempts.push({
           candidateId,
           status: "succeeded",
           ...(attempt.providerMessage ? { providerMessage: attempt.providerMessage } : {}),
         });
         this.succeededCandidates.add(candidateId);
-        this.recordMaterialized(candidateId, attempt.materializedFileIds);
-        if (attempt.materializedFileIds.length > 0) this.keepLink(candidateId);
+        this.recordMaterialized(candidateId, keptMaterializedIds);
+        if (keptMaterializedIds.length > 0) this.keepLink(candidateId);
         else this.releaseLink(candidateId);
         transferredCandidateId = candidateId;
         this.lastFailedAttempt = null;
@@ -1632,14 +1797,73 @@ export class TaskSandbox {
         };
       }
 
-      // Failed-but-landed (quark) counts only if landing verification confirms valid video.
+      // Failed-but-landed (quark) counts only if landing verification + hard filter confirm valid video.
+      let attemptProviderMessage = attempt.providerMessage;
       if (attempt.materializedFileIds.length > 0) {
         const stagingAfter = await this.listTreeOf(this.stagingDirectoryId);
         const check = inspectLandedVideo(attempt, stagingAfter);
         if (check.valid) {
-          this.succeededCandidates.add(candidateId);
-          this.recordMaterialized(candidateId, attempt.materializedFileIds);
-          this.keepLink(candidateId);
+          const materializedSet = new Set(attempt.materializedFileIds);
+          const materializedFiles = stagingAfter.filter((file) => materializedSet.has(file.id));
+          const filterEval = evaluateTransferFileFilter(
+            materializedFiles,
+            this.filterMediaKind(),
+            this.transferFileFilter,
+          );
+          if (filterEval.allVideosFilteredOut) {
+            this.releaseLink(candidateId);
+            const filteredIds = filterEval.filteredVideos.map((item) => item.file.id);
+            const filteredIdSet = new Set(filteredIds);
+            for (const id of filteredIds) this.filteredOutFileIds.add(id);
+            await this.cleanupJunkMaterializedFiles(
+              attempt.materializedFileIds,
+              stagingAfter,
+              filteredIdSet,
+            );
+            const detailSummary = filterEval.filteredVideos
+              .map((item) => `${item.file.path}（${item.reason}）`)
+              .join("；");
+            attemptProviderMessage = `落盘硬过滤拦截（无有效正片）：${detailSummary}`;
+            this.auditEvents.push({
+              type: "transfer_file_filtered_out",
+              message: `候选 ${candidateId} 转存文件全部被硬过滤拦截：${detailSummary}`,
+              data: {
+                candidateId,
+                filteredCount: filterEval.filteredVideos.length,
+              },
+            });
+          } else if (filterEval.filteredVideos.length > 0) {
+            const filteredIds = filterEval.filteredVideos.map((item) => item.file.id);
+            const filteredIdSet = new Set(filteredIds);
+            for (const id of filteredIds) this.filteredOutFileIds.add(id);
+            await this.cleanupJunkMaterializedFiles(
+              filteredIds,
+              stagingAfter,
+              filteredIdSet,
+            );
+            const keptMaterializedIds = attempt.materializedFileIds.filter(
+              (id) => !filteredIdSet.has(id),
+            );
+            const detailSummary = filterEval.filteredVideos
+              .map((item) => `${item.file.path}（${item.reason}）`)
+              .join("；");
+            this.auditEvents.push({
+              type: "transfer_file_partial_filtered",
+              message: `候选 ${candidateId} 已保留正片并清理 ${filterEval.filteredVideos.length} 个被过滤视频文件：${detailSummary}`,
+              data: {
+                candidateId,
+                filteredCount: filterEval.filteredVideos.length,
+                keptVideoCount: filterEval.keptVideos.length,
+              },
+            });
+            this.succeededCandidates.add(candidateId);
+            this.recordMaterialized(candidateId, keptMaterializedIds);
+            this.keepLink(candidateId);
+          } else {
+            this.succeededCandidates.add(candidateId);
+            this.recordMaterialized(candidateId, attempt.materializedFileIds);
+            this.keepLink(candidateId);
+          }
         } else {
           this.releaseLink(candidateId);
           if (check.status === "junk") {
@@ -1661,7 +1885,7 @@ export class TaskSandbox {
       attempts.push({
         candidateId,
         status: attempt.status,
-        ...(attempt.providerMessage ? { providerMessage: attempt.providerMessage } : {}),
+        ...(attemptProviderMessage ? { providerMessage: attemptProviderMessage } : {}),
       });
 
       // Layer-1: stop on systemic block in single-drive mode (or when no alternative
@@ -1712,7 +1936,7 @@ export class TaskSandbox {
         break;
       }
 
-      const failReason = attempt.providerMessage?.trim() || "转存失败，未落盘文件";
+      const failReason = attemptProviderMessage?.trim() || "转存失败，未落盘文件";
       pendingFallback = { candidateId, driveLabel: driveInfo?.label, reason: failReason };
       this.recordCandidateFailure({ candidateId, driveLabel: driveInfo?.label, reason: failReason });
     }
@@ -1779,13 +2003,20 @@ export class TaskSandbox {
         `MOVE_NOT_DONE: these files did NOT move (${ids.join(", ")}). Do not markObtained their episodes this run — they are still only in staging. ${reason}`,
       );
     }
+    const allRequestedIds = resolved.flatMap((move) => move.fileIds);
+    const filteredHit = allRequestedIds.filter((fileId) => this.filteredOutFileIds.has(fileId));
+    if (filteredHit.length > 0) {
+      throw new Error(
+        `SANDBOX_FILES_FILTERED_OUT: ${filteredHit.join(",")} 已被转存硬过滤规则拦截，禁止移入目标目录`,
+      );
+    }
     const stagingIds = new Set(stagingTree.map((file) => file.id));
-    const outOfScope = resolved.flatMap((move) => move.fileIds).filter((fileId) => !stagingIds.has(fileId));
+    const outOfScope = allRequestedIds.filter((fileId) => !stagingIds.has(fileId));
     if (outOfScope.length > 0) {
       throw new Error(`SANDBOX_FILES_NOT_IN_STAGING: ${outOfScope.join(",")}`);
     }
     // A movie's staging IS its movie dir, so the old film sits "in staging" too.
-    this.assertNotProtected(resolved.flatMap((move) => move.fileIds));
+    this.assertNotProtected(allRequestedIds);
     // Hold every validated id before the first move. A throw on season 1 must not
     // leave season 2's files unmarked — the loop never reaches them.
     for (const fileId of resolved.flatMap((move) => move.fileIds)) {
@@ -1955,8 +2186,13 @@ export class TaskSandbox {
     const tree = await this.listTreeOf(root);
     // Replace run: the old film (and anything beside it) stays exactly where it was —
     // it is neither lifted nor swept away with a wrapper.
+    // 同时显式排除已被硬过滤拦截的文件，防止误提级进入电影根目录。
     const nested = tree.filter(
-      (file) => (file.isVideo || file.isSubtitle) && file.path.includes("/") && !this.protectedFiles.has(file.id),
+      (file) =>
+        (file.isVideo || file.isSubtitle) &&
+        file.path.includes("/") &&
+        !this.protectedFiles.has(file.id) &&
+        !this.filteredOutFileIds.has(file.id),
     );
     // 115 answers ok:false with { moved: [] }. Those files are still inside the
     // wrapper; deleting the wrapper would delete the film.
@@ -1965,14 +2201,20 @@ export class TaskSandbox {
       : (await this.storage.moveFiles({ fileIds: nested.map((file) => file.id), targetDirectoryId: root })).moved;
     const liftedIds = new Set(moved);
     const unlifted = nested.filter((file) => !liftedIds.has(file.id));
-    const protectedPaths = tree.filter((file) => this.protectedFiles.has(file.id)).map((file) => file.path);
+    const preservedPaths = tree
+      .filter(
+        (file) =>
+          this.protectedFiles.has(file.id) ||
+          (file.isVideo && !this.filteredOutFileIds.has(file.id) && !liftedIds.has(file.id)),
+      )
+      .map((file) => file.path);
     for (const wrapper of await this.storage.listSubdirectories({ directoryId: root })) {
       // 115 lists subdirectories recursively, parents before children. Removing a
       // wrapper deletes its subtree, so a nested path is already gone — removing it
       // next throws WRITE_SCOPE_VIOLATION on a movie dir that is already clean.
       if (wrapper.path.includes("/")) continue;
-      if (protectedPaths.some((path) => path.startsWith(`${wrapper.path}/`))) continue;
       const prefix = `${wrapper.path}/`;
+      if (preservedPaths.some((path) => path.startsWith(prefix))) continue;
       if (unlifted.some((file) => file.path.startsWith(prefix))) continue;
       const removed = await this.storage.removeDirectory({ directoryId: wrapper.id });
       // Real drives return the directory id, not the file ids that went with it.

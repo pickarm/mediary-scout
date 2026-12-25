@@ -11,6 +11,12 @@ import {
   type RunAcquisitionV2Result,
 } from "./acquisition-v2/orchestrator.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
+import type { TransferFileFilterConfig } from "./transfer-filter-config.js";
+import type { CommunityUnlockStore } from "./community/unlock-cache-store.js";
+import type {
+  CandidateCommunityResolver,
+  CommunityUnlockRuntimeDeps,
+} from "./acquisition-v2/candidate-resolver.js";
 import { resourceLinkKey } from "./acquisition-v2/resource-link.js";
 import { withStorageWriteTask } from "./library/guangya-write-coordinator.js";
 import {
@@ -697,7 +703,11 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
   jevJudge?: JevJudge;
   agentMemory?: boolean;
   titleResearch?: TitleResearchOptions;
+  transferFileFilter?: TransferFileFilterConfig;
   drives?: AcquisitionDriveContext[];
+  communityResolver?: CandidateCommunityResolver;
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
 } {
   return {
     ...(deps.preferredLanguage === undefined ? {} : { preferredLanguage: deps.preferredLanguage }),
@@ -710,7 +720,11 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
     // A replacement run searches and transfers like any other — without this the
     // configured web tools (and the fan-season mapping prompt) silently vanish.
     ...(deps.titleResearch === undefined ? {} : { titleResearch: deps.titleResearch }),
+    ...(deps.transferFileFilter === undefined ? {} : { transferFileFilter: deps.transferFileFilter }),
     ...(deps.drives === undefined ? {} : { drives: deps.drives }),
+    ...(deps.communityResolver === undefined ? {} : { communityResolver: deps.communityResolver }),
+    ...(deps.communityUnlock === undefined ? {} : { communityUnlock: deps.communityUnlock }),
+    ...(deps.communityUnlockStore === undefined ? {} : { communityUnlockStore: deps.communityUnlockStore }),
   };
 }
 

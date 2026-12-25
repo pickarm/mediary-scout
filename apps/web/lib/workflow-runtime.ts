@@ -16,6 +16,16 @@ import {
   CompositeResourceProvider,
   ProwlarrResourceProvider,
   HaisouResourceProvider,
+  NullbrResourceProvider,
+  OnlineDocsResourceProvider,
+  AnimeSourceProvider,
+  validateOnlineDocUrl,
+  parseTransferFileFilterSetting,
+  DEFAULT_TRANSFER_FILE_FILTER_CONFIG,
+  type OnlineDocProviderType,
+  type OnlineDocSourceItem,
+  type StorageProvider,
+  type TransferFileFilterConfig,
   createJevJudge,
   DEFAULT_JEV_BASE_URL,
   type JevJudge,
@@ -132,6 +142,25 @@ import {
 import { getLibraryDatabasePool } from "./library-database";
 import { validatePreparationDescriptor } from "@media-track/workflow/library";
 import type { PreparationDescriptor, ResolvedPreparationContext } from "@media-track/workflow/library";
+import {
+  DEFAULT_XIAOYA_BASE_URL,
+  PostgresXiaoyaStore,
+  XiaoyaResourceProvider,
+  createPostgresDoubanIdResolver,
+} from "@media-track/workflow/xiaoya";
+import {
+  HdhiveAuthManager,
+  HdhiveClient,
+  HdhiveResourceProvider,
+  InMemoryHdhiveTokenStore,
+  JuyingResourceProvider,
+} from "@media-track/workflow/community";
+import {
+  buildCommunityUnlockRuntimeDeps,
+  createAccountHdhiveTokenStore,
+  resolveHdhiveConfig,
+  resolveJuyingConfig,
+} from "./community-runtime";
 import {
   buildPanSouProviderChain,
   resolveUserPanSouBaseUrl,
@@ -1220,6 +1249,8 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
     });
     const drives = await resolveAccountActiveDrives(accountId);
     const activeProviders = drives.length > 0 ? drives.map((drive) => drive.provider) : [driveProvider];
+    const transferFileFilter = await getTransferFileFilterConfig(scoped);
+    const communityUnlock = await buildCommunityUnlockRuntimeDeps(accountId, { settings: scoped });
     const resourceProvider = await getWorkerResourceProvider(scoped, activeProviders, accountId);
     const expectedPreparationFingerprint = driveProvider === "guangya"
       ? await currentPreparationFingerprint(accountId, connectedStorageId ?? null, activeProviders)
@@ -1250,6 +1281,7 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
       llmConfig,
       ...(assrtToken === undefined ? {} : { assrtToken }),
       titleResearch,
+      transferFileFilter,
       ...(consumer.jevJudge === undefined ? {} : { jevJudge: consumer.jevJudge }),
       agentMemory,
       ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
@@ -1259,6 +1291,8 @@ export function buildAccountContextResolver(): ResolveAccountWorkerContext {
       animeStorageParentDirectoryId: parents.anime,
       moviesParentDirectoryId: parents.movies,
       ...(drives.length > 0 ? { drives } : {}),
+      communityUnlock,
+      communityUnlockStore: communityUnlock.unlockStore,
     };
   };
 }
@@ -1413,13 +1447,16 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
   // The user's language preference is standing context baked into the agent
   // instance (one global preference), so every workflow — movie, series, type2,
   // anime — searches with it. No per-workflow plumbing.
-  const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
+  const scopedDefault = getAccountScopedSettings(accountId);
+  const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(scopedDefault);
+  const transferFileFilter = await getTransferFileFilterConfig(scopedDefault);
   const language = preferredLanguage === undefined ? {} : { preferredLanguage };
   const quality = qualityPreference === undefined ? {} : { qualityPreference };
   const selection = selectionPreference === undefined ? {} : { selectionPreference };
   const storage = await getWorkerStorageExecutor(accountId);
   const parents = await getWorkerStorageParents(accountId);
   const resolveAccountContext = buildAccountContextResolver();
+  const communityUnlock = await buildCommunityUnlockRuntimeDeps(accountId, { settings: scopedDefault });
   const startedAt = new Date().toISOString();
   const onAuthErrorFreeze = (id: string, reason: string, error?: unknown) => freezeConnectedStorage(id, reason, error);
   const claimOption = claim === undefined ? {} : { claim };
@@ -1442,6 +1479,9 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...language,
     ...quality,
     ...selection,
+    transferFileFilter,
+    communityUnlock,
+    communityUnlockStore: communityUnlock.unlockStore,
     storageParentDirectoryId: parents.tv,
     animeStorageParentDirectoryId: parents.anime,
     resolveAccountContext,
@@ -1465,6 +1505,9 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...language,
     ...quality,
     ...selection,
+    transferFileFilter,
+    communityUnlock,
+    communityUnlockStore: communityUnlock.unlockStore,
     storageParentDirectoryId: parents.tv,
     animeStorageParentDirectoryId: parents.anime,
     resolveAccountContext,
@@ -1488,6 +1531,9 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...language,
     ...quality,
     ...selection,
+    transferFileFilter,
+    communityUnlock,
+    communityUnlockStore: communityUnlock.unlockStore,
     moviesParentDirectoryId: parents.movies,
     resolveAccountContext,
     onAuthErrorFreeze,
@@ -1510,6 +1556,9 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...language,
     ...quality,
     ...selection,
+    transferFileFilter,
+    communityUnlock,
+    communityUnlockStore: communityUnlock.unlockStore,
     storageParentDirectoryId: parents.tv,
     animeStorageParentDirectoryId: parents.anime,
     moviesParentDirectoryId: parents.movies,
@@ -1536,6 +1585,8 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...language,
     ...quality,
     ...selection,
+    communityUnlock,
+    communityUnlockStore: communityUnlock.unlockStore,
     resolveAccountContext,
     onAuthErrorFreeze,
     mayStartRun,
@@ -1790,6 +1841,227 @@ export async function getHaisouApiKey(
   return envValue ? envValue : undefined;
 }
 
+export const NULLBR_APP_ID_SETTING_KEY = "nullbr_app_id";
+export const NULLBR_API_KEY_SETTING_KEY = "nullbr_api_key";
+export const NULLBR_BASE_URL_SETTING_KEY = "nullbr_base_url";
+export const DEFAULT_NULLBR_BASE_URL = "https://api.nullbr.eu.org";
+
+function maskRuntimeSecret(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  return trimmed.length > 8 ? `***${trimmed.slice(-4)}` : "***";
+}
+
+function normalizeHttpBaseUrlOrDefault(raw: string | undefined, fallback: string): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return fallback;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return trimmed.replace(/\/+$/, "");
+    }
+  } catch {
+    // 非法 URL 时回退默认地址
+  }
+  return fallback;
+}
+
+/** 读取当前账号（含全局与环境变量回退）的 Nullbr 生效配置。 */
+export async function getNullbrConfig(
+  repository: { getSetting(key: string): Promise<string | null> },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ appId: string | undefined; apiKey: string | undefined; baseUrl: string }> {
+  const read = async (key: string, envKey: string): Promise<string | undefined> => {
+    const dbValue = (await repository.getSetting(key))?.trim();
+    if (dbValue) return dbValue;
+    const envValue = env[envKey]?.trim();
+    return envValue ? envValue : undefined;
+  };
+  const appId = await read(NULLBR_APP_ID_SETTING_KEY, "NULLBR_APP_ID");
+  const apiKey = await read(NULLBR_API_KEY_SETTING_KEY, "NULLBR_API_KEY");
+  const rawBaseUrl = await read(NULLBR_BASE_URL_SETTING_KEY, "NULLBR_BASE_URL");
+  return {
+    appId,
+    apiKey,
+    baseUrl: normalizeHttpBaseUrlOrDefault(rawBaseUrl, DEFAULT_NULLBR_BASE_URL),
+  };
+}
+
+export interface NullbrConfigView {
+  appIdSet: boolean;
+  apiKeySet: boolean;
+  appIdMasked: string | null;
+  apiKeyMasked: string | null;
+  baseUrl: string;
+  dbBaseUrl: string;
+  fromEnv: boolean;
+}
+
+/** 读取 Nullbr 脱敏视图（绝不返回明文 `appId` / `apiKey`），供设置页与配置 API 使用。 */
+export async function getNullbrConfigView(
+  accountId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<NullbrConfigView> {
+  const scoped = getAccountScopedSettings(accountId);
+  const [effective, dbAppId, dbApiKey, dbBaseUrl] = await Promise.all([
+    getNullbrConfig(scoped, env),
+    scoped.getSetting(NULLBR_APP_ID_SETTING_KEY),
+    scoped.getSetting(NULLBR_API_KEY_SETTING_KEY),
+    scoped.getSetting(NULLBR_BASE_URL_SETTING_KEY),
+  ]);
+  const appIdFromEnv = !dbAppId?.trim() && Boolean(env.NULLBR_APP_ID?.trim());
+  const apiKeyFromEnv = !dbApiKey?.trim() && Boolean(env.NULLBR_API_KEY?.trim());
+  const baseUrlFromEnv = !dbBaseUrl?.trim() && Boolean(env.NULLBR_BASE_URL?.trim());
+  return {
+    appIdSet: Boolean(effective.appId),
+    apiKeySet: Boolean(effective.apiKey),
+    appIdMasked: maskRuntimeSecret(effective.appId),
+    apiKeyMasked: maskRuntimeSecret(effective.apiKey),
+    baseUrl: effective.baseUrl,
+    dbBaseUrl: dbBaseUrl?.trim() ?? "",
+    fromEnv: appIdFromEnv || apiKeyFromEnv || baseUrlFromEnv,
+  };
+}
+
+export const ONLINE_DOCS_SOURCES_SETTING_KEY = "online_docs_sources";
+
+const VALID_ONLINE_DOC_DRIVE_PROVIDERS = new Set<StorageProvider>([
+  "pan115",
+  "quark",
+  "uc",
+  "guangya",
+  "tianyi",
+  "pan123",
+]);
+
+/** 解析并归一化在线文档配置清单（JSON 数组）；损坏时返回空数组。 */
+export function parseOnlineDocsSources(raw: string | null | undefined): OnlineDocSourceItem[] {
+  if (!raw?.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const items: OnlineDocSourceItem[] = [];
+    const seenIds = new Set<string>();
+    for (let idx = 0; idx < parsed.length; idx += 1) {
+      const entry = parsed[idx];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      const providerType: OnlineDocProviderType | null =
+        rec["providerType"] === "qq_doc" || rec["providerType"] === "kdocs"
+          ? rec["providerType"]
+          : null;
+      const url = typeof rec["url"] === "string" ? rec["url"].trim() : "";
+      if (!providerType || !url) continue;
+      const rawId = typeof rec["id"] === "string" && rec["id"].trim() ? rec["id"].trim() : `doc_${idx + 1}`;
+      if (seenIds.has(rawId)) continue;
+      seenIds.add(rawId);
+      const label = typeof rec["label"] === "string" && rec["label"].trim() ? rec["label"].trim() : url;
+      const enabled = Boolean(rec["enabled"]);
+      const rawProviders = Array.isArray(rec["driveProviders"]) ? rec["driveProviders"] : [];
+      const driveProviders = [
+        ...new Set(
+          rawProviders.filter(
+            (p): p is StorageProvider =>
+              typeof p === "string" && VALID_ONLINE_DOC_DRIVE_PROVIDERS.has(p as StorageProvider),
+          ),
+        ),
+      ];
+      items.push({
+        id: rawId,
+        label,
+        providerType,
+        url,
+        enabled,
+        driveProviders,
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+export async function getOnlineDocsSources(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<OnlineDocSourceItem[]> {
+  return parseOnlineDocsSources(await repository.getSetting(ONLINE_DOCS_SOURCES_SETTING_KEY));
+}
+
+export interface OnlineDocsConfigView {
+  sources: OnlineDocSourceItem[];
+}
+
+export async function getOnlineDocsConfigView(accountId: string): Promise<OnlineDocsConfigView> {
+  const scoped = getAccountScopedSettings(accountId);
+  return {
+    sources: await getOnlineDocsSources(scoped),
+  };
+}
+
+export const ANIME_SOURCES_ENABLED_SETTING_KEY = "anime_sources_enabled";
+export const ANIME_GARDEN_BASE_URL_SETTING_KEY = "anime_garden_base_url";
+export const MIKAN_BASE_URL_SETTING_KEY = "mikan_base_url";
+export const DEFAULT_ANIME_GARDEN_BASE_URL = "https://api.animes.garden/resources";
+export const DEFAULT_MIKAN_BASE_URL = "https://mikanani.me";
+
+export interface AnimeSourcesConfigView {
+  enabled: boolean;
+  animeGardenBaseUrl: string;
+  mikanBaseUrl: string;
+  dbAnimeGardenBaseUrl: string;
+  dbMikanBaseUrl: string;
+  fromEnv: boolean;
+}
+
+/** 读取账号级动漫专源（AnimeGarden + Mikan）生效配置（支持环境变量回退）。 */
+export async function getAnimeSourcesConfig(
+  repository: { getSetting(key: string): Promise<string | null> },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<AnimeSourcesConfigView> {
+  const [enabledRaw, dbGardenRaw, dbMikanRaw] = await Promise.all([
+    repository.getSetting(ANIME_SOURCES_ENABLED_SETTING_KEY),
+    repository.getSetting(ANIME_GARDEN_BASE_URL_SETTING_KEY),
+    repository.getSetting(MIKAN_BASE_URL_SETTING_KEY),
+  ]);
+  const dbGarden = dbGardenRaw?.trim() ?? "";
+  const dbMikan = dbMikanRaw?.trim() ?? "";
+  const envGarden = env.ANIME_GARDEN_BASE_URL?.trim() ?? "";
+  const envMikan = env.MIKAN_BASE_URL?.trim() ?? "";
+  return {
+    enabled: enabledRaw?.trim() === "1",
+    animeGardenBaseUrl: normalizeHttpBaseUrlOrDefault(dbGarden || envGarden, DEFAULT_ANIME_GARDEN_BASE_URL),
+    mikanBaseUrl: normalizeHttpBaseUrlOrDefault(dbMikan || envMikan, DEFAULT_MIKAN_BASE_URL),
+    dbAnimeGardenBaseUrl: dbGarden,
+    dbMikanBaseUrl: dbMikan,
+    fromEnv: (!dbGarden && Boolean(envGarden)) || (!dbMikan && Boolean(envMikan)),
+  };
+}
+
+export async function getAnimeSourcesConfigView(
+  accountId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<AnimeSourcesConfigView> {
+  return getAnimeSourcesConfig(getAccountScopedSettings(accountId), env);
+}
+
+export const TRANSFER_FILE_FILTER_SETTING_KEY = "transfer_file_filter_config";
+
+export async function getTransferFileFilterConfig(
+  repository: { getSetting(key: string): Promise<string | null> },
+): Promise<TransferFileFilterConfig> {
+  try {
+    return parseTransferFileFilterSetting(await repository.getSetting(TRANSFER_FILE_FILTER_SETTING_KEY));
+  } catch {
+    return { ...DEFAULT_TRANSFER_FILE_FILTER_CONFIG, excludeKeywords: [...DEFAULT_TRANSFER_FILE_FILTER_CONFIG.excludeKeywords] };
+  }
+}
+
+export async function getTransferFileFilterConfigView(
+  accountId: string,
+): Promise<TransferFileFilterConfig> {
+  return getTransferFileFilterConfig(getAccountScopedSettings(accountId));
+}
+
 export const JEV_API_KEY_SETTING_KEY = "jev_api_key";
 export const JEV_BASE_URL_SETTING_KEY = "jev_base_url";
 export const JEV_PREFILTER_ENABLED_SETTING_KEY = "jev_prefilter_enabled";
@@ -1924,6 +2196,9 @@ interface PreparationPageRun {
   title: string;
   aliases: unknown;
   year: number;
+  originalTitle?: string | null;
+  seasons?: unknown;
+  originCountries?: unknown;
 }
 
 interface PreparationNativeRun extends PreparationPageRun {
@@ -1991,11 +2266,17 @@ async function preparationSearchFingerprint(
   scoped: ReturnType<typeof getAccountScopedSettings>,
   providers: readonly string[],
 ): Promise<string> {
-  const [pansouOverride, prowlarr, haisouKey, jev] = await Promise.all([
+  const [pansouOverride, prowlarr, haisouKey, jev, nullbr, onlineDocs, animeSources, xiaoya, hdhive, juying] = await Promise.all([
     scoped.getSetting(PANSOU_BASE_URL_SETTING_KEY),
     getProwlarrConfig(scoped),
     getHaisouApiKey(scoped),
     getJevConfig(scoped),
+    getNullbrConfig(scoped),
+    getOnlineDocsSources(scoped),
+    getAnimeSourcesConfig(scoped),
+    readGlobalXiaoyaSnapshot(),
+    resolveHdhiveConfig(scoped),
+    resolveJuyingConfig(scoped),
   ]);
   const { kinds, allowedTypes } = allowedResourceTypesForProviders(providers);
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -2012,7 +2293,64 @@ async function preparationSearchFingerprint(
       healthy: jev.health === "ok",
       configRevision: jevConfigFingerprint(jev.apiKey ?? "", jev.baseUrl),
     },
+    nullbr: {
+      enabled: Boolean(nullbr.appId && nullbr.apiKey),
+      baseUrl: nullbr.baseUrl,
+      credentialRevision: digest(`${nullbr.appId ?? ""}\n${nullbr.apiKey ?? ""}`),
+    },
+    xiaoya,
+    onlineDocs: onlineDocs
+      .filter((item) => item.enabled)
+      .map((item) => ({
+        id: item.id,
+        providerType: item.providerType,
+        url: item.url,
+        driveProviders: [...item.driveProviders].sort(),
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id) || a.url.localeCompare(b.url)),
+    animeSources: {
+      enabled: animeSources.enabled,
+      animeGardenBaseUrl: animeSources.animeGardenBaseUrl,
+      mikanBaseUrl: animeSources.mikanBaseUrl,
+    },
+    hdhive: {
+      enabled: hdhive.enabled,
+      authMode: hdhive.authMode,
+      baseUrl: hdhive.baseUrl,
+      clientId: hdhive.clientId,
+      oauthBrokerUrl: hdhive.oauthBrokerUrl,
+      hasToken: Boolean(hdhive.accessToken || hdhive.refreshToken),
+      credentialRevision: digest(`${hdhive.apiKey}\n${hdhive.clientSecret}\n${hdhive.oauthBrokerSecret}`),
+    },
+    juying: {
+      enabled: juying.enabled,
+      baseUrl: juying.baseUrl,
+      username: juying.username,
+      credentialRevision: digest(juying.password),
+    },
   });
+}
+
+async function readGlobalXiaoyaSnapshot(): Promise<{ enabled: boolean; baseUrl: string }> {
+  try {
+    if (!process.env.MEDIA_TRACK_POSTGRES_URL?.trim() && !process.env.MEDIA_TRACK_SQLITE_PATH?.trim()) {
+      return { enabled: false, baseUrl: DEFAULT_XIAOYA_BASE_URL };
+    }
+    const repo = getWorkflowRepository();
+    const [enabledRaw, baseUrlRaw] = await Promise.all([
+      repo.getSetting("xiaoya_enabled"),
+      repo.getSetting("xiaoya_base_url"),
+    ]);
+    return {
+      enabled: enabledRaw?.trim() === "1",
+      baseUrl: normalizeHttpBaseUrlOrDefault(
+        baseUrlRaw?.trim() || process.env.XIAOYA_BASE_URL?.trim(),
+        DEFAULT_XIAOYA_BASE_URL,
+      ),
+    };
+  } catch {
+    return { enabled: false, baseUrl: DEFAULT_XIAOYA_BASE_URL };
+  }
 }
 
 async function currentPreparationFingerprint(accountId: string, connectedStorageId: string | null, providers: readonly string[]): Promise<string | null> {
@@ -2046,6 +2384,13 @@ async function makePreparationDescriptor(run: PreparationPageRun, state: Prepara
   if (providers.length === 0) return null;
   const aliases = (run.aliases as unknown[]).filter((alias): alias is string => typeof alias === "string");
   if (aliases.length !== (run.aliases as unknown[]).length) return null;
+  const originalTitle = typeof run.originalTitle === "string" && run.originalTitle.trim() ? run.originalTitle.trim() : undefined;
+  const seasons = Array.isArray(run.seasons)
+    ? run.seasons.filter((s): s is number => typeof s === "number" && Number.isSafeInteger(s) && s >= 0 && s <= 1000)
+    : undefined;
+  const originCountries = Array.isArray(run.originCountries)
+    ? run.originCountries.filter((c): c is string => typeof c === "string" && c.trim().length > 0 && c.length <= 16)
+    : undefined;
   const descriptor: PreparationDescriptor = {
     accountId: run.accountId,
     connectedStorageId: run.connectedStorageId,
@@ -2055,6 +2400,9 @@ async function makePreparationDescriptor(run: PreparationPageRun, state: Prepara
     title: run.title,
     aliases,
     year: run.year,
+    ...(originalTitle !== undefined ? { originalTitle } : {}),
+    ...(seasons !== undefined && seasons.length > 0 ? { seasons } : {}),
+    ...(originCountries !== undefined && originCountries.length > 0 ? { originCountries } : {}),
     searchConfigFingerprint: preparationFingerprintForStorage(await sourceFingerprintForPreparation(state, providers), storage),
   };
   try {
@@ -2065,16 +2413,52 @@ async function makePreparationDescriptor(run: PreparationPageRun, state: Prepara
   return descriptor;
 }
 
+function extractPreparationSeasons(
+  mediaType: string,
+  seasonNumber: number | null,
+  auditEvents: unknown,
+): number[] | undefined {
+  if (mediaType === "movie") return undefined;
+  if (Array.isArray(auditEvents)) {
+    const queued = auditEvents.find(
+      (event): event is { type?: unknown; data?: { seasons?: unknown } } =>
+        typeof event === "object" && event !== null && (event as { type?: unknown }).type === "series_init_queued",
+    );
+    const rawSeasons = queued?.data?.seasons;
+    if (Array.isArray(rawSeasons)) {
+      const nums = rawSeasons
+        .map((item) =>
+          typeof item === "number"
+            ? item
+            : typeof item === "object" && item !== null && typeof (item as { seasonNumber?: unknown }).seasonNumber === "number"
+              ? (item as { seasonNumber: number }).seasonNumber
+              : Number.NaN,
+        )
+        .filter((n) => Number.isSafeInteger(n) && n >= 0 && n <= 1000);
+      if (nums.length > 0) {
+        return [...new Set(nums)];
+      }
+    }
+  }
+  if (seasonNumber !== null && Number.isSafeInteger(seasonNumber) && seasonNumber >= 0 && seasonNumber <= 1000) {
+    return [seasonNumber];
+  }
+  return undefined;
+}
+
 async function readMinimalNativePreparationRun(accountId: string, connectedStorageId: string | null, workflowRunId: string): Promise<PreparationNativeRun | null> {
   const { getLibraryPreparationPool } = await import("./library-preparation-runtime");
   const result = await getLibraryPreparationPool().query<{
     id: string; account_id: string; connected_storage_id: string; kind: string; status: string; next_attempt_at: string | null;
     media_type: string; tmdb_id: number; title: string; aliases: unknown; year: number;
+    original_title: string | null; origin_countries: unknown; season_number: number | null; audit_events: unknown;
   }>(
     `SELECT wr.id,wr.account_id,wr.connected_storage_id,wr.payload->>'kind' AS kind,wr.payload->>'status' AS status,
             wr.payload->>'nextAttemptAt' AS next_attempt_at,mt.payload->>'type' AS media_type,
             (mt.payload->>'tmdbId')::integer AS tmdb_id,mt.payload->>'title' AS title,
-            mt.payload->'aliases' AS aliases,(mt.payload->>'year')::integer AS year
+            mt.payload->'aliases' AS aliases,(mt.payload->>'year')::integer AS year,
+            mt.payload->>'originalTitle' AS original_title,mt.payload->'originCountries' AS origin_countries,
+            (ts.payload->>'seasonNumber')::integer AS season_number,wr.payload->'auditEvents' AS audit_events
        FROM workflow_runs wr
        JOIN tracked_seasons ts ON ts.id=wr.tracked_season_id AND ts.account_id=wr.account_id AND ts.connected_storage_id=wr.connected_storage_id
        JOIN media_titles mt ON mt.id=ts.media_title_id
@@ -2083,7 +2467,9 @@ async function readMinimalNativePreparationRun(accountId: string, connectedStora
     [workflowRunId, accountId, connectedStorageId ?? UNSCOPED_STORAGE],
   );
   const row = result.rows[0];
-  return row ? {
+  if (!row) return null;
+  const seasons = extractPreparationSeasons(row.media_type, row.season_number, row.audit_events);
+  return {
     workflowRunId: row.id,
     accountId: row.account_id,
     connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id,
@@ -2095,7 +2481,10 @@ async function readMinimalNativePreparationRun(accountId: string, connectedStora
     title: row.title,
     aliases: row.aliases,
     year: row.year,
-  } : null;
+    ...(row.original_title ? { originalTitle: row.original_title } : {}),
+    ...(seasons !== undefined ? { seasons } : {}),
+    ...(row.origin_countries !== undefined && row.origin_countries !== null ? { originCountries: row.origin_countries } : {}),
+  };
 }
 
 export async function resolveLibraryPreparationDescriptorsForPage(runs: readonly PreparationPageRun[]): Promise<PreparationDescriptor[]> {
@@ -2149,7 +2538,15 @@ export async function refreshLibraryPreparationContext(job: PreparationDescripto
   const jev = await resolveJevJudge(scoped);
   const jevConfig = await getJevConfig(scoped);
   return {
-    target: { title: descriptor.title, aliases: [...descriptor.aliases], ...(descriptor.year === undefined ? {} : { year: descriptor.year }), searchConfigFingerprint: descriptor.searchConfigFingerprint },
+    target: {
+      title: descriptor.title,
+      aliases: [...descriptor.aliases],
+      ...(descriptor.year === undefined ? {} : { year: descriptor.year }),
+      ...(descriptor.originalTitle === undefined ? {} : { originalTitle: descriptor.originalTitle }),
+      ...(descriptor.seasons === undefined ? {} : { seasons: [...descriptor.seasons] }),
+      ...(descriptor.originCountries === undefined ? {} : { originCountries: [...descriptor.originCountries] }),
+      searchConfigFingerprint: descriptor.searchConfigFingerprint,
+    },
     resourceProvider: await getWorkerResourceProvider(scoped, providers, job.accountId),
     ...(jev === undefined ? {} : { jev }),
     searchServiceKey: nonSecretEndpointKey((await getPanSouBaseUrl(scoped)) || PUBLIC_PANSOU_BASE_URL),
@@ -2775,7 +3172,10 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     await hydratePan115CookieFromDb();
     const sync = tmdbSeasonMetadataSync();
     const accountId = await getCurrentAccountId();
-    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(getAccountScopedSettings(accountId));
+    const scopedAccount = getAccountScopedSettings(accountId);
+    const { model, llmConfig, preferredLanguage, qualityPreference, selectionPreference } = await getAgentModel(scopedAccount);
+    const transferFileFilter = await getTransferFileFilterConfig(scopedAccount);
+    const communityUnlock = await buildCommunityUnlockRuntimeDeps(accountId, { settings: scopedAccount });
     const parents = await getWorkerStorageParents(accountId);
     result = await runScheduledType3Monitoring({
       repository,
@@ -2786,6 +3186,9 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       ...(preferredLanguage === undefined ? {} : { preferredLanguage }),
       ...(qualityPreference === undefined ? {} : { qualityPreference }),
       ...(selectionPreference === undefined ? {} : { selectionPreference }),
+      transferFileFilter,
+      communityUnlock,
+      communityUnlockStore: communityUnlock.unlockStore,
       storageParentDirectoryId: parents.tv,
       animeStorageParentDirectoryId: parents.anime,
       moviesParentDirectoryId: parents.movies,
@@ -3069,6 +3472,140 @@ export async function getWorkerResourceProvider(
         name: "haisou",
         provider: new HaisouResourceProvider({ apiKey: haisouApiKey, allowedTypes }),
       });
+    }
+    // Nullbr：同时具备 appId 与 apiKey 且允许 115 或 magnet 时按需挂载。
+    const nullbr = await getNullbrConfig(settings);
+    if (nullbr.appId && nullbr.apiKey && (allowedTypes.includes("115") || allowedTypes.includes("magnet"))) {
+      try {
+        providers.push({
+          name: "nullbr",
+          provider: new NullbrResourceProvider({
+            appId: nullbr.appId,
+            apiKey: nullbr.apiKey,
+            baseUrl: nullbr.baseUrl,
+            allowedTypes,
+          }),
+        });
+      } catch (error) {
+        console.warn(`[workflow-runtime] 装配 Nullbr 失败已跳过：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // 小雅离线索引库：仅实例级全局开启且与已连网盘支持类型有交集时按需挂载。
+    const xiaoyaSupports = allowedTypes.some((t) => t === "115" || t === "quark" || t === "123");
+    if (xiaoyaSupports && process.env.MEDIA_TRACK_POSTGRES_URL?.trim()) {
+      try {
+        const repo = getWorkflowRepository();
+        const xiaoyaEnabled = (await repo.getSetting("xiaoya_enabled"))?.trim() === "1";
+        if (xiaoyaEnabled) {
+          const pool = getLibraryDatabasePool();
+          const store = new PostgresXiaoyaStore(pool, {
+            settingCallbacks: {
+              readSetting: (key) => repo.getSetting(key),
+              writeSetting: (key, value) => repo.setSetting(key, value),
+            },
+          });
+          const resolveDoubanIdsByTmdb = createPostgresDoubanIdResolver(pool);
+          providers.push({
+            name: "xiaoya",
+            provider: new XiaoyaResourceProvider({
+              store,
+              allowedTypes,
+              resolveDoubanIdsByTmdb,
+            }),
+          });
+        }
+      } catch (error) {
+        console.warn(`[workflow-runtime] 装配小雅索引源失败已跳过：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // 在线文档：至少存在一条已启用、URL 合法且生效网盘与当前已连网盘有交集的清单时挂载。
+    const onlineDocsSources = await getOnlineDocsSources(settings);
+    const hasActiveOnlineDoc = onlineDocsSources.some((item) => {
+      if (!item.enabled) return false;
+      if (!validateOnlineDocUrl(item.url, item.providerType).ok) return false;
+      const docTypes = item.driveProviders.map((p) => (p === "pan115" ? "115" : p === "pan123" ? "123" : p));
+      return docTypes.some((t) => allowedTypes.includes(t));
+    });
+    if (hasActiveOnlineDoc) {
+      providers.push({
+        name: "online_docs",
+        provider: new OnlineDocsResourceProvider({
+          sources: onlineDocsSources,
+          allowedTypes,
+        }),
+      });
+    }
+    // 动漫专源：账号级启用且已连网盘支持 magnet 时按需挂载（非动漫请求在 provider 内零请求放行）。
+    const animeSources = await getAnimeSourcesConfig(settings);
+    if (animeSources.enabled && allowedTypes.includes("magnet")) {
+      try {
+        providers.push({
+          name: "anime_sources",
+          provider: new AnimeSourceProvider({
+            config: {
+              enabled: true,
+              animeGardenBaseUrl: animeSources.animeGardenBaseUrl,
+              mikanBaseUrl: animeSources.mikanBaseUrl,
+            },
+            allowedTypes,
+          }),
+        });
+      } catch (error) {
+        console.warn(`[workflow-runtime] 装配动漫专源失败已跳过：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // 波次 2 社区源（HDHive 影巢）：启用且持有可用访问/刷新令牌时按需挂载（search() 绝不扣分）。
+    const hdhive = await resolveHdhiveConfig(settings);
+    if (hdhive.enabled && (hdhive.accessToken || hdhive.refreshToken)) {
+      try {
+        const tokenStore = accountId
+          ? createAccountHdhiveTokenStore(accountId)
+          : new InMemoryHdhiveTokenStore({
+              accessToken: hdhive.accessToken,
+              ...(hdhive.refreshToken ? { refreshToken: hdhive.refreshToken } : {}),
+              ...(hdhive.expiresAt ? { expiresAt: hdhive.expiresAt } : {}),
+              updatedAt: hdhive.tokenUpdatedAt ?? new Date().toISOString(),
+            });
+        const auth = new HdhiveAuthManager({
+          accountId: accountId ?? DEFAULT_ACCOUNT_ID,
+          authMode: hdhive.authMode,
+          baseUrl: hdhive.baseUrl,
+          clientId: hdhive.clientId,
+          clientSecret: hdhive.clientSecret,
+          apiKey: hdhive.apiKey,
+          oauthBrokerUrl: hdhive.oauthBrokerUrl,
+          oauthBrokerSecret: hdhive.oauthBrokerSecret,
+          tokenStore,
+        });
+        providers.push({
+          name: "hdhive",
+          provider: new HdhiveResourceProvider({
+            client: new HdhiveClient({ auth }),
+            allowedTypes,
+            enabled: true,
+          }),
+        });
+      } catch (error) {
+        console.warn(`[workflow-runtime] 装配 HDHive 源失败已跳过：${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // 波次 2 社区源（聚影 JuYing）：启用且具备完整服务地址与账号密码时按需挂载（search() 绝不取链扣分）。
+    const juying = await resolveJuyingConfig(settings);
+    if (juying.enabled && juying.baseUrl && juying.username && juying.password) {
+      try {
+        providers.push({
+          name: "juying",
+          provider: new JuyingResourceProvider({
+            accountId: accountId ?? DEFAULT_ACCOUNT_ID,
+            baseUrl: juying.baseUrl,
+            username: juying.username,
+            password: juying.password,
+            allowedTypes,
+          }),
+        });
+      } catch (error) {
+        console.warn(`[workflow-runtime] 装配聚影源失败已跳过：${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     return providers.length > 1
       ? new CompositeResourceProvider({ providers })

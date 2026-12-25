@@ -1,14 +1,20 @@
 // apps/web/lib/service-status.test.ts
 import { describe, expect, it } from "vitest";
 import {
+  animeSourcesPills,
   assrtPills,
+  hdhivePills,
   isEnvBackedValue,
   jevPills,
+  juyingPills,
   llmPills,
+  nullbrPills,
+  onlineDocsPills,
   pansouPills,
   prowlarrPills,
   haisouPills,
   tmdbPills,
+  xiaoyaPills,
   type ServicePill,
 } from "./service-status";
 
@@ -320,5 +326,190 @@ describe("haisouPills（输入 = getHaisouApiKey 的生效值）", () => {
     },
   ])("$name", ({ input, want }) => {
     expect(haisouPills(input)).toEqual(want);
+  });
+});
+
+describe("nullbrPills", () => {
+  const SCOPE: ServicePill = { label: "115 / 磁力", tone: "neutral" };
+  it.each<Case<typeof nullbrPills>>([
+    {
+      name: "未配置 → 未配置 (off) + 115 / 磁力",
+      input: { appIdSet: false, apiKeySet: false, fromEnv: false },
+      want: [{ label: "未配置", tone: "off" }, SCOPE],
+    },
+    {
+      name: "只有 appId → 配置不全 (warn)",
+      input: { appIdSet: true, apiKeySet: false, fromEnv: false },
+      want: [{ label: "配置不全", tone: "warn" }, SCOPE],
+    },
+    {
+      name: "DB 完整配置 → 已接入 (on)",
+      input: { appIdSet: true, apiKeySet: true, fromEnv: false },
+      want: [{ label: "已接入", tone: "on" }, SCOPE],
+    },
+    {
+      name: "来自 env → 已接入 + 来自环境变量 + 115 / 磁力",
+      input: { appIdSet: true, apiKeySet: true, fromEnv: true },
+      want: [{ label: "已接入", tone: "on" }, ENV, SCOPE],
+    },
+  ])("$name", ({ input, want }) => {
+    expect(nullbrPills(input)).toEqual(want);
+  });
+});
+
+describe("xiaoyaPills", () => {
+  it.each<Case<typeof xiaoyaPills>>([
+    {
+      name: "未启用 → 已关闭 (off)",
+      input: { enabled: false, lastResult: "synced", mountCount: 3, entryCount: 100, fromEnv: true },
+      want: [{ label: "已关闭", tone: "off" }],
+    },
+    {
+      name: "已启用未同步 → 待同步 (warn)",
+      input: { enabled: true, lastResult: "idle", mountCount: 0, entryCount: 0, fromEnv: false },
+      want: [{ label: "待同步", tone: "warn" }],
+    },
+    {
+      name: "已启用且同步成功 → 生效中 + 条数",
+      input: { enabled: true, lastResult: "synced", mountCount: 3, entryCount: 256, fromEnv: false },
+      want: [
+        { label: "生效中", tone: "on" },
+        { label: "256 条索引", tone: "neutral" },
+      ],
+    },
+    {
+      name: "已启用且同步失败 + env 地址 → 同步失败 + 残留条数 + 来自环境变量",
+      input: { enabled: true, lastResult: "failed", mountCount: 2, entryCount: 80, fromEnv: true },
+      want: [
+        { label: "同步失败", tone: "warn" },
+        { label: "80 条索引", tone: "neutral" },
+        ENV,
+      ],
+    },
+  ])("$name", ({ input, want }) => {
+    expect(xiaoyaPills(input)).toEqual(want);
+  });
+});
+
+describe("onlineDocsPills", () => {
+  it.each<Case<typeof onlineDocsPills>>([
+    {
+      name: "空列表 → 未配置",
+      input: { totalCount: 0, enabledCount: 0 },
+      want: [{ label: "未配置", tone: "off" }],
+    },
+    {
+      name: "有文档但全部关闭 → 已关闭 + 总数",
+      input: { totalCount: 3, enabledCount: 0 },
+      want: [
+        { label: "已关闭", tone: "off" },
+        { label: "共 3 份", tone: "neutral" },
+      ],
+    },
+    {
+      name: "已启用部分文档 → 已接入 + 已启用数",
+      input: { totalCount: 3, enabledCount: 2 },
+      want: [
+        { label: "已接入", tone: "on" },
+        { label: "已启用 2 份", tone: "neutral" },
+      ],
+    },
+  ])("$name", ({ input, want }) => {
+    expect(onlineDocsPills(input)).toEqual(want);
+  });
+});
+
+describe("animeSourcesPills", () => {
+  const SCOPE: ServicePill = { label: "仅动漫 · 磁力盘", tone: "neutral" };
+  it.each<Case<typeof animeSourcesPills>>([
+    {
+      name: "未启用 → 已关闭 + 仅动漫 · 磁力盘",
+      input: { enabled: false, fromEnv: true },
+      want: [{ label: "已关闭", tone: "off" }, SCOPE],
+    },
+    {
+      name: "已启用（默认地址） → 已接入 + 仅动漫 · 磁力盘",
+      input: { enabled: true, fromEnv: false },
+      want: [{ label: "已接入", tone: "on" }, SCOPE],
+    },
+    {
+      name: "已启用（env 覆盖地址） → 已接入 + 来自环境变量 + 仅动漫 · 磁力盘",
+      input: { enabled: true, fromEnv: true },
+      want: [{ label: "已接入", tone: "on" }, ENV, SCOPE],
+    },
+  ])("$name", ({ input, want }) => {
+    expect(animeSourcesPills(input)).toEqual(want);
+  });
+});
+
+describe("hdhivePills", () => {
+  it.each<Case<typeof hdhivePills>>([
+    {
+      name: "未启用 → 已关闭 + 模式胶囊",
+      input: { enabled: false, authMode: "own_openapi", tokenValid: true, fromEnv: true },
+      want: [
+        { label: "已关闭", tone: "off" },
+        { label: "自有 OpenAPI", tone: "neutral" },
+      ],
+    },
+    {
+      name: "已启用且持有有效令牌（OAuth 中转 + 环境变量）→ 已接入 + OAuth 中转 + 来自环境变量",
+      input: { enabled: true, authMode: "oauth_broker", tokenValid: true, fromEnv: true },
+      want: [
+        { label: "已接入", tone: "on" },
+        { label: "OAuth 中转", tone: "neutral" },
+        ENV,
+      ],
+    },
+    {
+      name: "已启用但无令牌（own_openapi）→ 待授权",
+      input: { enabled: true, authMode: "own_openapi", tokenValid: false, fromEnv: false },
+      want: [
+        { label: "待授权", tone: "warn" },
+        { label: "自有 OpenAPI", tone: "neutral" },
+      ],
+    },
+    {
+      name: "已启用但无令牌（manual_token）→ 待导入 Token",
+      input: { enabled: true, authMode: "manual_token", tokenValid: false, fromEnv: false },
+      want: [
+        { label: "待导入 Token", tone: "warn" },
+        { label: "手动 Token", tone: "neutral" },
+      ],
+    },
+  ])("$name", ({ input, want }) => {
+    expect(hdhivePills(input)).toEqual(want);
+  });
+});
+
+describe("juyingPills", () => {
+  it.each<Case<typeof juyingPills>>([
+    {
+      name: "未启用 → 已关闭",
+      input: { enabled: false, baseUrl: "https://jy.example.com", username: "a", passwordSet: true, fromEnv: true },
+      want: [{ label: "已关闭", tone: "off" }],
+    },
+    {
+      name: "已启用且配置完整 → 已接入",
+      input: { enabled: true, baseUrl: "https://jy.example.com", username: "alice", passwordSet: true, fromEnv: false },
+      want: [{ label: "已接入", tone: "on" }],
+    },
+    {
+      name: "已启用且部分来自 env → 已接入 + 来自环境变量",
+      input: { enabled: true, baseUrl: "https://jy.example.com", username: "alice", passwordSet: true, fromEnv: true },
+      want: [{ label: "已接入", tone: "on" }, ENV],
+    },
+    {
+      name: "已启用但配置不全 → 配置不全",
+      input: { enabled: true, baseUrl: "https://jy.example.com", username: "", passwordSet: false, fromEnv: false },
+      want: [{ label: "配置不全", tone: "warn" }],
+    },
+    {
+      name: "已启用但全空 → 未配置",
+      input: { enabled: true, baseUrl: "", username: "", passwordSet: false, fromEnv: false },
+      want: [{ label: "未配置", tone: "off" }],
+    },
+  ])("$name", ({ input, want }) => {
+    expect(juyingPills(input)).toEqual(want);
   });
 });

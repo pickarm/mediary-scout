@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { ResourceCandidate, ResourceSnapshot } from "./domain.js";
-import type { ResourceProvider } from "./ports.js";
+import type { ResourceProvider, ResourceSearchInput } from "./ports.js";
 import {
   classifySourceFailure,
   mergeSourceHealth,
@@ -24,7 +24,8 @@ export class CompositeResourceProvider implements ResourceProvider {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
-  async search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot> {
+  /** 原样透传检索入参（含可选 mediaContext），snapshotId 仍仅由 keyword 与来源快照计算。 */
+  async search(input: ResourceSearchInput): Promise<ResourceSnapshot> {
     const settled = await Promise.allSettled(
       this.providers.map((entry) => entry.provider.search(input)),
     );

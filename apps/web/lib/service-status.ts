@@ -149,3 +149,150 @@ export function haisouPills(input: { apiKeySet: boolean; fromEnv: boolean }): Se
 export function assrtPills(input: { tokenSet: boolean }): ServicePill[] {
   return input.tokenSet ? [{ label: "已配置", tone: "on" }] : [{ label: "未配置", tone: "off" }];
 }
+
+/** Nullbr：需要同时具备 App ID 与 API Key，支持 115 分享与磁力链。 */
+export function nullbrPills(input: {
+  appIdSet: boolean;
+  apiKeySet: boolean;
+  fromEnv: boolean;
+}): ServicePill[] {
+  const first: ServicePill =
+    input.appIdSet && input.apiKeySet
+      ? { label: "已接入", tone: "on" }
+      : input.appIdSet || input.apiKeySet
+        ? { label: "配置不全", tone: "warn" }
+        : { label: "未配置", tone: "off" };
+  const source = input.fromEnv && (input.appIdSet || input.apiKeySet) ? [ENV_SOURCE_PILL] : [];
+  return [first, ...source, { label: "115 / 磁力", tone: "neutral" }];
+}
+
+/** 小雅离线索引库（实例级全局配置）：展示开关、同步状态、索引条数与环境变量来源。 */
+export function xiaoyaPills(input: {
+  enabled: boolean;
+  lastResult: "idle" | "synced" | "not_modified" | "failed";
+  mountCount: number;
+  entryCount: number;
+  fromEnv: boolean;
+}): ServicePill[] {
+  if (!input.enabled) {
+    return [{ label: "已关闭", tone: "off" }];
+  }
+  const pills: ServicePill[] = [];
+  if (input.lastResult === "failed") {
+    pills.push({ label: "同步失败", tone: "warn" });
+  } else if (
+    input.lastResult === "synced" ||
+    input.lastResult === "not_modified" ||
+    input.entryCount > 0 ||
+    input.mountCount > 0
+  ) {
+    pills.push({ label: "生效中", tone: "on" });
+  } else {
+    pills.push({ label: "待同步", tone: "warn" });
+  }
+  if (input.entryCount > 0) {
+    pills.push({ label: `${input.entryCount} 条索引`, tone: "neutral" });
+  }
+  if (input.fromEnv) {
+    pills.push(ENV_SOURCE_PILL);
+  }
+  return pills;
+}
+
+/** 在线文档资源源（腾讯文档 / 金山文档）：展示总清单数与已启用数量。 */
+export function onlineDocsPills(input: {
+  totalCount: number;
+  enabledCount: number;
+}): ServicePill[] {
+  if (input.totalCount <= 0) {
+    return [{ label: "未配置", tone: "off" }];
+  }
+  if (input.enabledCount <= 0) {
+    return [
+      { label: "已关闭", tone: "off" },
+      { label: `共 ${input.totalCount} 份`, tone: "neutral" },
+    ];
+  }
+  return [
+    { label: "已接入", tone: "on" },
+    { label: `已启用 ${input.enabledCount} 份`, tone: "neutral" },
+  ];
+}
+
+/** 动漫专源（AnimeGarden + Mikan）：仅在动漫类型且已连接支持磁力的网盘时触发。 */
+export function animeSourcesPills(input: {
+  enabled: boolean;
+  fromEnv: boolean;
+}): ServicePill[] {
+  const scopePill: ServicePill = { label: "仅动漫 · 磁力盘", tone: "neutral" };
+  if (!input.enabled) {
+    return [{ label: "已关闭", tone: "off" }, scopePill];
+  }
+  return [
+    { label: "已接入", tone: "on" },
+    ...(input.fromEnv ? [ENV_SOURCE_PILL] : []),
+    scopePill,
+  ];
+}
+
+const HDHIVE_AUTH_MODE_LABELS: Record<"own_openapi" | "oauth_broker" | "manual_token", string> = {
+  own_openapi: "自有 OpenAPI",
+  oauth_broker: "OAuth 中转",
+  manual_token: "手动 Token",
+};
+
+/** HDHive（影巢）OpenAPI 状态胶囊：展示启用态、令牌就绪度、接入模式与环境变量来源。 */
+export function hdhivePills(input: {
+  enabled: boolean;
+  authMode: "own_openapi" | "oauth_broker" | "manual_token";
+  tokenValid: boolean;
+  fromEnv: boolean;
+}): ServicePill[] {
+  const modePill: ServicePill = {
+    label: HDHIVE_AUTH_MODE_LABELS[input.authMode],
+    tone: "neutral",
+  };
+  if (!input.enabled) {
+    return [{ label: "已关闭", tone: "off" }, modePill];
+  }
+  const statusPill: ServicePill = input.tokenValid
+    ? { label: "已接入", tone: "on" }
+    : {
+        label: input.authMode === "manual_token" ? "待导入 Token" : "待授权",
+        tone: "warn",
+      };
+  return [
+    statusPill,
+    modePill,
+    ...(input.fromEnv ? [ENV_SOURCE_PILL] : []),
+  ];
+}
+
+/** 聚影（JuYing）WebAPI 状态胶囊：展示启用态、配置完整度与环境变量来源。 */
+export function juyingPills(input: {
+  enabled: boolean;
+  baseUrl: string;
+  username: string;
+  passwordSet: boolean;
+  fromEnv: boolean;
+}): ServicePill[] {
+  if (!input.enabled) {
+    return [{ label: "已关闭", tone: "off" }];
+  }
+  const hasUrl = nonBlank(input.baseUrl);
+  const hasUser = nonBlank(input.username);
+  const hasPass = input.passwordSet;
+  if (hasUrl && hasUser && hasPass) {
+    return [
+      { label: "已接入", tone: "on" },
+      ...(input.fromEnv ? [ENV_SOURCE_PILL] : []),
+    ];
+  }
+  if (hasUrl || hasUser || hasPass) {
+    return [
+      { label: "配置不全", tone: "warn" },
+      ...(input.fromEnv ? [ENV_SOURCE_PILL] : []),
+    ];
+  }
+  return [{ label: "未配置", tone: "off" }];
+}

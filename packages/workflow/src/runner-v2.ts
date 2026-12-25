@@ -14,8 +14,14 @@ import {
 } from "./domain.js";
 import type { AgentMemoryStore } from "./agent-memory.js";
 import type { LanguageModel } from "ai";
+import type { CommunityUnlockStore } from "./community/unlock-cache-store.js";
+import type {
+  CandidateCommunityResolver,
+  CommunityUnlockRuntimeDeps,
+} from "./acquisition-v2/candidate-resolver.js";
 import { runTvAcquisitionV2, type RunTvAcquisitionV2Request } from "./acquisition-v2/run-tv-v2.js";
 import type { TitleResearchOptions } from "./acquisition-v2/title-research.js";
+import type { TransferFileFilterConfig } from "./transfer-filter-config.js";
 import type { BridgedV2Result } from "./acquisition-v2/workflow-v2-bridge.js";
 import { makeProgressSink } from "./acquisition-v2/progress-sink.js";
 import { makeAgentTraceSink, combineToolEventSinks } from "./acquisition-v2/agent-trace-sink.js";
@@ -82,8 +88,16 @@ interface TvV2Common {
   agentMemory?: boolean;
   /** Web-reference tools (alternate titles, fan-season ↔ TMDB episode mapping). */
   titleResearch?: TitleResearchOptions;
+  /** 转存文件体积上下限与排除词硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   /**
    * Wall clock for the run. Drives the engine's timestamps (including the
    * terminal notification's `createdAt`) AND the persisted `finishedAt`, which
@@ -101,6 +115,7 @@ function resolveNow(input: { now?: () => string }): () => string {
 
 // ⚠ TS does not excess-property-check spread expressions: a field spread by worker.ts that is NOT listed here is silently dropped (this happened to jevJudge on 2026-09-20 and was only caught by the live A/B). Every optional worker→workflow field must appear in TvV2Common, here, and in run-tv-v2.ts.
 function passthrough(input: TvV2Common): {
+  accountId?: string;
   searchBudget?: number;
   maxSteps?: number;
   preferredLanguage?: string;
@@ -111,10 +126,15 @@ function passthrough(input: TvV2Common): {
   jevJudge?: JevJudge;
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   titleResearch?: TitleResearchOptions;
+  transferFileFilter?: TransferFileFilterConfig;
   drives?: AcquisitionDriveContext[];
+  communityResolver?: CandidateCommunityResolver;
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
 } {
   return {
     ...memoryOption(input),
+    ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
     ...(input.searchBudget === undefined ? {} : { searchBudget: input.searchBudget }),
     ...(input.maxSteps === undefined ? {} : { maxSteps: input.maxSteps }),
     ...(input.preferredLanguage === undefined ? {} : { preferredLanguage: input.preferredLanguage }),
@@ -124,7 +144,11 @@ function passthrough(input: TvV2Common): {
     ...(input.assrtToken === undefined ? {} : { assrtToken: input.assrtToken }),
     ...(input.jevJudge === undefined ? {} : { jevJudge: input.jevJudge }),
     ...(input.titleResearch === undefined ? {} : { titleResearch: input.titleResearch }),
+    ...(input.transferFileFilter === undefined ? {} : { transferFileFilter: input.transferFileFilter }),
     ...(input.drives === undefined ? {} : { drives: input.drives }),
+    ...(input.communityResolver === undefined ? {} : { communityResolver: input.communityResolver }),
+    ...(input.communityUnlock === undefined ? {} : { communityUnlock: input.communityUnlock }),
+    ...(input.communityUnlockStore === undefined ? {} : { communityUnlockStore: input.communityUnlockStore }),
   };
 }
 
@@ -1676,8 +1700,16 @@ async function runMovieAcquisitionV2AndPersistUncoordinated(input: {
   agentMemory?: boolean;
   /** Web-reference tools (alternate titles). */
   titleResearch?: TitleResearchOptions;
+  /** 转存文件体积上下限与排除词硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   /** A replace_request run (user message): persisted under kind replace_request. */
   userRequest?: RunMovieAcquisitionV2Request["userRequest"];
   /** Replace runs: whether the film was obtained before (see RunMovieAcquisitionV2Request). */
@@ -1722,7 +1754,12 @@ async function runMovieAcquisitionV2AndPersistUncoordinated(input: {
     ...linkHistoryOption({ ...input, workflowRunId: input.workflowRun.id, now }),
     ...memoryOption(input),
     ...(input.titleResearch === undefined ? {} : { titleResearch: input.titleResearch }),
+    ...(input.transferFileFilter === undefined ? {} : { transferFileFilter: input.transferFileFilter }),
     ...(prepared.drives === undefined ? {} : { drives: prepared.drives }),
+    ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
+    ...(input.communityResolver === undefined ? {} : { communityResolver: input.communityResolver }),
+    ...(input.communityUnlock === undefined ? {} : { communityUnlock: input.communityUnlock }),
+    ...(input.communityUnlockStore === undefined ? {} : { communityUnlockStore: input.communityUnlockStore }),
   });
 
   const accountId = input.accountId ?? DEFAULT_ACCOUNT_ID;

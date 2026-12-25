@@ -1,10 +1,33 @@
 import type {
+  MediaType,
   PackageTreeFile,
   ResourceCandidate,
   ResourceSnapshot,
   TransferAttempt,
   VerifiedFile,
 } from "./domain.js";
+
+/** 搜索上下文：由上层任务编排或预准备服务构建，随 ResourceProvider.search 透传至各资源源。 */
+export interface SearchMediaContext {
+  tmdbId?: number;
+  doubanId?: string;
+  imdbId?: string;
+  mediaType?: MediaType;
+  title?: string;
+  originalTitle?: string;
+  aliases?: readonly string[];
+  year?: number;
+  seasonNumber?: number;
+  seasons?: readonly number[];
+  originCountries?: readonly string[];
+}
+
+/** 资源检索入参：mediaContext 为可选扩展字段，保持既有调用方与测试夹具向后兼容。 */
+export interface ResourceSearchInput {
+  keyword: string;
+  workflowRunId?: string;
+  mediaContext?: SearchMediaContext;
+}
 
 export interface ResourceProvider {
   /**
@@ -14,7 +37,7 @@ export interface ResourceProvider {
    * global resource_snapshots primary key and the second run's snapshot is lost
    * — the same reason transfer-attempt ids are run-scoped.
    */
-  search(input: { keyword: string; workflowRunId?: string }): Promise<ResourceSnapshot>;
+  search(input: ResourceSearchInput): Promise<ResourceSnapshot>;
 }
 
 /** A video file whose name exposes no episode identity — invisible to verification until rescued. */

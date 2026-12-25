@@ -22,6 +22,26 @@ export * from "./commands.js";
 export * from "./pansou-provider.js";
 export * from "./haisou-provider.js";
 export * from "./prowlarr-provider.js";
+export * from "./nullbr-provider.js";
+export * from "./anime-source-provider.js";
+export {
+  OnlineDocsResourceProvider,
+  brandOfUrl as detectOnlineDocShareBrand,
+  clearOnlineDocsCacheForTests,
+  resourceTypeToStorageProvider,
+  validateOnlineDocUrl,
+  type OnlineDocProviderType,
+  type OnlineDocSourceItem,
+  type OnlineDocUrlValidationResult,
+  type OnlineDocsFetch,
+  type OnlineDocsFetchInit,
+  type OnlineDocsHttpResponse,
+  type OnlineDocsResourceProviderOptions,
+} from "./online-docs-provider.js";
+export * from "./xiaoya/index.js";
+export * from "./community/index.js";
+export * from "./checkin/index.js";
+export * from "./pan115-life/index.js";
 export * from "./composite-provider.js";
 export * from "./fallback-provider.js";
 export * from "./jev-judge.js";
@@ -66,6 +86,8 @@ export * from "./runtime-policy.js";
 export * from "./notify.js";
 export * from "./media-server-refresh.js";
 export * from "./selection-preference.js";
+export * from "./transfer-filter-config.js";
+export * from "./acquisition-v2/transfer-file-filter.js";
 export * from "./pan115-qrcode-login.js";
 export * from "./acquisition-v2/storage-115-simulator.js";
 export * from "./acquisition-v2/fake-provider.js";
@@ -83,6 +105,7 @@ export * from "./acquisition-v2/activity.js";
 export * from "./acquisition-v2/repetition-stop.js";
 export * from "./acquisition-v2/agent-loop-guards.js";
 export * from "./acquisition-v2/candidate-registry.js";
+export * from "./acquisition-v2/candidate-resolver.js";
 export * from "./acquisition-v2/real-provider-adapter.js";
 export * from "./acquisition-v2/real-storage-adapter.js";
 export * from "./acquisition-v2/multi-drive-storage.js";
@@ -97,3 +120,4 @@ export * from "./acquisition-v2/stub-model.js";
 export * from "./runner-v2.js";
 export * from "./staging-janitor.js";
 export * from "./staging-recovery.js";
+export * from "./media-server-audit/index.js";

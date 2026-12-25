@@ -4,7 +4,7 @@
 - **项目定位**：巡影 · Mediary Scout（`pickarm/mediary-scout` Fork）是面向自部署 NAS / VPS 的 Agent 驱动多网盘媒体库，采用**单个 `linux/amd64` Next.js Standalone 容器 = Web + 进程内后台 Worker** 形态，外接 PostgreSQL、PanSou 与可选 Redis。
 - **上游基线与同步状态**：上游为 `fancydirty/mediary-scout`，初始基线 `282ef781edf876d2c7ecbadbc8d2bd147759006e`；已同步合入上游至 `582a3b73`（`#379`，含通用选源偏好与 Emby / Jellyfin / Plex / Webhook 入库刷新），并落地 Fork v1.1（`F01–F26`）、默认强制登录（`78e2a9b`）、去远程访问清理、内置 TMDB 图片代理、TMDB 搜索扩容与 GHCR 镜像更新检测。保持原有获取、验证、追更和多账号隔离能力。
 - **镜像发布源**：统一发布至纯 GHCR `ghcr.io/pickarm/mediary-scout`（零外部 Docker Hub 密钥）。部分历史文档（如 `docs/fork/PRD.md`、`docs/fork/TECHNICAL-DESIGN.md`）中遗留的旧 `qicket/mediary-scout` 名称以实际代码与 `.github/workflows/` 为准。
-- **需求与视觉约定**：首版需求、接口和验收以 `docs/fork/PRD.md`、`docs/fork/TECHNICAL-DESIGN.md`、`docs/fork/TASKS.md` 为准；部署与迁移补充见 `docs/fork/DEPLOYMENT.md`、`docs/fork/MIGRATION.md`。产品文案使用简体中文；新增 UI 复用现有 CSS token、按钮、面板和导航，不另建视觉体系。
+- **需求与视觉约定**：首版需求、接口和验收以 `docs/fork/PRD.md`、`docs/fork/TECHNICAL-DESIGN.md`、`docs/fork/TASKS.md` 为准；部署与迁移补充见 `docs/fork/DEPLOYMENT.md`、`docs/fork/MIGRATION.md`；社区源与网盘增强能力（波次 1～5）见 `docs/community-and-netdisk-enhancements.md`。产品文案使用简体中文；新增 UI 复用现有 CSS token、按钮、面板和导航，不另建视觉体系。
 
 ## 2. Monorepo 目录结构与模块边界
 - **运行基线**：Node.js `>=22.13.0`、npm workspaces（`apps/*`、`packages/*`）、Next.js 16 + React 19 + TypeScript 5.9 + Vitest 4 + ESLint 10。
@@ -16,7 +16,7 @@
 - **`apps/web`（`@media-track/web`）**：Next.js 16 App Router 应用。
   - **核心页面（`app/`）**：`/`（首页搜索 + 热门 + 分页库墙）、`/w/[storageId]`（旧工作区路径兼容重定向）、`/show/[tmdbId]`（作品详情/季集/追更/换源留言）、`/activity`（活动与队列）、`/notifications`（通知）、`/system`（系统信息：数据库/Redis/版本/运行时间/入库统计）、`/foreign-work/[workflowRunId]`（异作品确认）、`/library/manage`（已有库扫描/识别/模板/整理）、`/library-demo`（演示页）、`/settings`（网盘/资源与服务/获取偏好/巡检与通知/消息机器人/更新/账号）、`/login`（登录与首次站主认领）。
   - **主要 API 分组（`app/api/`）**：`/api/auth/*`、`/api/health`、`/api/system/info`、`/api/workflows/{run-next,run-type3}`、`/api/agent/{acquire,activity,config,library,patrol}`、`/api/library/*`（含 `/api/library/progress` 共享 SSE）、`/api/{115,quark,uc,guangya,tianyi,pan123}/qrcode/*`、`/api/activity/*`、`/api/notifications/meta`、`/api/settings/attention{,/dismiss}`、`/api/tmdb/image/[size]/[...path]`、`/api/update/{status,busy,hold}`。
-  - **进程内 6 类后台 Worker**（由 `instrumentation.ts` 初始化代理、校验配置与迁移后启动）：主队列/每日巡检（`lib/background-worker.ts`）、扫描与识别恢复（`lib/library-scan-worker.ts`）、手动整理（`lib/library-organization-worker.ts`）、自动整理调度（`lib/library-auto-organization-worker.ts`）、非网盘提前准备（`lib/library-preparation-worker.ts`）、三平台消息机器人（`lib/messaging/worker.ts`）。
+  - **进程内 9 类后台 Worker**（由 `instrumentation.ts` 初始化代理、校验配置与迁移后启动）：主队列/每日巡检（`lib/background-worker.ts`）、扫描与识别恢复（`lib/library-scan-worker.ts`）、手动整理（`lib/library-organization-worker.ts`）、自动整理调度（`lib/library-auto-organization-worker.ts`）、非网盘提前准备（`lib/library-preparation-worker.ts`）、三平台消息机器人（`lib/messaging/worker.ts`）、社区维护与签到（`lib/community-maintenance-worker.ts`）、115 生活事件流（`lib/pan115-life-worker.ts`）、Emby/Jellyfin 缺集与洗版审计（`lib/media-server-audit-worker.ts`）。
 - **`apps/desktop`**：上游保留的 Electron 桌面封装（Fork 不发布桌面安装包，CI 仍校验其 `tsc`）。
 - **`workers/`**：
   - 仅保留 `workers/tmdb-proxy/`（Cloudflare Worker TMDB 元数据与图片只读代理）。
@@ -42,7 +42,7 @@
 - 不擅自 commit/push、改其他分支或重置工作区。提交由主代理完成，禁止覆盖他人改动。
 
 ## 5. 不变量与数据/运行约束
-- **PostgreSQL 唯一持久化来源**：PostgreSQL 是任务、扫描进度、导入、整理、消息游标与摘要记录的持久化来源（含 22 张核心表 + 17 张 `library_*` + `messaging_jobs` + `tmdb_search_cache`；表结构变更须同步核查 `scripts/fork-migration-policy.json`）。SQLite 开发库已淘汰。Redis 仅作可选摘要缓存，Redis 故障只能降级回 PG，不得丢任务或重复写盘。
+- **PostgreSQL 唯一持久化来源**：PostgreSQL 是任务、扫描进度、导入、整理、消息游标与摘要记录的持久化来源（含 22 张核心表 + 17 张 `library_*` + `messaging_jobs` + `tmdb_search_cache` + 波次 1～5 新增 6 张表 `xiaoya_share_mounts`、`xiaoya_index_entries`、`community_unlock_cache`、`checkin_logs`、`pan115_life_cursors`、`media_server_audit_state`；表结构变更须同步核查 `scripts/fork-migration-policy.json`）。SQLite 开发库已淘汰。Redis 仅作可选摘要缓存，Redis 故障只能降级回 PG，不得丢任务或重复写盘。
 - **`pg.Pool` 与并发 DDL 硬约束**：所有新建 `pg.Pool`（含生产代码与测试）**必须挂载 `pool.on("error", ...)`**，防止数据库重启或临时测试库销毁时触发 `57P01` 未捕获异常；`CREATE TABLE IF NOT EXISTS` 并发下必须受 advisory lock 保护；PG 集成测试文件必须串行执行（`--no-file-parallelism`）避免 DDL 死锁。
 - **身份键与防伪造**：身份键包含账号、网盘、媒体类型、TMDB ID。文件和目录以 provider ID 为身份，名称不是身份。扫描来源资源使用专用导入事务，不伪造获取或转存成功记录；自动补缺默认关闭，既有作品的开关不被覆盖。
 - **整理安全与超时回读**：整理不删除视频，不覆盖其他版本；字幕配对保留语言和 forced 标记。写请求超时后先回读核实。

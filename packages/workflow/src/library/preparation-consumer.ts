@@ -1,6 +1,6 @@
 import type { JevJudge, JevJudgeInput, JevJudgeResult } from "../jev-judge.js";
 import type { ResourceSnapshot } from "../domain.js";
-import type { ResourceProvider } from "../ports.js";
+import type { ResourceProvider, ResourceSearchInput } from "../ports.js";
 import type { PreparationDescriptor, PreparationResult } from "./preparation-store.js";
 
 export interface PreparationResultReader {
@@ -24,7 +24,8 @@ export function createPreparationConsumer(input: {
   let matchedJev: PreparationResult["jev"] | undefined;
 
   const resourceProvider: ResourceProvider = {
-    async search(search) {
+    /** 命中预准备裸片名快照时直接复用；未命中则原样透传检索入参（含 mediaContext）至内层源。 */
+    async search(search: ResourceSearchInput) {
       let descriptor: PreparationDescriptor | null = null;
       let ready: PreparationResult | null = null;
       if (search.workflowRunId && input.loadDescriptor) {

@@ -1,7 +1,7 @@
 import type { AgentMemoryStore } from "../agent-memory.js";
 import type { LanguageModel } from "ai";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "../ports.js";
-import type { AuditEvent } from "../domain.js";
+import type { AuditEvent, MediaType } from "../domain.js";
 import {
   bindRecoveryDirectories,
   ensureSeasonAcquisitionDirectories,
@@ -15,11 +15,17 @@ import {
   type StagingRecoveryDirectories,
   type AcquisitionDirectories,
 } from "./directory-lifecycle.js";
+import type { CommunityUnlockStore } from "../community/unlock-cache-store.js";
+import type {
+  CandidateCommunityResolver,
+  CommunityUnlockRuntimeDeps,
+} from "./candidate-resolver.js";
 import type { DeadLinkStore } from "./dead-links.js";
 import { readLandedSize } from "./landed-size.js";
 import type { AgentToolEvent } from "./activity.js";
 import { runAcquisitionV2, type AcquisitionV2Outcome, type RunAcquisitionV2Request, type RunAcquisitionV2Result } from "./orchestrator.js";
 import type { JevJudge } from "../jev-judge.js";
+import type { TransferFileFilterConfig } from "../transfer-filter-config.js";
 import { syncSeasonNeed } from "./sync-need.js";
 import type { SearchProfile } from "./search-profile.js";
 
@@ -42,7 +48,18 @@ export interface RunAcquisitionV2WorkflowRequest {
   executor: StorageExecutor;
   model: LanguageModel;
   workflowRunId: string;
-  title: { name: string; year: number; aliases: string[]; tmdbId: number };
+  title: {
+    name: string;
+    year: number;
+    aliases: string[];
+    tmdbId: number;
+    /** 作品细分类型，用于区分 tv 与 anime 等上下文场景。 */
+    mediaType?: MediaType;
+    /** 作品原名，供多源关键词补充与归一化匹配使用。 */
+    originalTitle?: string;
+    doubanId?: string;
+    imdbId?: string;
+  };
   /** Library category parent (Movies/TV/Anime), chosen by title.type upstream. */
   categoryParentId: string;
   seasons: V2WorkflowSeason[];
@@ -70,6 +87,14 @@ export interface RunAcquisitionV2WorkflowRequest {
   /** Optional Jev candidate prefilter (see orchestrator.jevJudge). */
   jevJudge?: JevJudge;
   deadLinkStore?: DeadLinkStore;
+  /** 所属账号 ID，用于社区解锁缓存隔离与死链失效 */
+  accountId?: string;
+  /** 社区按需解锁解析器 */
+  communityResolver?: CandidateCommunityResolver;
+  /** 账号级社区解锁依赖包 */
+  communityUnlock?: CommunityUnlockRuntimeDeps;
+  /** 社区解锁缓存仓库 */
+  communityUnlockStore?: Pick<CommunityUnlockStore, "invalidateCache">;
   /** Agent memory (see orchestrator.memory). */
   memory?: { store: AgentMemoryStore; accountId: string; drive?: string };
   /** A replace_request run (see orchestrator.userRequest). Its episodes join the
@@ -88,6 +113,8 @@ export interface RunAcquisitionV2WorkflowRequest {
   titleResearch?: { web: { llmBaseURL?: string; llmApiKey?: string; timeoutMs?: number; limit?: number } };
   /** Ordered active drives for this account in unified multi-drive mode. */
   drives?: AcquisitionDriveContext[];
+  /** 转存文件体积上下限与排除词硬过滤配置 */
+  transferFileFilter?: TransferFileFilterConfig;
   onProgress?: (event: AgentToolEvent) => void;
 }
 
@@ -189,24 +216,31 @@ export async function runAcquisitionV2Workflow(
     };
   }
 
+  // 构造传给编排器的目标上下文（通过独立变量传递，兼顾与既有目标类型的结构兼容性）。
+  const targetPayload = {
+    kind: "tv" as const,
+    title: request.title.name,
+    aliases: request.title.aliases,
+    year: request.title.year,
+    seasons: request.seasons.map((season) => season.seasonNumber),
+    // Only the truly missing ones: episodes to replace join the need inside the
+    // orchestrator and are described separately in the USER REQUESTS block.
+    missingEpisodes: before.missing,
+    qualityPreference: request.qualityPreference,
+    ...(request.title.tmdbId ? { tmdbId: request.title.tmdbId } : {}),
+    ...(request.title.mediaType ? { mediaType: request.title.mediaType } : {}),
+    ...(request.title.originalTitle ? { originalTitle: request.title.originalTitle } : {}),
+    ...(request.title.doubanId ? { doubanId: request.title.doubanId } : {}),
+    ...(request.title.imdbId ? { imdbId: request.title.imdbId } : {}),
+  };
+
   // Run the strong TV/anime agent over the sandbox.
   const v2 = await runAcquisitionV2({
     provider: request.provider,
     executor: request.executor,
     model: request.model,
     workflowRunId: request.workflowRunId,
-    target: {
-      kind: "tv",
-      title: request.title.name,
-      aliases: request.title.aliases,
-      year: request.title.year,
-      seasons: request.seasons.map((season) => season.seasonNumber),
-      // Only the truly missing ones: episodes to replace join the need inside the
-      // orchestrator and are described separately in the USER REQUESTS block.
-      missingEpisodes: before.missing,
-      qualityPreference: request.qualityPreference,
-      ...(request.title.tmdbId ? { tmdbId: request.title.tmdbId } : {}),
-    },
+    target: targetPayload,
     stagingDirectoryId: directories.stagingDirectoryId,
     targetSeasonDirectoryIds: directories.seasonDirectoryIds,
     ...(request.searchBudget === undefined ? {} : { searchBudget: request.searchBudget }),
@@ -221,6 +255,10 @@ export async function runAcquisitionV2Workflow(
     ...(request.assrtToken === undefined ? {} : { assrtToken: request.assrtToken }),
     ...(request.jevJudge === undefined ? {} : { jevJudge: request.jevJudge }),
     ...(request.deadLinkStore ? { deadLinkStore: request.deadLinkStore } : {}),
+    ...(request.accountId === undefined ? {} : { accountId: request.accountId }),
+    ...(request.communityResolver === undefined ? {} : { communityResolver: request.communityResolver }),
+    ...(request.communityUnlock === undefined ? {} : { communityUnlock: request.communityUnlock }),
+    ...(request.communityUnlockStore === undefined ? {} : { communityUnlockStore: request.communityUnlockStore }),
     ...(request.memory ? { memory: request.memory } : {}),
     ...(request.userRequest ? { userRequest: request.userRequest } : {}),
     ...(request.stagingRecovery
@@ -232,6 +270,7 @@ export async function runAcquisitionV2Workflow(
     ...(request.linkHistory ? { linkHistory: request.linkHistory } : {}),
     ...(request.titleResearch === undefined ? {} : { titleResearch: request.titleResearch }),
     ...(request.drives === undefined ? {} : { drives: request.drives }),
+    ...(request.transferFileFilter === undefined ? {} : { transferFileFilter: request.transferFileFilter }),
     ...(request.onProgress ? { onProgress: request.onProgress } : {}),
     unmovedStaging,
     ...(request.stagingRecovery ? { terminalCleanup } : {}),
