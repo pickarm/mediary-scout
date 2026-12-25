@@ -635,6 +635,34 @@ export function LibraryStrmPanel({ storages, onBadgeChange }: LibraryStrmPanelPr
               </button>
             </div>
 
+            {/* 顺序保护引导条 */}
+            <div className={styles.noticeInfo} role="status" data-testid="strm-rename-order-notice">
+              <ShieldCheck size={16} style={{ flex: "none", marginTop: 2 }} />
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                <span>
+                  顺序保护已开启：所有文件须先在「库管理」完成识别与规范重命名（或经搜片自动命名入库），片库工具才会执行刮削；未重命名的文件会自动跳过，避免产生错名 NFO 与配图。
+                </span>
+                <Link
+                  href="/library/manage"
+                  className="secondary-button"
+                  style={{ flex: "none" }}
+                  data-testid="link-library-manage-rename"
+                >
+                  前往库管理重命名
+                </Link>
+              </div>
+            </div>
+
             {/* 一键操作按钮栏 */}
             <div className={styles.actionBar}>
               <button

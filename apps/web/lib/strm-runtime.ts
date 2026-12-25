@@ -98,6 +98,7 @@ import {
   type StrmEngineEntry,
   type StrmEngineMapping,
   type StrmEngineSettings,
+  type StrmEntryRecord,
   type StrmLogEvent,
   type StrmLoggerPort,
   type StrmMediaKind,
@@ -3014,13 +3015,33 @@ interface IndexedMediaMeta {
   year: number | null;
   seasonNumber: number | null;
   episodeCodes: string[];
+  organizedName: string;
   organizedRelativePath?: string;
+  source: "organization_index" | "acquisition_naming";
 }
 
-interface StorageMediaIndexCache {
+export interface StorageMediaIndexCache {
+  byFileId: Map<string, IndexedMediaMeta>;
   byRelPathLower: Map<string, IndexedMediaMeta>;
   byLastTwoSegmentsLower: Map<string, IndexedMediaMeta>;
-  byFileNameLower: Map<string, IndexedMediaMeta>;
+  byVerifiedAcqNameLower: Map<string, IndexedMediaMeta>;
+  driftedFileIds: Set<string>;
+  driftedRelPathsLower: Set<string>;
+  pendingOrgFileIds: Set<string>;
+}
+
+export type StrmScrapeRenameGateReason =
+  | "ok"
+  | "pending_organization"
+  | "drifted"
+  | "name_mismatch"
+  | "unrenamed";
+
+export interface StrmScrapeRenameGateResult {
+  allowed: boolean;
+  reason: StrmScrapeRenameGateReason;
+  message: string;
+  matchedMeta?: IndexedMediaMeta;
 }
 
 function parseEpisodeNumbersFromCodes(codes: readonly string[] | undefined): number[] {
@@ -3090,19 +3111,24 @@ async function loadStorageMediaIndex(
   accountId: string,
   connectedStorageId: string,
 ): Promise<StorageMediaIndexCache> {
+  const byFileId = new Map<string, IndexedMediaMeta>();
   const byRelPathLower = new Map<string, IndexedMediaMeta>();
   const byLastTwoSegmentsLower = new Map<string, IndexedMediaMeta>();
-  const byFileNameLower = new Map<string, IndexedMediaMeta>();
+  const byVerifiedAcqNameLower = new Map<string, IndexedMediaMeta>();
+  const driftedFileIds = new Set<string>();
+  const driftedRelPathsLower = new Set<string>();
+  const pendingOrgFileIds = new Set<string>();
 
-  const [orgResult, acqResult] = await Promise.all([
+  const [orgResult, acqResult, pendingOrgResult] = await Promise.all([
     pool
       .query<{
         file_id: string;
         organized_name: string;
         organized_relative_path: string;
         identity: unknown;
+        drift_status?: string | null;
       }>(
-        `SELECT file_id, organized_name, organized_relative_path, identity
+        `SELECT file_id, organized_name, organized_relative_path, identity, drift_status
            FROM library_organized_index
           WHERE account_id = $1 AND connected_storage_id = $2`,
         [accountId, connectedStorageId],
@@ -3113,6 +3139,7 @@ async function loadStorageMediaIndex(
           organized_name: string;
           organized_relative_path: string;
           identity: unknown;
+          drift_status?: string | null;
         }>,
       })),
     pool
@@ -3140,9 +3167,32 @@ async function loadStorageMediaIndex(
           episode_codes: unknown;
         }>,
       })),
+    pool
+      .query<{ file_id: string }>(
+        `SELECT DISTINCT file_id
+           FROM library_organization_operations
+          WHERE account_id = $1
+            AND connected_storage_id = $2
+            AND status IN ('planned', 'running', 'failed')`,
+        [accountId, connectedStorageId],
+      )
+      .catch(() => ({ rows: [] as Array<{ file_id: string }> })),
   ]);
 
+  for (const row of pendingOrgResult.rows) {
+    if (row.file_id) {
+      pendingOrgFileIds.add(row.file_id);
+    }
+  }
+
   for (const row of orgResult.rows) {
+    const relKey = row.organized_relative_path.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+    if (row.drift_status === "drifted") {
+      if (row.file_id) driftedFileIds.add(row.file_id);
+      if (relKey) driftedRelPathsLower.add(relKey);
+      continue;
+    }
+
     const idObj =
       row.identity && typeof row.identity === "object" && !Array.isArray(row.identity)
         ? (row.identity as Record<string, unknown>)
@@ -3170,9 +3220,13 @@ async function loadStorageMediaIndex(
       year,
       seasonNumber,
       episodeCodes,
+      organizedName: row.organized_name.trim(),
       organizedRelativePath: row.organized_relative_path,
+      source: "organization_index",
     };
-    const relKey = row.organized_relative_path.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+    if (row.file_id) {
+      byFileId.set(row.file_id, meta);
+    }
     if (relKey) {
       byRelPathLower.set(relKey, meta);
       const parts = relKey.split("/").filter(Boolean);
@@ -3183,15 +3237,11 @@ async function loadStorageMediaIndex(
         }
       }
     }
-    const nameKey = row.organized_name.trim().toLowerCase();
-    if (nameKey && !byFileNameLower.has(nameKey)) {
-      byFileNameLower.set(nameKey, meta);
-    }
   }
 
   for (const row of acqResult.rows) {
-    const nameKey = row.target_name.trim().toLowerCase();
-    if (!nameKey || byFileNameLower.has(nameKey)) continue;
+    const cleanTargetName = row.target_name.trim();
+    const nameKey = cleanTargetName.toLowerCase();
     const rawCodes = Array.isArray(row.episode_codes)
       ? row.episode_codes.filter((c): c is string => typeof c === "string")
       : [];
@@ -3203,7 +3253,7 @@ async function loadStorageMediaIndex(
         break;
       }
     }
-    byFileNameLower.set(nameKey, {
+    const meta: IndexedMediaMeta = {
       remoteFileId: row.file_id,
       tmdbId: Number(row.tmdb_id),
       mediaType: row.media_type === "movie" ? "movie" : "tv",
@@ -3211,10 +3261,154 @@ async function loadStorageMediaIndex(
       year: null,
       seasonNumber,
       episodeCodes: rawCodes,
-    });
+      organizedName: cleanTargetName,
+      source: "acquisition_naming",
+    };
+    if (row.file_id && !byFileId.has(row.file_id) && !driftedFileIds.has(row.file_id)) {
+      byFileId.set(row.file_id, meta);
+    }
+    if (nameKey && !byVerifiedAcqNameLower.has(nameKey)) {
+      byVerifiedAcqNameLower.set(nameKey, meta);
+    }
   }
 
-  return { byRelPathLower, byLastTwoSegmentsLower, byFileNameLower };
+  return {
+    byFileId,
+    byRelPathLower,
+    byLastTwoSegmentsLower,
+    byVerifiedAcqNameLower,
+    driftedFileIds,
+    driftedRelPathsLower,
+    pendingOrgFileIds,
+  };
+}
+
+function extractRelativeLowerFromMapping(
+  mapping: Pick<StrmEngineMapping, "openlistPath">,
+  openlistPath: string,
+): string {
+  const normRoot = normalizeStrmOpenListPath(mapping.openlistPath);
+  const normFile = normalizeStrmOpenListPath(openlistPath);
+  let rel = normFile.slice(1);
+  if (normRoot !== "/" && normFile.startsWith(`${normRoot}/`)) {
+    rel = normFile.slice(normRoot.length + 1);
+  }
+  return rel.replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+}
+
+function lookupPathInSetBySuffix(
+  relLower: string,
+  targetSet: ReadonlySet<string>,
+): boolean {
+  if (!relLower) return false;
+  if (targetSet.has(relLower)) return true;
+  let slashIdx = relLower.indexOf("/");
+  while (slashIdx >= 0 && slashIdx + 1 < relLower.length) {
+    if (targetSet.has(relLower.slice(slashIdx + 1))) return true;
+    slashIdx = relLower.indexOf("/", slashIdx + 1);
+  }
+  return false;
+}
+
+function lookupPathInMapBySuffix<T>(
+  relLower: string,
+  targetMap: ReadonlyMap<string, T>,
+): T | null {
+  if (!relLower) return null;
+  const exact = targetMap.get(relLower);
+  if (exact !== undefined) return exact;
+  let slashIdx = relLower.indexOf("/");
+  while (slashIdx >= 0 && slashIdx + 1 < relLower.length) {
+    const hit = targetMap.get(relLower.slice(slashIdx + 1));
+    if (hit !== undefined) return hit;
+    slashIdx = relLower.indexOf("/", slashIdx + 1);
+  }
+  return null;
+}
+
+/**
+ * 「先重命名、后刮削」硬顺序门禁：
+ * 仅允许经过「库管理」规范整理（且未漂移、不在整理队列中）或经搜片入库命名核实的文件进入刮削。
+ */
+export function evaluateStrmScrapeRenameGate(input: {
+  entry: Pick<StrmEngineEntry, "remoteFileId" | "openlistPath" | "remotePath" | "localStrmPath">;
+  mapping: Pick<StrmEngineMapping, "openlistPath">;
+  index: StorageMediaIndexCache;
+}): StrmScrapeRenameGateResult {
+  const { entry, mapping, index } = input;
+  const sourcePath = (entry.openlistPath || entry.remotePath || entry.localStrmPath || "").trim();
+  const currentFileName = path.posix.basename(sourcePath.replaceAll("\\", "/")).trim();
+  const currentFileNameLower = currentFileName.toLowerCase();
+  const relLower = entry.openlistPath
+    ? extractRelativeLowerFromMapping(mapping, entry.openlistPath)
+    : "";
+
+  if (entry.remoteFileId && index.pendingOrgFileIds.has(entry.remoteFileId)) {
+    return {
+      allowed: false,
+      reason: "pending_organization",
+      message: "文件仍在库管理整理重命名队列中，请等待重命名完成后再刮削",
+    };
+  }
+
+  if (
+    (entry.remoteFileId && index.driftedFileIds.has(entry.remoteFileId)) ||
+    lookupPathInSetBySuffix(relLower, index.driftedRelPathsLower)
+  ) {
+    return {
+      allowed: false,
+      reason: "drifted",
+      message: "文件命名已不符合当前规范（待重新整理），请先在「库管理」重新整理重命名后再刮削",
+    };
+  }
+
+  if (entry.remoteFileId) {
+    const byId = index.byFileId.get(entry.remoteFileId);
+    if (byId) {
+      if (currentFileNameLower && byId.organizedName.trim().toLowerCase() === currentFileNameLower) {
+        return {
+          allowed: true,
+          reason: "ok",
+          message: byId.source === "acquisition_naming" ? "已通过搜片入库命名核实" : "已完成规范重命名",
+          matchedMeta: byId,
+        };
+      }
+      return {
+        allowed: false,
+        reason: "name_mismatch",
+        message: "当前网盘文件名与库管理重命名记录不一致，请先校对目录或完成重命名后再刮削",
+      };
+    }
+  }
+
+  const byRel = lookupPathInMapBySuffix(relLower, index.byRelPathLower);
+  if (byRel) {
+    return {
+      allowed: true,
+      reason: "ok",
+      message: "已完成规范重命名",
+      matchedMeta: byRel,
+    };
+  }
+
+  const byAcqName = currentFileNameLower
+    ? index.byVerifiedAcqNameLower.get(currentFileNameLower)
+    : undefined;
+  if (byAcqName) {
+    return {
+      allowed: true,
+      reason: "ok",
+      message: "已通过搜片入库命名核实",
+      matchedMeta: byAcqName,
+    };
+  }
+
+  return {
+    allowed: false,
+    reason: "unrenamed",
+    message:
+      "尚未经过「库管理」规范重命名归档，已拦截刮削以防生成错名 NFO/图片；请先在「库管理」完成扫描与整理重命名",
+  };
 }
 
 function lookupMediaIndexMatch(
@@ -3224,24 +3418,9 @@ function lookupMediaIndexMatch(
   fileName: string,
 ): IndexedMediaMeta | null {
   if (!index) return null;
-  const normRoot = normalizeStrmOpenListPath(mapping.openlistPath);
-  const normFile = normalizeStrmOpenListPath(openlistPath);
-  let rel = normFile.slice(1);
-  if (normRoot !== "/" && normFile.startsWith(`${normRoot}/`)) {
-    rel = normFile.slice(normRoot.length + 1);
-  }
-  const relLower = rel.toLowerCase();
-  const byExactRel = index.byRelPathLower.get(relLower);
-  if (byExactRel) return byExactRel;
-
-  // 允许映射前缀多一层（如电影根目录或媒体库总目录）时按路径尾段 O(深度) 哈希匹配，避免 O(N) 扫全表
-  let slashIdx = relLower.indexOf("/");
-  while (slashIdx >= 0 && slashIdx + 1 < relLower.length) {
-    const suffix = relLower.slice(slashIdx + 1);
-    const hit = index.byRelPathLower.get(suffix);
-    if (hit) return hit;
-    slashIdx = relLower.indexOf("/", slashIdx + 1);
-  }
+  const relLower = extractRelativeLowerFromMapping(mapping, openlistPath);
+  const byRel = lookupPathInMapBySuffix(relLower, index.byRelPathLower);
+  if (byRel) return byRel;
 
   const parts = relLower.split("/").filter(Boolean);
   if (parts.length >= 2) {
@@ -3250,7 +3429,7 @@ function lookupMediaIndexMatch(
     if (byTail) return byTail;
   }
 
-  return index.byFileNameLower.get(fileName.trim().toLowerCase()) ?? null;
+  return index.byVerifiedAcqNameLower.get(fileName.trim().toLowerCase()) ?? null;
 }
 
 function getOrCreateUploadQueue(
@@ -3310,6 +3489,15 @@ interface AccountScraperContext {
   uploadQueue?: CloudUploadSyncQueue;
   logger: StrmLoggerPort;
   forceOverwriteOverride?: boolean;
+  trustVerifiedRename?: boolean;
+  checkRenameGate?: (input: {
+    entry: StrmEngineEntry;
+    mapping: StrmEngineMapping;
+  }) => Promise<StrmScrapeRenameGateResult>;
+  onBlockedByRenameGate?: (info: {
+    entry: StrmEngineEntry;
+    result: StrmScrapeRenameGateResult;
+  }) => void;
   settingsRepository?: { getSetting(key: string): Promise<string | null> };
 }
 
@@ -3438,9 +3626,32 @@ async function createAccountStrmScraperPort(
         return { ok: true, writtenFiles: [] };
       }
 
+      let gateMatchedMeta: IndexedMediaMeta | undefined;
+      if (!ctx.trustVerifiedRename && ctx.checkRenameGate) {
+        const gate = await ctx.checkRenameGate({ entry, mapping });
+        if (!gate.allowed) {
+          await ctx.store.updateEntryStatus(ctx.accountId, entry.id, { scrapeStatus: "skipped" });
+          ctx.onBlockedByRenameGate?.({ entry, result: gate });
+          ctx.logger.log({
+            stage: "scrape",
+            level: "warn",
+            fileName: path.basename(localStrmAbsPath),
+            message: `跳过刮削（${gate.message}）：${entry.localStrmPath}`,
+          });
+          return { ok: true, writtenFiles: [] };
+        }
+        gateMatchedMeta = gate.matchedMeta;
+      }
+
+      const rawMediaType = entry.mediaType ?? gateMatchedMeta?.mediaType ?? null;
       const mediaType: StrmMediaType | null =
-        entry.mediaType === "movie" ? "movie" : entry.mediaType ? "tv" : null;
-      const tmdbId = entry.tmdbId ?? null;
+        rawMediaType === "movie" ? "movie" : rawMediaType ? "tv" : null;
+      const tmdbId = entry.tmdbId ?? gateMatchedMeta?.tmdbId ?? null;
+      const effectiveSeasonNumber = entry.seasonNumber ?? gateMatchedMeta?.seasonNumber ?? null;
+      const effectiveEpisodeCodes =
+        entry.episodeCodes && entry.episodeCodes.length > 0
+          ? entry.episodeCodes
+          : (gateMatchedMeta?.episodeCodes ?? []);
       if (!mediaType || !tmdbId || tmdbId <= 0) {
         await ctx.store.updateEntryStatus(ctx.accountId, entry.id, { scrapeStatus: "skipped" });
         ctx.logger.log({
@@ -3457,7 +3668,7 @@ async function createAccountStrmScraperPort(
       const respectLock = scraperConfig.respectExistingLockdata ?? true;
 
       try {
-        const metadata = await loadAggregated(mediaType, tmdbId, entry.seasonNumber ?? null);
+        const metadata = await loadAggregated(mediaType, tmdbId, effectiveSeasonNumber);
         const writtenFiles: string[] = [];
 
         const safeWriteNfo = async (targetNfoPath: string, buildXml: (existing: string | null) => string) => {
@@ -3524,7 +3735,7 @@ async function createAccountStrmScraperPort(
             );
           }
 
-          const seasonNum = entry.seasonNumber ?? null;
+          const seasonNum = effectiveSeasonNumber;
           const seasonObj =
             seasonNum !== null
               ? metadata.seasons.find((s) => s.seasonNumber === seasonNum) ?? null
@@ -3543,7 +3754,7 @@ async function createAccountStrmScraperPort(
             }
           }
 
-          const episodeNums = parseEpisodeNumbersFromCodes(entry.episodeCodes);
+          const episodeNums = parseEpisodeNumbersFromCodes(effectiveEpisodeCodes);
           const primaryEpNum = episodeNums[0] ?? null;
           const episodeTargets: EpisodeArtworkTarget[] = [];
 
@@ -4122,6 +4333,16 @@ async function executeStrmJobInBackground(
       ? getOrCreateUploadQueue(accountId, strmRoot, openlistClient, storePort, logger)
       : undefined;
 
+    const storageIndexCache = new Map<string, StorageMediaIndexCache>();
+    const loadIndexForStorage = async (storageId: string): Promise<StorageMediaIndexCache> => {
+      const cached = storageIndexCache.get(storageId);
+      if (cached) return cached;
+      const loaded = await loadStorageMediaIndex(pool, accountId, storageId);
+      storageIndexCache.set(storageId, loaded);
+      return loaded;
+    };
+    const blockedByRenameGateIds = new Set<string>();
+
     const scraperPort =
       mode !== "reconcile"
         ? await createAccountStrmScraperPort({
@@ -4133,6 +4354,13 @@ async function executeStrmJobInBackground(
             ...(uploadQueue ? { uploadQueue } : {}),
             logger,
             ...(mode === "force_rescrape" ? { forceOverwriteOverride: true } : {}),
+            checkRenameGate: async ({ entry, mapping }) => {
+              const idx = await loadIndexForStorage(mapping.connectedStorageId);
+              return evaluateStrmScrapeRenameGate({ entry, mapping, index: idx });
+            },
+            onBlockedByRenameGate: ({ entry }) => {
+              blockedByRenameGateIds.add(entry.id);
+            },
           })
         : undefined;
 
@@ -4141,14 +4369,6 @@ async function executeStrmJobInBackground(
         throw new Error("未配置 OpenList 服务地址，无法执行同步。");
       }
       const openlistPort = createStrmOpenListPortAdapter(openlistClient);
-      const storageIndexCache = new Map<string, StorageMediaIndexCache>();
-      const loadIndexForStorage = async (storageId: string): Promise<StorageMediaIndexCache> => {
-        const cached = storageIndexCache.get(storageId);
-        if (cached) return cached;
-        const loaded = await loadStorageMediaIndex(pool, accountId, storageId);
-        storageIndexCache.set(storageId, loaded);
-        return loaded;
-      };
 
       const engine = new StrmSyncEngine({
         strmRoot,
@@ -4241,7 +4461,6 @@ async function executeStrmJobInBackground(
           }
           if (mode === "force_rescrape") return true;
           if (entry.scrapeStatus === "done") return false;
-          if (entry.scrapeStatus === "skipped" && !entry.tmdbId) return false;
           return true;
         });
 
@@ -4289,6 +4508,14 @@ async function executeStrmJobInBackground(
 
     if (!controller.signal.aborted && embyPathsSet.size > 0) {
       await triggerTargetedEmbyRefresh(accountId, `STRM ${label}`, [...embyPathsSet], logger);
+    }
+
+    if (blockedByRenameGateIds.size > 0) {
+      logger.log({
+        stage: "scrape",
+        level: "warn",
+        message: `已按「先重命名后刮削」顺序拦截 ${blockedByRenameGateIds.size} 个未完成重命名的条目，防止错名刮削；请先前往「库管理」完成扫描与整理重命名，整理完成后将自动接力生成规范 STRM 并刮削。`,
+      });
     }
 
     logger.log({
@@ -5085,6 +5312,7 @@ export async function onMediaLandedForStrm(
       `SELECT connected_storage_id, file_id, target_root_id, organized_name, organized_relative_path, identity
          FROM library_organized_index
         WHERE account_id = $1
+          AND drift_status <> 'drifted'
           AND (identity->>'tmdbId') ~ '^\\d+$'
           AND (identity->>'tmdbId')::integer = ANY($2::integer[])
         ORDER BY updated_at DESC
@@ -5209,6 +5437,7 @@ export async function onMediaLandedForStrm(
       store,
       uploadQueue,
       logger,
+      trustVerifiedRename: true,
       ...(deps.settingsRepository ? { settingsRepository: deps.settingsRepository } : {}),
     }));
 
@@ -5316,18 +5545,30 @@ export interface OrganizationVerifiedStrmEntry {
   identity: OrganizationIdentity;
 }
 
+export interface OnOrganizationVerifiedForStrmDeps {
+  pool?: Pool;
+  store?: StrmStore;
+  strmRoot?: string;
+  openlistClient?: OpenListClient;
+  scraperPort?: StrmScraperPort;
+  refreshServers?: typeof triggerTargetedEmbyRefresh;
+}
+
 /**
- * 库整理核实落盘后的增量 STRM 钩子：非阻塞生成 `.strm` + 拷贝字幕 + 刮削 + 精准刷新 Emby，绝不阻断库整理本身。
+ * 库整理核实落盘后的增量 STRM 钩子：
+ * - 先清理该文件重命名前残存的旧名 `.strm` 与附属文件，并清空对应映射目录索引缓存；
+ * - 再按规范新名生成 `.strm` + 拷贝字幕 + 直接刮削 + 精准刷新 Emby，绝不阻断库整理本身。
  */
 export async function onOrganizationVerifiedForStrm(
   scope: { accountId: string; connectedStorageId: string },
   verifiedEntries: readonly OrganizationVerifiedStrmEntry[],
+  deps: OnOrganizationVerifiedForStrmDeps = {},
 ): Promise<void> {
   if (verifiedEntries.length === 0 || isRehearsalMode() || isDemoMode()) return;
 
   try {
-    const pool = getLibraryPool();
-    const store = getStrmStore(pool);
+    const pool = deps.pool ?? getLibraryPool();
+    const store = deps.store ?? getStrmStore(pool);
     const settings = await store.findSettings(scope.accountId);
     if (!settings || !settings.enabled || !settings.openlistBaseUrl.trim()) return;
 
@@ -5337,12 +5578,12 @@ export async function onOrganizationVerifiedForStrm(
     });
     if (mappings.length === 0) return;
 
-    const strmRoot = await resolveConfiguredStrmRoot();
+    const strmRoot = deps.strmRoot ?? (await resolveConfiguredStrmRoot());
     const logger = createStrmLogger(scope.accountId);
     const storePort = createPostgresStrmStorePortAdapter(store, scope.accountId, {
       queryExecutor: pool,
     });
-    const openlistClient = await buildAccountOpenListClient(scope.accountId, store);
+    const openlistClient = deps.openlistClient ?? (await buildAccountOpenListClient(scope.accountId, store));
     const openlistPort = createStrmOpenListPortAdapter(openlistClient);
     const masterSecret = await store.resolveMasterSecret();
     const uploadQueue = getOrCreateUploadQueue(
@@ -5352,15 +5593,32 @@ export async function onOrganizationVerifiedForStrm(
       storePort,
       logger,
     );
-    const scraperPort = await createAccountStrmScraperPort({
-      accountId: scope.accountId,
-      strmRoot,
-      settings,
-      masterSecret,
-      store,
-      uploadQueue,
-      logger,
+    const scraperPort =
+      deps.scraperPort ??
+      (await createAccountStrmScraperPort({
+        accountId: scope.accountId,
+        strmRoot,
+        settings,
+        masterSecret,
+        store,
+        uploadQueue,
+        logger,
+        trustVerifiedRename: true,
+      }));
+
+    // 预加载当前网盘活跃 STRM 记录，用于识别并清理同一 fileId 改名前的旧路径 STRM
+    const activeEntries = await store.listEntries(scope.accountId, {
+      connectedStorageId: scope.connectedStorageId,
+      status: "active",
+      limit: 5_000,
     });
+    const activeByFileId = new Map<string, StrmEntryRecord[]>();
+    for (const active of activeEntries) {
+      if (!active.remoteFileId) continue;
+      const list = activeByFileId.get(active.remoteFileId) ?? [];
+      list.push(active);
+      activeByFileId.set(active.remoteFileId, list);
+    }
 
     const engine = new StrmSyncEngine({
       strmRoot,
@@ -5374,7 +5632,9 @@ export async function onOrganizationVerifiedForStrm(
 
     const engineSettings = toStrmEngineSettings(settings);
     const labelMap = new Map(mappings.map((m) => [m.id, m.storageLabel]));
+    const mappingById = new Map(mappings.map((m) => [m.id, m]));
     const embyPathsSet = new Set<string>();
+    const invalidatedMappingIds = new Set<string>();
     const dirCache = new Map<string, Awaited<ReturnType<typeof openlistPort.listDirectory>>>();
 
     for (const item of verifiedEntries) {
@@ -5401,6 +5661,61 @@ export async function onOrganizationVerifiedForStrm(
           siblingItems,
           matchedItem,
         } = resolvedTarget;
+
+        // 计算新 STRM 预期相对路径，提前清理同一文件改名前的旧名 STRM 与残余文件
+        const normRoot = normalizeStrmOpenListPath(effectiveMappingOpenlistPath);
+        const normFile = normalizeStrmOpenListPath(openlistPath);
+        let relFromMapping = normFile.slice(1);
+        if (normRoot !== "/" && normFile.startsWith(`${normRoot}/`)) {
+          relFromMapping = normFile.slice(normRoot.length + 1);
+        }
+        const relParts = relFromMapping.split("/").filter(Boolean);
+        const rawNewName = relParts.pop() ?? item.organizedName;
+        const newStrmName = rawNewName.replace(/\.[^.]+$/, "") + ".strm";
+        const subParts = mapping.localSubpath
+          .replaceAll("\\", "/")
+          .split("/")
+          .filter((seg) => seg && seg !== ".");
+        const nextLocalStrmRelPath = [...subParts, ...relParts, newStrmName].join("/");
+
+        const oldMatches = activeByFileId.get(item.fileId) ?? [];
+        const staleOldIds: string[] = [];
+        for (const oldEntry of oldMatches) {
+          if (oldEntry.localStrmPath.toLowerCase() === nextLocalStrmRelPath.toLowerCase()) continue;
+          const oldMapping = mappingById.get(oldEntry.mappingId) ?? mapping;
+          beginSharedInternalCleanup(scope.accountId, oldEntry.localStrmPath);
+          try {
+            await cleanupDeletedStrmArtifacts({
+              strmRoot,
+              mappingLocalSubpath: oldMapping.localSubpath,
+              localStrmRelPath: oldEntry.localStrmPath,
+              removeStrmItself: true,
+            });
+            staleOldIds.push(oldEntry.id);
+            const oldEmbyPath = mapLocalRelPathToEmbyPath(oldEntry.localStrmPath, oldMapping);
+            if (oldEmbyPath) embyPathsSet.add(oldEmbyPath);
+            logger.log({
+              stage: "strm",
+              level: "info",
+              fileName: path.basename(oldEntry.localStrmPath),
+              message: `已清理重命名前的旧路径 STRM，准备按规范新名生成并刮削：${oldEntry.localStrmPath}`,
+            });
+          } catch (cleanupError) {
+            logger.log({
+              stage: "strm",
+              level: "warn",
+              fileName: path.basename(oldEntry.localStrmPath),
+              message: `清理重命名前旧 STRM 失败（继续生成新 STRM）：${redactSensitiveString(cleanupError instanceof Error ? cleanupError.message : String(cleanupError), 160)}`,
+            });
+          } finally {
+            endSharedInternalCleanup(scope.accountId, oldEntry.localStrmPath);
+          }
+        }
+        if (staleOldIds.length > 0) {
+          await store.markEntriesStatusByIds(scope.accountId, staleOldIds, "deleted_local");
+        }
+        invalidatedMappingIds.add(mapping.id);
+
         const episodeCodes: string[] = [];
         if (item.identity.episodeCode) {
           episodeCodes.push(item.identity.episodeCode);
@@ -5445,8 +5760,13 @@ export async function onOrganizationVerifiedForStrm(
       }
     }
 
+    for (const mappingId of invalidatedMappingIds) {
+      await store.deleteDirectoryIndexByMapping?.(scope.accountId, mappingId).catch(() => 0);
+    }
+
     if (embyPathsSet.size > 0) {
-      await triggerTargetedEmbyRefresh(
+      const refreshFn = deps.refreshServers ?? triggerTargetedEmbyRefresh;
+      await refreshFn(
         scope.accountId,
         "库整理增量 STRM 更新",
         [...embyPathsSet],

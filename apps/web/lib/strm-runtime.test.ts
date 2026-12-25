@@ -30,9 +30,11 @@ import {
   createStrmMapping,
   createThrottledDeleteWatcherLogger,
   deleteStrmMapping,
+  evaluateStrmScrapeRenameGate,
   extractEmbyWebhookSecret,
   getStrmOverview,
   onMediaLandedForStrm,
+  onOrganizationVerifiedForStrm,
   resolveConfiguredStrmRoot,
   resolveConfiguredStrmRootInfo,
   resolveStrmConflict,
@@ -42,6 +44,7 @@ import {
   updateStrmMapping,
   validateStrmRootDirInput,
   verifyWebhookSecretTimingSafe,
+  type StorageMediaIndexCache,
 } from "./strm-runtime";
 import { sanitizePathForLog } from "./system-log-redact";
 
@@ -1411,5 +1414,257 @@ describe("strm-runtime", () => {
 
     createThrottledDeleteWatcherLogger(accountId, t0 + 10 * 60_000 + 1, 10 * 60_000, baseLogger).log(fuseEvent);
     expect(emitted).toHaveLength(2);
+  });
+
+  it("evaluateStrmScrapeRenameGate 严格拦截未重命名、漂移、排队中与文件名不一致的条目", () => {
+    const mapping = { openlistPath: "/115/电影" };
+    type MetaValue = StorageMediaIndexCache["byFileId"] extends Map<string, infer T> ? T : never;
+    const cleanMeta: MetaValue = {
+      remoteFileId: "fid_clean",
+      tmdbId: 157336,
+      mediaType: "movie",
+      title: "星际穿越",
+      year: 2014,
+      seasonNumber: null,
+      episodeCodes: [],
+      organizedName: "星际穿越 (2014).mkv",
+      organizedRelativePath: "星际穿越 (2014)/星际穿越 (2014).mkv",
+      source: "organization_index",
+    };
+    const acqMeta: MetaValue = {
+      remoteFileId: "fid_acq",
+      tmdbId: 603,
+      mediaType: "movie",
+      title: "",
+      year: null,
+      seasonNumber: null,
+      episodeCodes: [],
+      organizedName: "黑客帝国 (1999).mkv",
+      source: "acquisition_naming",
+    };
+    const index: StorageMediaIndexCache = {
+      byFileId: new Map([
+        ["fid_clean", cleanMeta],
+        ["fid_acq", acqMeta],
+      ]),
+      byRelPathLower: new Map([["星际穿越 (2014)/星际穿越 (2014).mkv", cleanMeta]]),
+      byLastTwoSegmentsLower: new Map([["星际穿越 (2014)/星际穿越 (2014).mkv", cleanMeta]]),
+      byVerifiedAcqNameLower: new Map([["黑客帝国 (1999).mkv", acqMeta]]),
+      driftedFileIds: new Set(["fid_drifted"]),
+      driftedRelPathsLower: new Set(["漂移影片 (2020)/old.name.mkv"]),
+      pendingOrgFileIds: new Set(["fid_pending"]),
+    };
+
+    // 1. 未整理裸文件（即使自带 tmdbid 字样）→ 拦截
+    const unrenamed = evaluateStrmScrapeRenameGate({
+      mapping,
+      index,
+      entry: {
+        remoteFileId: "fid_raw",
+        openlistPath: "/115/电影/Interstellar [tmdbid=157336].mkv",
+        remotePath: "/电影/Interstellar [tmdbid=157336].mkv",
+        localStrmPath: "Movies/Interstellar [tmdbid=157336].strm",
+      },
+    });
+    expect(unrenamed.allowed).toBe(false);
+    expect(unrenamed.reason).toBe("unrenamed");
+
+    // 2. 仍在整理队列中的文件 → 拦截
+    const pending = evaluateStrmScrapeRenameGate({
+      mapping,
+      index,
+      entry: {
+        remoteFileId: "fid_pending",
+        openlistPath: "/115/电影/星际穿越 (2014)/星际穿越 (2014).mkv",
+        remotePath: "/电影/星际穿越 (2014)/星际穿越 (2014).mkv",
+        localStrmPath: "Movies/星际穿越 (2014)/星际穿越 (2014).strm",
+      },
+    });
+    expect(pending.allowed).toBe(false);
+    expect(pending.reason).toBe("pending_organization");
+
+    // 3. 命名已漂移文件 → 拦截
+    const drifted = evaluateStrmScrapeRenameGate({
+      mapping,
+      index,
+      entry: {
+        remoteFileId: "fid_drifted",
+        openlistPath: "/115/电影/漂移影片 (2020)/old.name.mkv",
+        remotePath: "/电影/漂移影片 (2020)/old.name.mkv",
+        localStrmPath: "Movies/漂移影片 (2020)/old.name.strm",
+      },
+    });
+    expect(drifted.allowed).toBe(false);
+    expect(drifted.reason).toBe("drifted");
+
+    // 4. fileId 命中但当前文件名与已记录规范名不一致 → 拦截
+    const mismatch = evaluateStrmScrapeRenameGate({
+      mapping,
+      index,
+      entry: {
+        remoteFileId: "fid_clean",
+        openlistPath: "/115/电影/星际穿越 (2014)/wrong.release.mkv",
+        remotePath: "/电影/星际穿越 (2014)/wrong.release.mkv",
+        localStrmPath: "Movies/星际穿越 (2014)/wrong.release.strm",
+      },
+    });
+    expect(mismatch.allowed).toBe(false);
+    expect(mismatch.reason).toBe("name_mismatch");
+
+    // 5. 经库管理整理核实（clean）与经搜片命名核实（verified）→ 放行
+    const cleanOk = evaluateStrmScrapeRenameGate({
+      mapping,
+      index,
+      entry: {
+        remoteFileId: "fid_clean",
+        openlistPath: "/115/电影/星际穿越 (2014)/星际穿越 (2014).mkv",
+        remotePath: "/电影/星际穿越 (2014)/星际穿越 (2014).mkv",
+        localStrmPath: "Movies/星际穿越 (2014)/星际穿越 (2014).strm",
+      },
+    });
+    expect(cleanOk.allowed).toBe(true);
+    expect(cleanOk.reason).toBe("ok");
+    expect(cleanOk.matchedMeta?.tmdbId).toBe(157336);
+
+    const acqOk = evaluateStrmScrapeRenameGate({
+      mapping,
+      index,
+      entry: {
+        remoteFileId: null,
+        openlistPath: "/115/电影/黑客帝国 (1999)/黑客帝国 (1999).mkv",
+        remotePath: "/电影/黑客帝国 (1999)/黑客帝国 (1999).mkv",
+        localStrmPath: "Movies/黑客帝国 (1999)/黑客帝国 (1999).strm",
+      },
+    });
+    expect(acqOk.allowed).toBe(true);
+    expect(acqOk.reason).toBe("ok");
+    expect(acqOk.matchedMeta?.tmdbId).toBe(603);
+  });
+
+  it("onOrganizationVerifiedForStrm 重命名完成后自动清理旧名 STRM、清目录索引并按新名生成刮削", async () => {
+    const store = createInMemoryStrmStore();
+    const deletedIndexMappings: string[] = [];
+    store.deleteDirectoryIndexByMapping = vi.fn(async (_acct: string, mappingId: string) => {
+      deletedIndexMappings.push(mappingId);
+      return 1;
+    });
+
+    const accountId = "acct_org_chain";
+    const storageId = "st_115_chain";
+    await saveStrmSettings(
+      accountId,
+      { enabled: true, openlistBaseUrl: "http://127.0.0.1:5244", urlEncodingMode: "segment" },
+      { store, strmRoot: tempRoot },
+    );
+
+    const mapping: StrmDirectoryMapping = {
+      id: "map_movie_chain",
+      accountId,
+      connectedStorageId: storageId,
+      storageLabel: "115主盘",
+      remoteRootId: "root_movies",
+      remoteRootPath: "/Movies",
+      openlistPath: "/115/Movies",
+      localSubpath: "Movies",
+      embyPathPrefix: "/media/Movies",
+      mediaKind: "movie",
+      copySubtitles: false,
+      uploadScrapedToCloud: false,
+      enabled: true,
+      createdAt: "2026-12-25T00:00:00.000Z",
+      updatedAt: "2026-12-25T00:00:00.000Z",
+    };
+    await store.upsertMapping(mapping);
+
+    // 预先制造该 fileId 重命名前遗留的旧名 STRM 文件与账本记录
+    const oldRelPath = "Movies/raw.release.1080p.strm";
+    const oldAbsPath = path.join(tempRoot, oldRelPath);
+    await fs.mkdir(path.dirname(oldAbsPath), { recursive: true });
+    await fs.writeFile(oldAbsPath, "http://127.0.0.1:5244/d/115/Movies/raw.release.1080p.mkv", "utf8");
+    const oldEntry = await store.upsertEntry({
+      id: "ent_old_name",
+      accountId,
+      mappingId: mapping.id,
+      connectedStorageId: storageId,
+      remoteFileId: "fid_dune_2",
+      remotePath: "/Movies/raw.release.1080p.mkv",
+      openlistPath: "/115/Movies/raw.release.1080p.mkv",
+      localStrmPath: oldRelPath,
+      fileSizeBytes: 888,
+      tmdbId: null,
+      mediaType: null,
+      title: null,
+      year: null,
+      seasonNumber: null,
+      episodeCodes: [],
+      strmHash: "old_hash",
+      scrapeStatus: "skipped",
+      cloudUploadStatus: "none",
+      status: "active",
+      lastSeenAt: "2026-12-25T00:00:00.000Z",
+      createdAt: "2026-12-25T00:00:00.000Z",
+      updatedAt: "2026-12-25T00:00:00.000Z",
+    });
+
+    const fakeOpenList: OpenListClient = {
+      testConnection: vi.fn(),
+      listDirectory: vi.fn().mockResolvedValue({
+        path: "/115/Movies/沙丘2 (2024)",
+        items: [{ name: "沙丘2 (2024).mkv", isDir: false, size: 9999, modified: "", sign: "s2" }],
+        total: 1,
+        page: 1,
+        perPage: 200,
+        provider: "115",
+      }),
+      getFileInfo: vi.fn(),
+      downloadFile: vi.fn(),
+      uploadFile: vi.fn(),
+      removeFiles: vi.fn(),
+    };
+    const scrapeSpy = vi.fn().mockResolvedValue({ ok: true, writtenFiles: ["poster.jpg"] });
+    const refreshSpy = vi.fn().mockResolvedValue(undefined);
+
+    await onOrganizationVerifiedForStrm(
+      { accountId, connectedStorageId: storageId },
+      [
+        {
+          fileId: "fid_dune_2",
+          targetRootId: "root_movies",
+          organizedName: "沙丘2 (2024).mkv",
+          organizedRelativePath: "沙丘2 (2024)/沙丘2 (2024).mkv",
+          identity: {
+            mediaTitleId: "mt_dune2",
+            trackedSeasonId: "ts_dune2",
+            mediaType: "movie",
+            title: "沙丘2",
+            originalTitle: "Dune: Part Two",
+            year: 2024,
+            tmdbId: 693134,
+          },
+        },
+      ],
+      {
+        store,
+        pool: { query: vi.fn(async () => ({ rows: [] })) } as unknown as import("pg").Pool,
+        strmRoot: tempRoot,
+        openlistClient: fakeOpenList,
+        scraperPort: { scrapeEntry: scrapeSpy },
+        refreshServers: refreshSpy,
+      },
+    );
+
+    // 旧名 STRM 已被清理且账本停用
+    await expect(fs.access(oldAbsPath)).rejects.toThrow();
+    expect((await store.getEntry(accountId, oldEntry.id))?.status).toBe("deleted_local");
+
+    // 目录索引已失效清空
+    expect(deletedIndexMappings).toEqual([mapping.id]);
+
+    // 新规范 STRM 已落盘并直接触发刮削与精准刷新
+    const newAbsPath = path.join(tempRoot, "Movies", "沙丘2 (2024)", "沙丘2 (2024).strm");
+    const newContent = await fs.readFile(newAbsPath, "utf8");
+    expect(newContent).toContain("http://127.0.0.1:5244/d/115/Movies/");
+    expect(scrapeSpy).toHaveBeenCalledTimes(1);
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
   });
 });
