@@ -18,6 +18,7 @@ import (
 	"github.com/pickarm/mediary-scout/v2/internal/auth"
 	"github.com/pickarm/mediary-scout/v2/internal/config"
 	"github.com/pickarm/mediary-scout/v2/internal/db"
+	"github.com/pickarm/mediary-scout/v2/internal/drives"
 	"github.com/pickarm/mediary-scout/v2/internal/engine"
 	"github.com/pickarm/mediary-scout/v2/internal/extensions"
 	"github.com/pickarm/mediary-scout/v2/internal/migratev1"
@@ -180,6 +181,7 @@ func runServe() error {
 	}
 
 	httpClient := &http.Client{Transport: cfg.ConfigureHTTPTransport()}
+	driveMgr := drives.RegisterAllDrives(hub, httpClient)
 	tmdbProxyBase := strings.TrimSpace(os.Getenv("TMDB_PROXY_BASE_URL"))
 	if tmdbProxyBase == "" {
 		tmdbProxyBase = "https://tmdb-proxy.mediaryscout.app"
@@ -222,6 +224,7 @@ func runServe() error {
 		Scheduler:     sched,
 		Logs:          logHub,
 		SSE:           sse,
+		Drives:        driveMgr,
 		TMDB:          tmdbClient,
 		TMDBImages:    tmdbImages,
 		Updater:       updater,

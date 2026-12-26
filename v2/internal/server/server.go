@@ -14,6 +14,7 @@ import (
 	"github.com/pickarm/mediary-scout/v2/internal/auth"
 	"github.com/pickarm/mediary-scout/v2/internal/config"
 	"github.com/pickarm/mediary-scout/v2/internal/db"
+	"github.com/pickarm/mediary-scout/v2/internal/drives"
 	"github.com/pickarm/mediary-scout/v2/internal/engine"
 	"github.com/pickarm/mediary-scout/v2/internal/extensions"
 	"github.com/pickarm/mediary-scout/v2/internal/migratev1"
@@ -34,6 +35,7 @@ type Deps struct {
 	Scheduler     *scheduler.Scheduler
 	Logs          *syslog.Hub
 	SSE           *syslog.SSEBroker
+	Drives        *drives.Manager
 	TMDB          *providers.TMDBClient
 	TMDBImages    *providers.TMDBImageProxy
 	Updater       *extensions.ImageUpdateChecker
@@ -102,6 +104,7 @@ func (s *Server) routes() {
 		pr.Get("/api/notifications/meta", s.handleNotificationsMeta)
 		pr.Post("/api/notifications/read-all", s.handleNotificationsReadAll)
 		s.registerStage2AuthedRoutes(pr)
+		s.registerDriveQRRoutes(pr)
 	})
 
 	// 动态注册全部 ActionRegistry 端点
