@@ -1,0 +1,9 @@
+dist/
+*.exe
+web/node_modules/
+web/dist/
+internal/webui/dist/assets/
+internal/webui/dist/*.js
+internal/webui/dist/*.css
+internal/webui/dist/*.html
+!internal/webui/dist/.gitkeep
