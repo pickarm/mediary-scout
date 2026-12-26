@@ -15,7 +15,9 @@ import (
 	"github.com/pickarm/mediary-scout/v2/internal/config"
 	"github.com/pickarm/mediary-scout/v2/internal/db"
 	"github.com/pickarm/mediary-scout/v2/internal/engine"
+	"github.com/pickarm/mediary-scout/v2/internal/extensions"
 	"github.com/pickarm/mediary-scout/v2/internal/migratev1"
+	"github.com/pickarm/mediary-scout/v2/internal/providers"
 	"github.com/pickarm/mediary-scout/v2/internal/registry"
 	"github.com/pickarm/mediary-scout/v2/internal/scheduler"
 	"github.com/pickarm/mediary-scout/v2/internal/syslog"
@@ -32,6 +34,10 @@ type Deps struct {
 	Scheduler     *scheduler.Scheduler
 	Logs          *syslog.Hub
 	SSE           *syslog.SSEBroker
+	TMDB          *providers.TMDBClient
+	TMDBImages    *providers.TMDBImageProxy
+	Updater       *extensions.ImageUpdateChecker
+	UpdateHold    *extensions.UpdateHoldController
 	StartedAt     time.Time
 	ReloadFromDB  func(ctx context.Context) error
 	StaticHandler http.Handler
@@ -80,6 +86,7 @@ func (s *Server) routes() {
 	r.Post("/api/migrate/v1/preview", s.handleMigratePreview)
 	r.Post("/api/migrate/v1/execute", s.handleMigrateExecute)
 	r.Post("/api/migrate/v1/skip", s.handleMigrateSkip)
+	s.registerStage2Routes(r)
 
 	// 需登录态保护的 API 组（全环境 Fail-Closed）
 	r.Group(func(pr chi.Router) {
@@ -94,6 +101,7 @@ func (s *Server) routes() {
 		pr.Get("/api/activity", s.handleActivity)
 		pr.Get("/api/notifications/meta", s.handleNotificationsMeta)
 		pr.Post("/api/notifications/read-all", s.handleNotificationsReadAll)
+		s.registerStage2AuthedRoutes(pr)
 	})
 
 	// 动态注册全部 ActionRegistry 端点

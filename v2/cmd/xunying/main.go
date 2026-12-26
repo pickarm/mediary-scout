@@ -19,11 +19,14 @@ import (
 	"github.com/pickarm/mediary-scout/v2/internal/config"
 	"github.com/pickarm/mediary-scout/v2/internal/db"
 	"github.com/pickarm/mediary-scout/v2/internal/engine"
+	"github.com/pickarm/mediary-scout/v2/internal/extensions"
 	"github.com/pickarm/mediary-scout/v2/internal/migratev1"
+	"github.com/pickarm/mediary-scout/v2/internal/providers"
 	"github.com/pickarm/mediary-scout/v2/internal/registry"
 	"github.com/pickarm/mediary-scout/v2/internal/scheduler"
 	"github.com/pickarm/mediary-scout/v2/internal/server"
 	"github.com/pickarm/mediary-scout/v2/internal/syslog"
+	"github.com/pickarm/mediary-scout/v2/internal/webui"
 )
 
 func main() {
@@ -176,15 +179,55 @@ func runServe() error {
 		}
 	}
 
+	httpClient := &http.Client{Transport: cfg.ConfigureHTTPTransport()}
+	tmdbProxyBase := strings.TrimSpace(os.Getenv("TMDB_PROXY_BASE_URL"))
+	if tmdbProxyBase == "" {
+		tmdbProxyBase = "https://tmdb-proxy.mediaryscout.app"
+	}
+	tmdbClient, tmdbErr := providers.NewTMDBClient(providers.TMDBClientOptions{
+		ReadToken:     cfg.TMDBReadToken,
+		ProxyBaseURLs: []string{tmdbProxyBase},
+		HTTPClient:    httpClient,
+	})
+	if tmdbErr != nil {
+		logHub.Record(syslog.Entry{Level: "warn", Category: "system", Source: "server", Action: "TMDB 初始化告警", Message: tmdbErr.Error()})
+	}
+	tmdbImages := providers.NewTMDBImageProxy(providers.TMDBImageProxyOptions{
+		CustomBaseURL: cfg.TMDBImageBaseURL,
+		ProxyBaseURLs: []string{tmdbProxyBase},
+		DiskCacheDir:  filepath.Join(os.TempDir(), "xunying-tmdb-img-cache"),
+	})
+	updater := extensions.NewImageUpdateChecker(extensions.ImageUpdateCheckerOptions{
+		Image:        cfg.ImageRepo,
+		Tag:          cfg.ImageTag,
+		BuildCommit:  cfg.BuildCommit,
+		BuildVersion: cfg.BuildVersion,
+		HTTPClient:   httpClient,
+	})
+	updateHold := extensions.NewUpdateHoldController(extensions.UpdateHoldOptions{
+		AuthCheck: func(r *http.Request) bool {
+			if cfg.WorkerSecret == "" {
+				return false
+			}
+			return r.Header.Get("X-Worker-Secret") == cfg.WorkerSecret ||
+				strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") == cfg.WorkerSecret
+		},
+	})
+
 	srv := server.New(server.Deps{
-		Config:    cfg,
-		DB:        pool,
-		Store:     store,
-		Registry:  hub,
-		Scheduler: sched,
-		Logs:      logHub,
-		SSE:       sse,
-		StartedAt: startAt,
+		Config:        cfg,
+		DB:            pool,
+		Store:         store,
+		Registry:      hub,
+		Scheduler:     sched,
+		Logs:          logHub,
+		SSE:           sse,
+		TMDB:          tmdbClient,
+		TMDBImages:    tmdbImages,
+		Updater:       updater,
+		UpdateHold:    updateHold,
+		StartedAt:     startAt,
+		StaticHandler: webui.Handler(),
 		ReloadFromDB: func(rctx context.Context) error {
 			if pool == nil {
 				return nil
