@@ -88,6 +88,63 @@ func TestLegacyCompatSTRMMappingsAndSecrets(t *testing.T) {
 	if int(ov["entries"].(float64)) != 1 || int(ov["mappings"].(float64)) != 1 || int(ov["conflicts"].(float64)) != 1 || int(ov["scrapeCount"].(float64)) != 1 {
 		t.Fatalf("STRM 概览统计异常: %+v", ov)
 	}
+
+	// 验证 /api/settings/strm-root 正确读取 app_setting 包装值并返回完整字段
+	recRoot := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/api/settings/strm-root", nil))
+	if recRoot.Code != http.StatusOK {
+		t.Fatalf("GET /api/settings/strm-root 状态异常: %d", recRoot.Code)
+	}
+	var rootResp map[string]any
+	if err := json.Unmarshal(recRoot.Body.Bytes(), &rootResp); err != nil {
+		t.Fatalf("解析 strm-root 失败: %v", err)
+	}
+	if rootResp["ok"] != true || rootResp["strmRootDir"] != "/custom/strm-root" || rootResp["strmRoot"] != "/custom/strm-root" || rootResp["strmRootSource"] != "setting" {
+		t.Fatalf("GET /api/settings/strm-root 返回不符合预期: %+v", rootResp)
+	}
+
+	// 验证 /api/strm/mappings 输出小驼峰 JSON 字段而非 PascalCase
+	recMaps := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMaps, httptest.NewRequest(http.MethodGet, "/api/strm/mappings", nil))
+	if recMaps.Code != http.StatusOK {
+		t.Fatalf("GET /api/strm/mappings 状态异常: %d", recMaps.Code)
+	}
+	mapsBody := recMaps.Body.String()
+	if !bytes.Contains([]byte(mapsBody), []byte(`"openlistPath":"/Movies"`)) || !bytes.Contains([]byte(mapsBody), []byte(`"localSubpath":"Movies"`)) {
+		t.Fatalf("/api/strm/mappings 缺少小驼峰路径字段: %s", mapsBody)
+	}
+	if bytes.Contains([]byte(mapsBody), []byte(`"OpenListPath"`)) || bytes.Contains([]byte(mapsBody), []byte(`"LocalSubpath"`)) {
+		t.Fatalf("/api/strm/mappings 不应输出大写 PascalCase 字段: %s", mapsBody)
+	}
+
+	// 验证 PUT /api/settings/strm-root 保存与清空恢复默认
+	reqPut := httptest.NewRequest(http.MethodPut, "/api/settings/strm-root", bytes.NewBufferString(`{"strmRootDir":"/media/strm"}`))
+	recPut := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings/strm-root 失败: %d %s", recPut.Code, recPut.Body.String())
+	}
+	recRoot2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRoot2, httptest.NewRequest(http.MethodGet, "/api/settings/strm-root", nil))
+	var rootResp2 map[string]any
+	_ = json.Unmarshal(recRoot2.Body.Bytes(), &rootResp2)
+	if rootResp2["strmRootDir"] != "/media/strm" {
+		t.Fatalf("保存后读取 STRM 根目录失败: %+v", rootResp2)
+	}
+
+	reqReset := httptest.NewRequest(http.MethodPut, "/api/settings/strm-root", bytes.NewBufferString(`{"strmRootDir":""}`))
+	recReset := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recReset, reqReset)
+	if recReset.Code != http.StatusOK {
+		t.Fatalf("恢复默认 STRM 根目录失败: %d %s", recReset.Code, recReset.Body.String())
+	}
+	recRoot3 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recRoot3, httptest.NewRequest(http.MethodGet, "/api/settings/strm-root", nil))
+	var rootResp3 map[string]any
+	_ = json.Unmarshal(recRoot3.Body.Bytes(), &rootResp3)
+	if rootResp3["strmRootDir"] != "/default/strm" {
+		t.Fatalf("恢复默认后 STRM 根目录不正确: %+v", rootResp3)
+	}
 }
 
 func TestLegacyCompatMessagingArrayAndDouban(t *testing.T) {

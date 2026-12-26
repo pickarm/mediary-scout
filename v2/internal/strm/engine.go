@@ -689,46 +689,53 @@ func EvaluateDeleteSafety(in DeleteSafetyInput) DeleteSafetyDecision {
 
 // StrmSettings 定义 STRM 同步引擎账号级参数。
 type StrmSettings struct {
-	AccountID            string
-	OpenListBaseURL      string
-	PlayURLPrefix        string
-	URLEncodingMode      string
-	WebhookSecret        string
-	DeleteBatchFuseCount int
-	AbortThresholdCount  int
-	AbortThresholdRatio  float64
+	AccountID            string  `json:"accountId,omitempty"`
+	OpenListBaseURL      string  `json:"openlistBaseUrl,omitempty"`
+	PlayURLPrefix        string  `json:"playUrlPrefix,omitempty"`
+	URLEncodingMode      string  `json:"urlEncodingMode,omitempty"`
+	WebhookSecret        string  `json:"webhookSecret,omitempty"`
+	DeleteBatchFuseCount int     `json:"deleteBatchFuseCount,omitempty"`
+	AbortThresholdCount  int     `json:"abortThresholdCount,omitempty"`
+	AbortThresholdRatio  float64 `json:"abortThresholdRatio,omitempty"`
 }
 
 // StrmMapping 定义单条云端目录与本地 STRM 子目录映射规则。
 type StrmMapping struct {
-	ID                 string
-	ConnectedStorageID string
-	StorageLabel       string
-	OpenListPath       string
-	LocalSubpath       string
-	EmbyPathPrefix     string
-	Enabled            bool
+	ID                   string `json:"id"`
+	ConnectedStorageID   string `json:"connectedStorageId,omitempty"`
+	StorageLabel         string `json:"storageLabel,omitempty"`
+	MediaKind            string `json:"mediaKind,omitempty"`
+	RemoteRootID         string `json:"remoteRootId,omitempty"`
+	RemoteRootPath       string `json:"remoteRootPath,omitempty"`
+	OpenListPath         string `json:"openlistPath"`
+	LocalSubpath         string `json:"localSubpath"`
+	EmbyPathPrefix       string `json:"embyPathPrefix,omitempty"`
+	CopySubtitles        bool   `json:"copySubtitles,omitempty"`
+	UploadScrapedToCloud bool   `json:"uploadScrapedToCloud,omitempty"`
+	Enabled              bool   `json:"enabled"`
+	CreatedAt            string `json:"createdAt,omitempty"`
+	UpdatedAt            string `json:"updatedAt,omitempty"`
 }
 
 // StrmEntry 记录一条本地 `.strm` 文件与远端视频的对应关系。
 type StrmEntry struct {
-	ID                 string
-	AccountID          string
-	MappingID          string
-	ConnectedStorageID string
-	RemoteFileID       string
-	OpenListPath       string
-	LocalStrmPath      string
-	FileSizeBytes      int64
-	MediaType          string
-	TMDBID             int
-	Title              string
-	Year               int
-	SeasonNumber       int
-	EpisodeCode        string
-	StrmHash           string
-	Status             string // active | deleted_cloud | deleted_local
-	LastSeenAt         time.Time
+	ID                 string    `json:"id"`
+	AccountID          string    `json:"accountId,omitempty"`
+	MappingID          string    `json:"mappingId,omitempty"`
+	ConnectedStorageID string    `json:"connectedStorageId,omitempty"`
+	RemoteFileID       string    `json:"remoteFileId,omitempty"`
+	OpenListPath       string    `json:"openlistPath"`
+	LocalStrmPath      string    `json:"localStrmPath"`
+	FileSizeBytes      int64     `json:"fileSizeBytes,omitempty"`
+	MediaType          string    `json:"mediaType,omitempty"`
+	TMDBID             int       `json:"tmdbId,omitempty"`
+	Title              string    `json:"title,omitempty"`
+	Year               int       `json:"year,omitempty"`
+	SeasonNumber       int       `json:"seasonNumber,omitempty"`
+	EpisodeCode        string    `json:"episodeCode,omitempty"`
+	StrmHash           string    `json:"strmHash,omitempty"`
+	Status             string    `json:"status,omitempty"` // active | deleted_cloud | deleted_local
+	LastSeenAt         time.Time `json:"lastSeenAt,omitempty"`
 }
 
 // ConflictSide 记录跨盘冲突中单侧文件详情。
@@ -756,46 +763,46 @@ type StrmConflict struct {
 
 // SyncItemInput 单条视频同步输入。
 type SyncItemInput struct {
-	Mapping       StrmMapping
-	KnownMappings []StrmMapping
-	OpenListPath  string
-	RemoteFileID  string
-	FileName      string
-	FileSizeBytes int64
-	Sign          string
-	LocalRelPath  string
-	MediaType     string
-	TMDBID        int
-	Title         string
-	Year          int
-	SeasonNumber  int
-	EpisodeCode   string
+	Mapping       StrmMapping   `json:"mapping"`
+	KnownMappings []StrmMapping `json:"knownMappings,omitempty"`
+	OpenListPath  string        `json:"openlistPath"`
+	RemoteFileID  string        `json:"remoteFileId,omitempty"`
+	FileName      string        `json:"fileName,omitempty"`
+	FileSizeBytes int64         `json:"fileSizeBytes,omitempty"`
+	Sign          string        `json:"sign,omitempty"`
+	LocalRelPath  string        `json:"localRelPath,omitempty"`
+	MediaType     string        `json:"mediaType,omitempty"`
+	TMDBID        int           `json:"tmdbId,omitempty"`
+	Title         string        `json:"title,omitempty"`
+	Year          int           `json:"year,omitempty"`
+	SeasonNumber  int           `json:"seasonNumber,omitempty"`
+	EpisodeCode   string        `json:"episodeCode,omitempty"`
 }
 
 // SyncItemResult 单条视频同步结果。
 type SyncItemResult struct {
-	Outcome      string // written | unchanged | relocated | conflict_suspended | skipped_resolution | skipped_ignored
-	Entry        *StrmEntry
-	Conflict     *StrmConflict
-	LocalAbsPath string
-	EmbyPath     string
+	Outcome      string        `json:"outcome"` // written | unchanged | relocated | conflict_suspended | skipped_resolution | skipped_ignored
+	Entry        *StrmEntry    `json:"entry,omitempty"`
+	Conflict     *StrmConflict `json:"conflict,omitempty"`
+	LocalAbsPath string        `json:"localAbsPath,omitempty"`
+	EmbyPath     string        `json:"embyPath,omitempty"`
 }
 
 // ReconcileResult 单映射对账结果。
 type ReconcileResult struct {
-	MappingID            string
-	ScannedVideos        int
-	WrittenCount         int
-	UnchangedCount       int
-	RelocatedCount       int
-	ConflictsSuspended   int
-	DeletedCount         int
-	PendingApprovalCount int
-	IndexedDirsReused    int
-	RemoteDirsListed     int
-	Decision             DeleteSafetyDecision
-	ListErrors           []string
-	AffectedEmbyPaths    []string
+	MappingID            string               `json:"mappingId"`
+	ScannedVideos        int                  `json:"scannedVideos"`
+	WrittenCount         int                  `json:"writtenCount"`
+	UnchangedCount       int                  `json:"unchangedCount"`
+	RelocatedCount       int                  `json:"relocatedCount"`
+	ConflictsSuspended   int                  `json:"conflictsSuspended"`
+	DeletedCount         int                  `json:"deletedCount"`
+	PendingApprovalCount int                  `json:"pendingApprovalCount"`
+	IndexedDirsReused    int                  `json:"indexedDirsReused"`
+	RemoteDirsListed     int                  `json:"remoteDirsListed"`
+	Decision             DeleteSafetyDecision `json:"decision"`
+	ListErrors           []string             `json:"listErrors,omitempty"`
+	AffectedEmbyPaths    []string             `json:"affectedEmbyPaths,omitempty"`
 }
 
 // BuildConflictIdentityKey 生成电影/剧集跨盘冲突身份键。

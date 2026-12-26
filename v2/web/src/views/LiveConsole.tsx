@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch, formatBytes, formatTime, formatUptime, useSSE } from "../api";
+import { navigate } from "../router";
 import type {
   ActivityJob,
   CheckinCalendarDay,
@@ -9,6 +10,8 @@ import type {
   NotificationItem,
   NotificationMeta,
   SSEEvent,
+  StrmMappingItem,
+  StrmRootResponse,
   SystemInfo,
 } from "../types";
 import { Icon } from "../components/Icons";
@@ -655,376 +658,52 @@ function formatShortDate(dateStr: string): string {
   return `${Number(m[2])}/${Number(m[3])}`;
 }
 
-function LibraryToolsPane() {
-  const [busyPath, setBusyPath] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
-  const [calendar, setCalendar] = useState<CheckinCalendarView | null>(null);
-  const [calLoading, setCalLoading] = useState(true);
-  const [strmOverview, setStrmOverview] = useState<Record<string, unknown> | null>(null);
-  const [strmMappings, setStrmMappings] = useState<Array<Record<string, unknown>>>([]);
-  const [strmConflicts, setStrmConflicts] = useState<{ total: number; items: Array<Record<string, unknown>> }>({ total: 0, items: [] });
-  const [auditInfo, setAuditInfo] = useState<{ configuredServers: Array<{ kind: string; baseUrl: string; configured: boolean }>; total: number } | null>(null);
-  const [doubanInfo, setDoubanInfo] = useState<{ total: number; items: Array<Record<string, unknown>> } | null>(null);
-  const [lifeStatus, setLifeStatus] = useState<Record<string, unknown> | null>(null);
-
-  const fallbackDates = useMemo<CheckinCalendarDay[]>(() => {
-    const out: CheckinCalendarDay[] = [];
-    for (let i = 13; i >= 0; i--) {
-      const d = new Date(Date.now() - i * 86400_000);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, "0");
-      const day = String(d.getDate()).padStart(2, "0");
-      out.push({ date: `${y}-${m}-${day}`, entries: {} });
-    }
-    return out;
-  }, []);
-
-  const loadCalendar = useCallback(async () => {
-    setCalLoading(true);
-    const res = await apiFetch<CheckinCalendarView>("/api/checkin/calendar");
-    setCalLoading(false);
-    if (res.ok && res.data) {
-      setCalendar(res.data);
-    }
-  }, []);
-
-  const loadOverviewData = useCallback(async () => {
-    const [ovRes, mapRes, cfRes, audRes, dbRes, lifeRes] = await Promise.all([
-      apiFetch<Record<string, unknown>>("/api/strm/overview"),
-      apiFetch<{ mappings?: Array<Record<string, unknown>> }>("/api/strm/mappings"),
-      apiFetch<{ conflicts?: Array<Record<string, unknown>>; total?: number }>("/api/strm/conflicts?limit=15"),
-      apiFetch<{ configuredServers?: Array<{ kind: string; baseUrl: string; configured: boolean }>; total?: number }>("/api/media-server/audit"),
-      apiFetch<{ total?: number; items?: Array<Record<string, unknown>> }>("/api/douban/wish?limit=8"),
-      apiFetch<{ cursor?: Record<string, unknown> }>("/api/115/life"),
-    ]);
-    if (ovRes.ok && ovRes.data) setStrmOverview(ovRes.data);
-    if (mapRes.ok && mapRes.data?.mappings) setStrmMappings(mapRes.data.mappings);
-    if (cfRes.ok && cfRes.data) {
-      setStrmConflicts({
-        total: Number(cfRes.data.total ?? 0),
-        items: Array.isArray(cfRes.data.conflicts) ? cfRes.data.conflicts : [],
-      });
-    }
-    if (audRes.ok && audRes.data) {
-      setAuditInfo({
-        configuredServers: Array.isArray(audRes.data.configuredServers) ? audRes.data.configuredServers : [],
-        total: Number(audRes.data.total ?? 0),
-      });
-    }
-    if (dbRes.ok && dbRes.data) {
-      setDoubanInfo({
-        total: Number(dbRes.data.total ?? 0),
-        items: Array.isArray(dbRes.data.items) ? dbRes.data.items : [],
-      });
-    }
-    if (lifeRes.ok && lifeRes.data?.cursor) {
-      setLifeStatus(lifeRes.data.cursor);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadCalendar();
-    void loadOverviewData();
-  }, [loadCalendar, loadOverviewData]);
-
-  const runTool = async (path: string, label: string, payload?: unknown, refreshCalendarAfter = false) => {
-    setBusyPath(path);
-    setFeedback(null);
-    const res = await apiFetch<Record<string, unknown>>(path, {
-      method: "POST",
-      json: payload,
-    });
-    setBusyPath(null);
-    if (res.ok) {
-      setFeedback({ kind: "ok", text: summarizeActionResponse(label, res.data) });
-      if (refreshCalendarAfter) {
-        await loadCalendar();
-      }
-    } else {
-      setFeedback({ kind: "err", text: res.error || `执行「${label}」失败` });
-    }
-  };
-
-  const displayDates =
-    calendar?.dates && calendar.dates.length > 0 ? calendar.dates : fallbackDates;
-  const todayDate = calendar?.todayDate || fallbackDates[fallbackDates.length - 1]?.date;
-
-  return (
-    <div class="col" style={{ gap: "18px" }}>
-      <div class="panel-head" style={{ marginBottom: 0 }}>
-        <div>
-          <h1 class="h1">片库工具台</h1>
-          <div class="dim" style={{ fontSize: "12.5px" }}>STRM 聚合、刮削增强、14 天签到日历、Emby 审计与 115 生活事件流</div>
-        </div>
-      </div>
-
-      {feedback && (
-        <div class={`alert ${feedback.kind === "ok" ? "alert-ok" : "alert-err"}`}>{feedback.text}</div>
-      )}
-
-      <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
-        <section class="card col">
-          <div class="row" style={{ justifyContent: "space-between" }}>
-            <h2 class="h2">STRM 聚合生成</h2>
-            {strmOverview && (
-              <span class={`tag ${strmOverview.enabled ? "tag-ok" : ""}`}>
-                {strmOverview.enabled ? "已启用" : "待启用"}
-              </span>
-            )}
-          </div>
-          {strmOverview ? (
-            <div class="col" style={{ gap: "6px", fontSize: "12.5px" }}>
-              <div class="row" style={{ gap: "6px", flexWrap: "wrap" }}>
-                <span class="tag tag-cyan">STRM {Number(strmOverview.entries ?? 0).toLocaleString()} 条</span>
-                <span class="tag">映射 {Number(strmOverview.mappings ?? 0)}</span>
-                <span class={`tag ${Number(strmOverview.totalConflicts ?? 0) > 0 ? "tag-warn" : "tag-ok"}`}>
-                  冲突 {Number(strmOverview.totalConflicts ?? 0)}
-                </span>
-                <span class="tag">刮削 {Number(strmOverview.scrapeCount ?? 0)}</span>
-              </div>
-              <div class="dim mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
-                OpenList：{String(strmOverview.openlistBaseUrl || "未配置")}
-                {strmOverview.hasOpenListToken ? " · Token 已加密保存" : ""}
-              </div>
-              <div class="dim mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
-                根目录：{String(strmOverview.strmRootDir || "—")}
-              </div>
-            </div>
-          ) : (
-            <p class="muted" style={{ margin: 0, fontSize: "13px" }}>按统一规则为已入库多网盘视频生成轻量 STRM 索引与目录结构。</p>
-          )}
-          <div class="row" style={{ gap: "8px", flexWrap: "wrap" }}>
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyPath === "/api/strm/openlist/test"}
-              onClick={() => void runTool("/api/strm/openlist/test", "OpenList 连通测试")}
-            >
-              {busyPath === "/api/strm/openlist/test" ? "测试中..." : "测试 OpenList 连通"}
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyPath === "/api/tools/strm/sync"}
-              onClick={() => void runTool("/api/tools/strm/sync", "STRM 聚合")}
-            >
-              {busyPath === "/api/tools/strm/sync" ? "同步中..." : "立即同步"}
-            </button>
-          </div>
-        </section>
-
-        <section class="card col">
-          <h2 class="h2">元信息刮削与海报补全</h2>
-          <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
-            补齐缺失的 NFO、封面与分集简介，供 Emby / Jellyfin / Plex 秒扫（遵守先重命名后刮削门禁）。
-          </p>
-          {strmOverview && (
-            <div class="dim" style={{ fontSize: "12px" }}>
-              已累计刮削记录 {Number(strmOverview.scrapeCount ?? 0).toLocaleString()} 条 · 目录索引 {Number(strmOverview.dirIndexCount ?? 0).toLocaleString()} 条
-            </div>
-          )}
-          <div>
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyPath === "/api/tools/scrape/run"}
-              onClick={() => void runTool("/api/tools/scrape/run", "元信息刮削")}
-            >
-              {busyPath === "/api/tools/scrape/run" ? "刮削中..." : "开始补全"}
-            </button>
-          </div>
-        </section>
-
-        <section class="card col">
-          <div class="row" style={{ justifyContent: "space-between" }}>
-            <h2 class="h2">Emby / Jellyfin 真实库存审计</h2>
-            {auditInfo && auditInfo.configuredServers.length > 0 && (
-              <span class="tag tag-ok">已配置</span>
-            )}
-          </div>
-          {auditInfo && auditInfo.configuredServers.length > 0 ? (
-            <div class="col" style={{ gap: "4px", fontSize: "12px" }}>
-              {auditInfo.configuredServers.map((sv, idx) => (
-                <div key={idx} class="dim mono" style={{ wordBreak: "break-all" }}>
-                  {sv.kind.toUpperCase()}：{sv.baseUrl} {sv.configured ? "（密钥已保护）" : "（缺密钥）"}
-                </div>
-              ))}
-              <div class="dim">最近审计发现：{auditInfo.total} 项</div>
-            </div>
-          ) : (
-            <p class="muted" style={{ margin: 0, fontSize: "13px" }}>核对媒体服务器实际可播放集数与网盘事实库差异（物理拦截 /Shows/Missing）。</p>
-          )}
-          <div>
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyPath === "/api/tools/media-audit/run"}
-              onClick={() => void runTool("/api/tools/media-audit/run", "媒体审计")}
-            >
-              {busyPath === "/api/tools/media-audit/run" ? "审计中..." : "发起只读审计"}
-            </button>
-          </div>
-        </section>
-
-        <section class="card col">
-          <h2 class="h2">豆瓣想看与 115 生活事件流</h2>
-          <div class="col" style={{ gap: "6px", fontSize: "12.5px" }}>
-            <div class="row" style={{ gap: "6px", flexWrap: "wrap" }}>
-              {doubanInfo && <span class="tag tag-cyan">豆瓣想看 {doubanInfo.total} 部</span>}
-              {lifeStatus && (
-                <span class={`tag ${lifeStatus.enabled ? "tag-ok" : ""}`}>
-                  115 生活流：{lifeStatus.enabled ? "已开启" : "未开启"}
-                </span>
-              )}
-            </div>
-            {doubanInfo && doubanInfo.items.length > 0 && (
-              <div class="dim" style={{ fontSize: "12px" }}>
-                近期想看：{doubanInfo.items.slice(0, 4).map((it) => String(it.title ?? "")).filter(Boolean).join("、")}
-              </div>
-            )}
-          </div>
-          <div>
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={busyPath === "/api/tools/pan115-life/sync"}
-              onClick={() => void runTool("/api/tools/pan115-life/sync", "115 生活事件同步")}
-            >
-              {busyPath === "/api/tools/pan115-life/sync" ? "同步中..." : "检查 115 生活流"}
-            </button>
-          </div>
-        </section>
-      </div>
-
-      {(strmMappings.length > 0 || strmConflicts.total > 0) && (
-        <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
-          {strmMappings.length > 0 && (
-            <section class="card col" style={{ gap: "8px" }}>
-              <h3 class="h3">STRM 挂载映射（{strmMappings.length}）</h3>
-              {strmMappings.map((m, idx) => (
-                <div key={idx} class="switch-row">
-                  <div class="mono" style={{ fontSize: "12px", wordBreak: "break-all" }}>
-                    {String(m.openlistPath ?? "/")} → {String(m.localSubpath ?? "")}
-                  </div>
-                  <span class={`tag ${m.enabled === false ? "" : "tag-ok"}`}>
-                    {String(m.storageLabel || m.mediaKind || "已启用")}
-                  </span>
-                </div>
-              ))}
-            </section>
-          )}
-          {strmConflicts.total > 0 && (
-            <section class="card col" style={{ gap: "8px" }}>
-              <h3 class="h3">STRM 冲突待处理样本（共 {strmConflicts.total} 项）</h3>
-              {strmConflicts.items.slice(0, 6).map((c, idx) => (
-                <div key={idx} class="switch-row">
-                  <div style={{ fontSize: "12.5px" }}>
-                    {String(c.title ?? c.identityKey ?? `冲突 #${idx + 1}`)}
-                    {c.episodeCode ? ` · ${String(c.episodeCode)}` : ""}
-                  </div>
-                  <span class={`tag ${String(c.status) === "resolved" ? "tag-ok" : "tag-warn"}`}>
-                    {String(c.status ?? "pending")}
-                  </span>
-                </div>
-              ))}
-            </section>
-          )}
-        </div>
-      )}
-
-      <section class="card col">
-        <div class="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
-          <div>
-            <div class="row" style={{ gap: "8px" }}>
-              <h2 class="h2">近 14 天签到日历</h2>
-              {calendar?.summary && (
-                <span class="tag tag-cyan">
-                  今日已签 {calendar.summary.totalSuccessToday ?? 0} / 启用 {calendar.summary.enabledCount ?? 0}
-                </span>
-              )}
-            </div>
-            <div class="dim" style={{ fontSize: "12px", marginTop: "4px" }}>
-              说明：<strong style={{ color: "var(--amber)" }}>115 网盘严守零外呼红线，仅支持本地手动确认签到</strong>，不执行自动静默签到。
-            </div>
-          </div>
-          <div class="row" style={{ gap: "8px" }}>
-            <button type="button" class="btn btn-sm" disabled={calLoading} onClick={() => void loadCalendar()}>
-              <Icon name="refresh" size={14} /> 刷新日历
-            </button>
-            <button
-              type="button"
-              class="btn btn-primary btn-sm"
-              disabled={busyPath === "/api/tools/checkin/pan115-confirm"}
-              onClick={() =>
-                void runTool(
-                  "/api/tools/checkin/pan115-confirm",
-                  "115 手动签到确认",
-                  { channel: "pan115", manual: true },
-                  true,
-                )
-              }
-            >
-              {busyPath === "/api/tools/checkin/pan115-confirm" ? "确认中..." : "手动确认 115 今日已签"}
-            </button>
-          </div>
-        </div>
-
-        <div class="checkin-grid">
-          {displayDates.slice(-14).map((day) => {
-            const summary = summarizeDayCell(day);
-            const isToday = day.date === todayDate;
-            return (
-              <div
-                key={day.date}
-                class={checkinDayClass(summary.status, isToday)}
-                title={summary.tooltip}
-              >
-                <div class="mono" style={{ fontWeight: 600 }}>
-                  {formatShortDate(day.date)}
-                  {isToday ? " · 今日" : ""}
-                </div>
-                <div style={{ fontSize: "11px", marginTop: "3px", opacity: summary.status === "pending" ? 0.65 : 1 }}>
-                  {calLoading && !calendar ? "同步中..." : checkinStatusLabel(summary.status)}
-                </div>
-                {summary.badges.length > 0 && (
-                  <div class="checkin-channels">
-                    {summary.badges.slice(0, 3).map((b) => (
-                      <span key={b.ch} class="checkin-ch-pill">
-                        {b.label}
-                      </span>
-                    ))}
-                    {summary.badges.length > 3 && (
-                      <span class="checkin-ch-pill">+{summary.badges.length - 3}</span>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </section>
-    </div>
-  );
+function joinLocalSubpath(rootDir: string, subpath: string): string {
+  const r = (rootDir || "").replace(/\/+$/, "");
+  const s = (subpath || "").replace(/^\/+/, "");
+  if (!r) return s ? `/${s}` : "/";
+  if (!s) return r;
+  return `${r}/${s}`;
 }
 
-// ============================================================
-// /system 系统运行状态 + 三分栏实时智能吸底日志控制台
-// ============================================================
-function SystemPane() {
-  const [info, setInfo] = useState<SystemInfo | null>(null);
+function renderHighlight(text: string, keyword: string) {
+  const q = keyword.trim();
+  if (!q) return text;
+  const lower = text.toLowerCase();
+  const needle = q.toLowerCase();
+  const parts: Array<string | preact.JSX.Element> = [];
+  let cursor = 0;
+  let idx = lower.indexOf(needle, cursor);
+  while (idx !== -1) {
+    if (idx > cursor) parts.push(text.slice(cursor, idx));
+    parts.push(
+      <mark key={`${idx}_${needle.length}`} class="log-hl">
+        {text.slice(idx, idx + needle.length)}
+      </mark>,
+    );
+    cursor = idx + needle.length;
+    idx = lower.indexOf(needle, cursor);
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts.length > 0 ? parts : text;
+}
+
+interface SmartLogStreamProps {
+  scope: "all" | "errors";
+  compact?: boolean;
+  onMetaHint?: () => void;
+}
+
+function SmartLogStream({ scope, compact = false }: SmartLogStreamProps) {
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [scope, setScope] = useState<"errors" | "all">("all");
   const [level, setLevel] = useState("");
   const [query, setQuery] = useState("");
+  const [autoRefresh, setAutoRefresh] = useState(true);
   const [selected, setSelected] = useState<LogEntry | null>(null);
   const [autoPin, setAutoPin] = useState(true);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [logErr, setLogErr] = useState<string | null>(null);
   const streamRef = useRef<HTMLDivElement>(null);
-
-  const loadInfo = useCallback(async () => {
-    const res = await apiFetch<SystemInfo>("/api/system/info");
-    if (res.ok && res.data) setInfo(res.data);
-  }, []);
 
   const loadLogs = useCallback(async () => {
     const params = new URLSearchParams();
@@ -1033,7 +712,7 @@ function SystemPane() {
     if (query.trim()) params.set("q", query.trim());
     const res = await apiFetch<LogEntry[]>(`/api/system/logs?${params.toString()}`);
     if (!res.ok) {
-      setLogErr(res.error || "读取系统日志失败");
+      setLogErr(res.error || "读取日志失败");
       return;
     }
     setLogErr(null);
@@ -1049,14 +728,19 @@ function SystemPane() {
   }, [scope, level, query]);
 
   useEffect(() => {
-    void loadInfo();
-  }, [loadInfo]);
-
-  useEffect(() => {
     void loadLogs();
   }, [loadLogs]);
 
-  // 智能吸底：仅在用户未向上滚离底部时自动追踪最新日志
+  useEffect(() => {
+    if (!autoRefresh) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadLogs();
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh, loadLogs]);
+
   useEffect(() => {
     const el = streamRef.current;
     if (el && autoPin) {
@@ -1094,10 +778,7 @@ function SystemPane() {
           context: entry.context,
         };
         setLogs((prev) => {
-          // 严格按 entry.id 去重，防止初次拉取与 SSE 并发到达出现重复行
-          if (prev.some((item) => item.id === normalized.id)) {
-            return prev;
-          }
+          if (prev.some((item) => item.id === normalized.id)) return prev;
           return [...prev.slice(-299), normalized];
         });
       },
@@ -1113,158 +794,67 @@ function SystemPane() {
     setAutoPin(nearBottom);
   };
 
+  const jumpToBottom = () => {
+    setAutoPin(true);
+    if (streamRef.current) {
+      streamRef.current.scrollTop = streamRef.current.scrollHeight;
+    }
+  };
+
+  const copySelected = async () => {
+    if (!selected) return;
+    const payload = JSON.stringify(selected, null, 2);
+    try {
+      await navigator.clipboard?.writeText(payload);
+      setCopiedId(selected.id);
+      window.setTimeout(() => setCopiedId((cur) => (cur === selected.id ? null : cur)), 1600);
+    } catch {
+      // 忽略禁用剪贴板
+    }
+  };
+
   return (
-    <div class="col" style={{ gap: "18px" }}>
-      <div class="panel-head" style={{ marginBottom: 0 }}>
-        <div class="row">
-          <h1 class="h1">系统信息与实时日志</h1>
-          {info?.rehearsal && <span class="tag tag-warn">演练模式</span>}
-          {info?.demoMode && <span class="tag tag-cyan">演示模式</span>}
-        </div>
-        <button
-          type="button"
-          class="btn btn-sm"
-          onClick={() => {
-            void loadInfo();
-            void loadLogs();
-          }}
-        >
-          <Icon name="refresh" size={14} /> 刷新状态
-        </button>
-      </div>
-
-      <div class="stat-grid">
-        <div class="stat-card">
-          <div class="stat-label">版本与提交</div>
-          <div class="stat-value mono" style={{ fontSize: "17px" }}>{info?.version || "—"}</div>
-          <div class="stat-sub mono">{info?.commit ? info.commit.slice(0, 12) : "本地构建"}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">运行环境</div>
-          <div class="stat-value mono" style={{ fontSize: "17px" }}>{info?.goVersion || "—"}</div>
-          <div class="stat-sub">运行时长 {formatUptime(info?.uptimeSec)}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">内存占用</div>
-          <div class="stat-value">{info ? `${info.rssMB.toFixed(1)} MB` : "—"}</div>
-          <div class="stat-sub">{info ? `堆分配 ${info.allocMB.toFixed(1)} MB` : "—"}</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">并发协程</div>
-          <div class="stat-value">{info?.goroutines ?? "—"}</div>
-          <div class="stat-sub">今日日志 {info?.todayLog?.todayOperationCount ?? 0} 条</div>
-        </div>
-      </div>
-
-      {info?.jobs && info.jobs.length > 0 && (
-        <section class="card col" style={{ gap: "10px" }}>
-          <h2 class="h2">后台任务调度状态</h2>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>任务类型</th>
-                  <th>触发方式</th>
-                  <th>运行中</th>
-                  <th>成功 / 失败</th>
-                  <th>最近耗时</th>
-                  <th>最近错误</th>
-                </tr>
-              </thead>
-              <tbody>
-                {info.jobs.map((j) => (
-                  <tr key={j.kind}>
-                    <td class="mono">{j.kind}</td>
-                    <td>{j.mode}</td>
-                    <td>{j.running}</td>
-                    <td>{j.runCount} / <span style={{ color: j.failCount > 0 ? "var(--rose)" : undefined }}>{j.failCount}</span></td>
-                    <td class="mono">{j.lastDurationMs} ms</td>
-                    <td class="dim">{j.lastError || "—"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      )}
-
-      <section class="col" style={{ gap: "8px" }}>
-        <div class="row" style={{ justifyContent: "space-between" }}>
-          <h2 class="h2">实时日志控制台</h2>
-          <span class="dim" style={{ fontSize: "12px" }}>
-            {autoPin ? "已智能吸底追踪最新输出" : "已暂停吸底（滚回底部恢复）"}
-          </span>
-        </div>
-
-        {logErr && <div class="alert alert-err">{logErr}</div>}
-
-        <div class="log-console">
-          {/* 左栏：日志统计与范围 */}
-          <div class="log-pane log-pane-left">
-            <div>
-              <div class="field-label" style={{ marginBottom: "6px" }}>视图范围</div>
-              <div class="col" style={{ gap: "4px" }}>
-                <button type="button" class={`nav-item ${scope === "all" ? "active" : ""}`} onClick={() => setScope("all")}>
-                  全部日志
-                </button>
-                <button type="button" class={`nav-item ${scope === "errors" ? "active" : ""}`} onClick={() => setScope("errors")}>
-                  仅错误 / 警告
-                </button>
-              </div>
-            </div>
-            <div style={{ borderTop: "1px solid var(--border)", paddingTop: "10px", fontSize: "12px" }} class="col">
-              <div class="row" style={{ justifyContent: "space-between" }}>
-                <span class="dim">今日操作</span>
-                <span class="mono">{info?.todayLog?.todayOperationCount ?? 0}</span>
-              </div>
-              <div class="row" style={{ justifyContent: "space-between" }}>
-                <span class="dim">今日错误</span>
-                <span class="mono" style={{ color: "var(--rose)" }}>{info?.todayLog?.todayErrorCount ?? 0}</span>
-              </div>
-              <div class="row" style={{ justifyContent: "space-between" }}>
-                <span class="dim">磁盘占用</span>
-                <span class="mono">{formatBytes(info?.todayLog?.totalSizeBytes)}</span>
-              </div>
-              <div class="row" style={{ justifyContent: "space-between" }}>
-                <span class="dim">保留天数</span>
-                <span class="mono">{info?.todayLog?.retentionDays ?? 14} 天</span>
-              </div>
-            </div>
-          </div>
-
-          {/* 中栏：过滤工具栏与实时滚动流 */}
-          <div class="log-pane">
-            <div class="log-toolbar">
-              <select class="select" style={{ height: "30px" }} value={level} onChange={(e) => setLevel((e.target as HTMLSelectElement).value)}>
+    <div class="col" style={{ gap: "8px" }}>
+      {logErr && <div class="alert alert-err">{logErr}</div>}
+      <div class={compact ? "log-console-compact" : "log-console"}>
+        <div class="log-pane">
+          <div class="log-toolbar">
+            {!compact && (
+              <select class="select" value={level} onChange={(e) => setLevel((e.target as HTMLSelectElement).value)}>
                 <option value="">全部级别</option>
                 <option value="info">信息 info</option>
                 <option value="warn">警告 warn</option>
                 <option value="error">错误 error</option>
               </select>
-              <input
-                class="input"
-                style={{ height: "30px", flex: 1, minWidth: "140px" }}
-                placeholder="搜索日志关键字、路径或动作..."
-                value={query}
-                onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-              />
-              <button
-                type="button"
-                class={`btn btn-sm ${autoPin ? "btn-primary" : ""}`}
-                onClick={() => {
-                  setAutoPin(true);
-                  if (streamRef.current) streamRef.current.scrollTop = streamRef.current.scrollHeight;
-                }}
-              >
-                吸底
-              </button>
-            </div>
+            )}
+            <input
+              class="input"
+              style={{ flex: 1, minWidth: "140px" }}
+              placeholder={compact ? "筛选实时日志..." : "搜索日志关键字、路径或动作..."}
+              value={query}
+              onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+            />
+            <button
+              type="button"
+              class={`btn btn-sm ${autoRefresh ? "btn-primary" : ""}`}
+              onClick={() => setAutoRefresh((v) => !v)}
+            >
+              {autoRefresh ? "5s 自动刷新" : "已暂停刷新"}
+            </button>
+            <button type="button" class="btn btn-sm" onClick={() => void loadLogs()}>
+              刷新
+            </button>
+          </div>
+          <div class="log-stream-wrap">
             <div class="log-stream" ref={streamRef} onScroll={handleScroll}>
               {logs.length === 0 ? (
-                <div class="muted" style={{ padding: "28px", textAlign: "center" }}>暂无匹配日志记录</div>
+                <div style={{ padding: "26px", textAlign: "center", color: "#c9b38c" }}>
+                  {scope === "errors" ? "太棒了，当前没有匹配到错误或警告日志。" : "暂无匹配日志记录"}
+                </div>
               ) : (
                 logs.map((entry) => {
                   const t = entry.timestamp.includes("T") ? entry.timestamp.split("T")[1].slice(0, 8) : entry.timestamp;
+                  const lineText = `[${entry.category}] ${entry.action} · ${entry.message}`;
                   return (
                     <button
                       key={entry.id}
@@ -1272,45 +862,996 @@ function SystemPane() {
                       class={`log-line ${selected?.id === entry.id ? "selected" : ""}`}
                       onClick={() => setSelected(entry)}
                     >
-                      <span class="dim">{t}</span>
+                      <span style={{ color: "#a88f6a" }}>{t}</span>
                       <span class={`log-lvl-${entry.level}`}>{entry.level.toUpperCase()}</span>
                       <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        [{entry.category}] {entry.action} · {entry.message}
+                        {renderHighlight(lineText, query)}
                       </span>
                     </button>
                   );
                 })
               )}
             </div>
+            {!autoPin && (
+              <button type="button" class="log-jump-bottom" onClick={jumpToBottom}>
+                ↓ 回到底部查看最新日志
+              </button>
+            )}
           </div>
+        </div>
 
-          {/* 右栏：选中日志详情与脱敏堆栈 */}
+        {!compact && (
           <div class="log-pane log-pane-right">
-            <div class="h3" style={{ marginBottom: "8px" }}>日志详情</div>
+            <div class="row" style={{ justifyContent: "space-between", marginBottom: "8px" }}>
+              <div class="h3" style={{ color: "#f7e6c4" }}>日志详情</div>
+              {selected && (
+                <button type="button" class="btn btn-sm" onClick={() => void copySelected()}>
+                  {copiedId === selected.id ? "已复制" : "复制"}
+                </button>
+              )}
+            </div>
             {!selected ? (
-              <div class="dim" style={{ fontSize: "12.5px" }}>点击中间任意日志行查看完整上下文。</div>
+              <div style={{ fontSize: "12.5px", color: "#c9b38c" }}>点击左侧任意日志行查看脱敏上下文。</div>
             ) : (
               <div class="col" style={{ gap: "8px", fontSize: "12px" }}>
                 <div class="row">
-                  <span class={`tag ${selected.level === "error" ? "tag-err" : selected.level === "warn" ? "tag-warn" : "tag-cyan"}`}>
+                  <span class={`tag ${selected.level === "error" ? "tag-err" : selected.level === "warn" ? "tag-warn" : "tag-ok"}`}>
                     {selected.level.toUpperCase()}
                   </span>
                   <span class="tag">{selected.category}</span>
                 </div>
-                <div style={{ fontWeight: 600 }}>{selected.action}</div>
-                <div class="muted" style={{ wordBreak: "break-word" }}>{selected.message}</div>
-                <div class="dim mono">时间：{formatTime(selected.timestamp)}</div>
-                {selected.path && <div class="dim mono">路径：{selected.method || ""} {selected.path}</div>}
-                {selected.statusCode ? <div class="dim mono">状态：{selected.statusCode}（{selected.durationMs ?? 0} ms）</div> : null}
+                <div style={{ fontWeight: 700, color: "#fff8e7" }}>{selected.action}</div>
+                <div style={{ wordBreak: "break-word", color: "#e9d7b5" }}>{selected.message}</div>
+                <div class="mono" style={{ color: "#c4a87e" }}>时间：{formatTime(selected.timestamp)}</div>
+                {selected.path && <div class="mono" style={{ color: "#c4a87e" }}>路径：{selected.method || ""} {selected.path}</div>}
+                {selected.statusCode ? <div class="mono" style={{ color: "#c4a87e" }}>状态：{selected.statusCode}（{selected.durationMs ?? 0} ms）</div> : null}
                 {selected.stack && <pre class="log-pre">{selected.stack}</pre>}
-                {selected.context && (
-                  <pre class="log-pre">{JSON.stringify(selected.context, null, 2)}</pre>
-                )}
+                {selected.context && <pre class="log-pre">{JSON.stringify(selected.context, null, 2)}</pre>}
               </div>
             )}
           </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface OpenListEntry {
+  name: string;
+  isDir?: boolean;
+  path?: string;
+}
+
+function LibraryToolsPane() {
+  const [mainTab, setMainTab] = useState<"strm" | "missing" | "duplicates">("strm");
+  const [strmTab, setStrmTab] = useState<"mappings" | "enhance" | "conflicts" | "deletes">("mappings");
+  const [showLogsDrawer, setShowLogsDrawer] = useState(true);
+
+  const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [strmRoot, setStrmRoot] = useState<StrmRootResponse | null>(null);
+  const [strmOverview, setStrmOverview] = useState<Record<string, unknown> | null>(null);
+  const [strmSettings, setStrmSettings] = useState<Record<string, unknown>>({});
+  const [strmMappings, setStrmMappings] = useState<StrmMappingItem[]>([]);
+  const [strmConflicts, setStrmConflicts] = useState<{ total: number; items: Array<Record<string, unknown>> }>({ total: 0, items: [] });
+  const [deleteEvents, setDeleteEvents] = useState<Array<Record<string, unknown>>>([]);
+  const [auditInfo, setAuditInfo] = useState<{ configuredServers: Array<{ kind: string; baseUrl: string; configured: boolean }>; total: number } | null>(null);
+  const [doubanInfo, setDoubanInfo] = useState<{ total: number; items: Array<Record<string, unknown>> } | null>(null);
+  const [lifeStatus, setLifeStatus] = useState<Record<string, unknown> | null>(null);
+  const [calendar, setCalendar] = useState<CheckinCalendarView | null>(null);
+  const [calLoading, setCalLoading] = useState(true);
+
+  // 缺集与画质重复
+  const [missingItems, setMissingItems] = useState<Array<Record<string, unknown>>>([]);
+  const [dupData, setDupData] = useState<{ total: number; redundantFileCount: number; reclaimableBytes: number; groups: Array<Record<string, unknown>> } | null>(null);
+
+  // 映射编辑状态
+  const [editingMap, setEditingMap] = useState<Partial<StrmMappingItem> | null>(null);
+  const [browseOpen, setBrowseOpen] = useState(false);
+  const [browsePath, setBrowsePath] = useState("/");
+  const [browseEntries, setBrowseEntries] = useState<OpenListEntry[]>([]);
+  const [browseLoading, setBrowseLoading] = useState(false);
+
+  const fallbackDates = useMemo<CheckinCalendarDay[]>(() => {
+    const out: CheckinCalendarDay[] = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86400_000);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      out.push({ date: `${y}-${m}-${day}`, entries: {} });
+    }
+    return out;
+  }, []);
+
+  const loadCalendar = useCallback(async () => {
+    setCalLoading(true);
+    const res = await apiFetch<CheckinCalendarView>("/api/checkin/calendar");
+    setCalLoading(false);
+    if (res.ok && res.data) setCalendar(res.data);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    const [rootRes, ovRes, setRes, mapRes, cfRes, delRes, audRes, dbRes, lifeRes] = await Promise.all([
+      apiFetch<StrmRootResponse>("/api/settings/strm-root"),
+      apiFetch<Record<string, unknown>>("/api/strm/overview"),
+      apiFetch<Record<string, unknown>>("/api/strm/settings"),
+      apiFetch<{ mappings?: StrmMappingItem[] }>("/api/strm/mappings"),
+      apiFetch<{ conflicts?: Array<Record<string, unknown>>; total?: number }>("/api/strm/conflicts?limit=50"),
+      apiFetch<{ events?: Array<Record<string, unknown>> }>("/api/strm/delete-events"),
+      apiFetch<{ configuredServers?: Array<{ kind: string; baseUrl: string; configured: boolean }>; total?: number }>("/api/media-server/audit"),
+      apiFetch<{ total?: number; items?: Array<Record<string, unknown>> }>("/api/douban/wish?limit=8"),
+      apiFetch<{ cursor?: Record<string, unknown> }>("/api/115/life"),
+    ]);
+    if (rootRes.ok && rootRes.data) setStrmRoot(rootRes.data);
+    if (ovRes.ok && ovRes.data) setStrmOverview(ovRes.data);
+    if (setRes.ok && setRes.data) setStrmSettings(setRes.data);
+    if (mapRes.ok && mapRes.data?.mappings) setStrmMappings(mapRes.data.mappings);
+    if (cfRes.ok && cfRes.data) {
+      setStrmConflicts({
+        total: Number(cfRes.data.total ?? 0),
+        items: Array.isArray(cfRes.data.conflicts) ? cfRes.data.conflicts : [],
+      });
+    }
+    if (delRes.ok && delRes.data?.events) setDeleteEvents(delRes.data.events);
+    if (audRes.ok && audRes.data) {
+      setAuditInfo({
+        configuredServers: Array.isArray(audRes.data.configuredServers) ? audRes.data.configuredServers : [],
+        total: Number(audRes.data.total ?? 0),
+      });
+    }
+    if (dbRes.ok && dbRes.data) {
+      setDoubanInfo({
+        total: Number(dbRes.data.total ?? 0),
+        items: Array.isArray(dbRes.data.items) ? dbRes.data.items : [],
+      });
+    }
+    if (lifeRes.ok && lifeRes.data?.cursor) setLifeStatus(lifeRes.data.cursor);
+  }, []);
+
+  const loadMissing = useCallback(async () => {
+    const res = await apiFetch<{ items?: Array<Record<string, unknown>> }>("/api/library/missing-episodes");
+    if (res.ok && res.data?.items) setMissingItems(res.data.items);
+  }, []);
+
+  const loadDuplicates = useCallback(async () => {
+    const res = await apiFetch<{ total?: number; redundantFileCount?: number; reclaimableBytes?: number; groups?: Array<Record<string, unknown>> }>("/api/library/quality-duplicates");
+    if (res.ok && res.data) {
+      setDupData({
+        total: Number(res.data.total ?? 0),
+        redundantFileCount: Number(res.data.redundantFileCount ?? 0),
+        reclaimableBytes: Number(res.data.reclaimableBytes ?? 0),
+        groups: Array.isArray(res.data.groups) ? res.data.groups : [],
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+    void loadCalendar();
+  }, [loadAll, loadCalendar]);
+
+  useEffect(() => {
+    if (mainTab === "missing") void loadMissing();
+    if (mainTab === "duplicates") void loadDuplicates();
+  }, [mainTab, loadMissing, loadDuplicates]);
+
+  const runTool = async (path: string, label: string, payload?: unknown, refreshCalendarAfter = false) => {
+    setBusyPath(path);
+    setFeedback(null);
+    const res = await apiFetch<Record<string, unknown>>(path, { method: "POST", json: payload });
+    setBusyPath(null);
+    if (res.ok) {
+      setFeedback({ kind: "ok", text: summarizeActionResponse(label, res.data) });
+      await loadAll();
+      if (refreshCalendarAfter) await loadCalendar();
+    } else {
+      setFeedback({ kind: "err", text: res.error || `执行「${label}」失败` });
+    }
+  };
+
+  const saveStrmSettings = async () => {
+    setBusyPath("/api/strm/settings");
+    setFeedback(null);
+    const res = await apiFetch("/api/strm/settings", { method: "PUT", json: strmSettings });
+    setBusyPath(null);
+    if (res.ok) {
+      setFeedback({ kind: "ok", text: "OpenList 与 STRM 同步参数已保存" });
+      await loadAll();
+    } else {
+      setFeedback({ kind: "err", text: res.error || "保存 STRM 设置失败" });
+    }
+  };
+
+  const saveMapping = async () => {
+    if (!editingMap) return;
+    if (!editingMap.openlistPath?.trim() || !editingMap.localSubpath?.trim()) {
+      setFeedback({ kind: "err", text: "请同时填写 OpenList 路径和本地子目录" });
+      return;
+    }
+    const isEdit = Boolean(editingMap.id);
+    const url = isEdit ? `/api/strm/mappings/${encodeURIComponent(editingMap.id!)}` : "/api/strm/mappings";
+    setBusyPath(url);
+    const res = await apiFetch(url, {
+      method: isEdit ? "PUT" : "POST",
+      json: {
+        ...editingMap,
+        openlistPath: editingMap.openlistPath.trim(),
+        localSubpath: editingMap.localSubpath.trim(),
+        enabled: editingMap.enabled !== false,
+      },
+    });
+    setBusyPath(null);
+    if (res.ok) {
+      setEditingMap(null);
+      setFeedback({ kind: "ok", text: isEdit ? "挂载映射已更新" : "新增挂载映射成功" });
+      await loadAll();
+    } else {
+      setFeedback({ kind: "err", text: res.error || "保存映射失败" });
+    }
+  };
+
+  const deleteMapping = async (id: string) => {
+    const res = await apiFetch(`/api/strm/mappings/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.ok) {
+      setFeedback({ kind: "ok", text: "已移除该条挂载映射" });
+      await loadAll();
+    } else {
+      setFeedback({ kind: "err", text: res.error || "删除映射失败" });
+    }
+  };
+
+  const openBrowseModal = async (targetPath: string) => {
+    setBrowseOpen(true);
+    setBrowseLoading(true);
+    setBrowsePath(targetPath || "/");
+    const res = await apiFetch<{ path?: string; entries?: OpenListEntry[] }>(
+      `/api/strm/openlist/browse?path=${encodeURIComponent(targetPath || "/")}`,
+    );
+    setBrowseLoading(false);
+    if (res.ok && res.data) {
+      setBrowsePath(res.data.path || targetPath || "/");
+      setBrowseEntries(Array.isArray(res.data.entries) ? res.data.entries : []);
+    } else {
+      setBrowseEntries([]);
+    }
+  };
+
+  const resolveConflict = async (id: string, resolution: "keep_existing" | "replace" | "keep_both") => {
+    const res = await apiFetch(`/api/strm/conflicts/${encodeURIComponent(id)}/resolve`, {
+      method: "POST",
+      json: { resolution },
+    });
+    if (res.ok) {
+      setFeedback({ kind: "ok", text: "冲突裁决已保存" });
+      await loadAll();
+    } else {
+      setFeedback({ kind: "err", text: res.error || "处理冲突失败" });
+    }
+  };
+
+  const handleDeleteEvent = async (id: string, action: "approve" | "dismiss") => {
+    const res = await apiFetch(`/api/strm/delete-events/${encodeURIComponent(id)}/action`, {
+      method: "POST",
+      json: { action },
+    });
+    if (res.ok) {
+      setFeedback({ kind: "ok", text: action === "approve" ? "已批准删片事件" : "已忽略该删片事件" });
+      await loadAll();
+    } else {
+      setFeedback({ kind: "err", text: res.error || "操作失败" });
+    }
+  };
+
+  const effectiveRoot = strmRoot?.strmRootDir || String(strmOverview?.strmRootDir || "/media");
+  const displayDates = calendar?.dates && calendar.dates.length > 0 ? calendar.dates : fallbackDates;
+  const todayDate = calendar?.todayDate || fallbackDates[fallbackDates.length - 1]?.date;
+
+  return (
+    <div class="col" style={{ gap: "16px" }}>
+      <div class="panel-head" style={{ marginBottom: 0 }}>
+        <div class="tabs">
+          <button type="button" class={`tab ${mainTab === "strm" ? "active" : ""}`} onClick={() => setMainTab("strm")}>
+            STRM 与刮削
+          </button>
+          <button type="button" class={`tab ${mainTab === "missing" ? "active" : ""}`} onClick={() => setMainTab("missing")}>
+            剧集补缺
+          </button>
+          <button type="button" class={`tab ${mainTab === "duplicates" ? "active" : ""}`} onClick={() => setMainTab("duplicates")}>
+            画质去重
+          </button>
         </div>
-      </section>
+        <button type="button" class="btn btn-sm" onClick={() => void loadAll()}>
+          <Icon name="refresh" size={14} /> 刷新数据
+        </button>
+      </div>
+
+      {feedback && (
+        <div class={`alert ${feedback.kind === "ok" ? "alert-ok" : "alert-err"}`}>{feedback.text}</div>
+      )}
+
+      {mainTab === "strm" && (
+        <div class="col" style={{ gap: "16px" }}>
+          <div class="stat-grid">
+            <div class="stat-card">
+              <div class="stat-label">STRM 文件条目</div>
+              <div class="stat-value">{Number(strmOverview?.entries ?? 0).toLocaleString()}</div>
+              <div class="stat-sub">目录索引 {Number(strmOverview?.dirIndexCount ?? 0).toLocaleString()} 条</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">挂载映射数量</div>
+              <div class="stat-value">{strmMappings.length}</div>
+              <div class="stat-sub mono">{effectiveRoot}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">待裁决冲突</div>
+              <div class="stat-value">{strmConflicts.total}</div>
+              <div class="stat-sub">跨盘同名/多版本保护</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">累计刮削记录</div>
+              <div class="stat-value">{Number(strmOverview?.scrapeCount ?? 0).toLocaleString()}</div>
+              <div class="stat-sub">删片事件 {deleteEvents.length} 条</div>
+            </div>
+          </div>
+
+          <div class="tabs">
+            <button type="button" class={`tab ${strmTab === "mappings" ? "active" : ""}`} onClick={() => setStrmTab("mappings")}>
+              挂载映射与 OpenList
+            </button>
+            <button type="button" class={`tab ${strmTab === "enhance" ? "active" : ""}`} onClick={() => setStrmTab("enhance")}>
+              刮削 · 审计 · 签到
+            </button>
+            <button type="button" class={`tab ${strmTab === "conflicts" ? "active" : ""}`} onClick={() => setStrmTab("conflicts")}>
+              冲突处理（{strmConflicts.total}）
+            </button>
+            <button type="button" class={`tab ${strmTab === "deletes" ? "active" : ""}`} onClick={() => setStrmTab("deletes")}>
+              删片安全事件（{deleteEvents.length}）
+            </button>
+          </div>
+
+          {strmTab === "mappings" && (
+            <div class="col" style={{ gap: "16px" }}>
+              <div class="card row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <div style={{ fontWeight: 700, fontSize: "13.5px" }}>
+                    当前生效本地 STRM 根目录：
+                    <code class="mono" style={{ padding: "2px 7px", borderRadius: "4px", background: "var(--bg-sunken)", marginLeft: "4px" }}>
+                      {effectiveRoot}
+                    </code>
+                  </div>
+                  <div class="dim" style={{ fontSize: "12px", marginTop: "3px" }}>
+                    {strmRoot?.sentinelMessage || "请确保该目录已正确挂载至宿主机对应位置。"}
+                  </div>
+                </div>
+                <button type="button" class="btn btn-sm" onClick={() => navigate("/settings#strm-root")}>
+                  修改根目录 →
+                </button>
+              </div>
+
+              <section class="card col">
+                <div class="row" style={{ justifyContent: "space-between" }}>
+                  <h2 class="h2">STRM 挂载映射（{strmMappings.length}）</h2>
+                  <div class="row" style={{ gap: "8px" }}>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() =>
+                        setEditingMap({
+                          openlistPath: "/",
+                          localSubpath: "",
+                          embyPathPrefix: "",
+                          mediaKind: "movie",
+                          enabled: true,
+                        })
+                      }
+                    >
+                      + 新增映射
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      disabled={busyPath === "/api/tools/strm/sync"}
+                      onClick={() => void runTool("/api/tools/strm/sync", "STRM 全量同步")}
+                    >
+                      {busyPath === "/api/tools/strm/sync" ? "同步中..." : "立即同步"}
+                    </button>
+                  </div>
+                </div>
+
+                {editingMap && (
+                  <div class="card col" style={{ background: "var(--bg-elevated)", gap: "10px" }}>
+                    <div class="row" style={{ justifyContent: "space-between" }}>
+                      <h3 class="h3">{editingMap.id ? "编辑挂载映射" : "新增挂载映射"}</h3>
+                      <button type="button" class="btn btn-ghost btn-sm" onClick={() => setEditingMap(null)}>取消</button>
+                    </div>
+                    <div class="form-grid">
+                      <div class="field">
+                        <label class="field-label">OpenList 远端路径</label>
+                        <div class="row" style={{ gap: "6px" }}>
+                          <input
+                            class="input mono"
+                            style={{ flex: 1 }}
+                            placeholder="/quark/电影"
+                            value={editingMap.openlistPath || ""}
+                            onInput={(e) => setEditingMap({ ...editingMap, openlistPath: (e.target as HTMLInputElement).value })}
+                          />
+                          <button type="button" class="btn btn-sm" onClick={() => void openBrowseModal(editingMap.openlistPath || "/")}>
+                            浏览
+                          </button>
+                        </div>
+                      </div>
+                      <div class="field">
+                        <label class="field-label">本地子目录（相对 {effectiveRoot}）</label>
+                        <input
+                          class="input mono"
+                          placeholder="Movies/夸克"
+                          value={editingMap.localSubpath || ""}
+                          onInput={(e) => setEditingMap({ ...editingMap, localSubpath: (e.target as HTMLInputElement).value })}
+                        />
+                      </div>
+                      <div class="field">
+                        <label class="field-label">Emby 路径前缀（可选）</label>
+                        <input
+                          class="input mono"
+                          placeholder="/media/Movies"
+                          value={editingMap.embyPathPrefix || ""}
+                          onInput={(e) => setEditingMap({ ...editingMap, embyPathPrefix: (e.target as HTMLInputElement).value })}
+                        />
+                      </div>
+                      <div class="field">
+                        <label class="field-label">媒体类型</label>
+                        <select
+                          class="select"
+                          value={editingMap.mediaKind || "mixed"}
+                          onChange={(e) => setEditingMap({ ...editingMap, mediaKind: (e.target as HTMLSelectElement).value })}
+                        >
+                          <option value="movie">电影</option>
+                          <option value="tv">剧集</option>
+                          <option value="anime">动漫</option>
+                          <option value="mixed">混合</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="row" style={{ justifyContent: "flex-end" }}>
+                      <button type="button" class="btn btn-primary btn-sm" onClick={() => void saveMapping()}>
+                        保存映射
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {strmMappings.length === 0 ? (
+                  <div class="empty">
+                    <div class="empty-title">暂无 STRM 挂载映射</div>
+                    <div class="empty-desc">点击右上角「+ 新增映射」关联 OpenList 云盘目录与本地 {effectiveRoot} 子目录。</div>
+                  </div>
+                ) : (
+                  <div class="table-wrap">
+                    <table class="table">
+                      <thead>
+                        <tr>
+                          <th>网盘 / 标签</th>
+                          <th>OpenList 路径</th>
+                          <th>本地完整路径</th>
+                          <th>Emby 前缀</th>
+                          <th>类型</th>
+                          <th>状态</th>
+                          <th>操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {strmMappings.map((m) => (
+                          <tr key={m.id}>
+                            <td style={{ fontWeight: 650 }}>{m.storageLabel || m.connectedStorageId || "默认"}</td>
+                            <td class="mono" style={{ wordBreak: "break-all" }}>{m.openlistPath || "/"}</td>
+                            <td class="mono" style={{ wordBreak: "break-all" }}>{joinLocalSubpath(effectiveRoot, m.localSubpath)}</td>
+                            <td class="mono dim">{m.embyPathPrefix || "—"}</td>
+                            <td>{m.mediaKind || "混合"}</td>
+                            <td>
+                              <span class={`tag ${m.enabled === false ? "" : "tag-ok"}`}>
+                                {m.enabled === false ? "停用" : "启用"}
+                              </span>
+                            </td>
+                            <td>
+                              <div class="row" style={{ gap: "6px", flexWrap: "nowrap" }}>
+                                <button type="button" class="btn btn-sm" onClick={() => setEditingMap({ ...m })}>
+                                  编辑
+                                </button>
+                                <button type="button" class="btn btn-danger btn-sm" onClick={() => void deleteMapping(m.id)}>
+                                  删除
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              <section class="card col">
+                <div class="row" style={{ justifyContent: "space-between" }}>
+                  <h2 class="h2">OpenList 连接与防删阈值设置</h2>
+                  <div class="row" style={{ gap: "8px" }}>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={busyPath === "/api/strm/openlist/test"}
+                      onClick={() => void runTool("/api/strm/openlist/test", "OpenList 连通测试")}
+                    >
+                      {busyPath === "/api/strm/openlist/test" ? "测试中..." : "测试连通"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      disabled={busyPath === "/api/strm/settings"}
+                      onClick={() => void saveStrmSettings()}
+                    >
+                      保存设置
+                    </button>
+                  </div>
+                </div>
+                <div class="form-grid">
+                  <div class="field">
+                    <label class="field-label">OpenList 服务地址</label>
+                    <input
+                      class="input mono"
+                      placeholder="http://openlist:5244"
+                      value={String(strmSettings.openlistBaseUrl ?? "")}
+                      onInput={(e) => setStrmSettings({ ...strmSettings, openlistBaseUrl: (e.target as HTMLInputElement).value })}
+                    />
+                  </div>
+                  <div class="field">
+                    <label class="field-label">播放地址前缀</label>
+                    <input
+                      class="input mono"
+                      placeholder="http://openlist:5244/d"
+                      value={String(strmSettings.playUrlPrefix ?? "")}
+                      onInput={(e) => setStrmSettings({ ...strmSettings, playUrlPrefix: (e.target as HTMLInputElement).value })}
+                    />
+                  </div>
+                  <div class="field">
+                    <label class="field-label">OpenList Token（已脱敏保护）</label>
+                    <input
+                      class="input"
+                      type="password"
+                      placeholder={strmSettings.hasOpenListToken ? "••••••••（已配置，留空保持不变）" : "请输入 Token"}
+                      value=""
+                      onInput={(e) => setStrmSettings({ ...strmSettings, openlistToken: (e.target as HTMLInputElement).value })}
+                    />
+                  </div>
+                  <div class="field">
+                    <label class="field-label">批量删片熔断阈值</label>
+                    <input
+                      class="input"
+                      type="number"
+                      value={String(strmSettings.deleteBatchFuseCount ?? 20)}
+                      onInput={(e) => setStrmSettings({ ...strmSettings, deleteBatchFuseCount: Number((e.target as HTMLInputElement).value) })}
+                    />
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {strmTab === "enhance" && (
+            <div class="col" style={{ gap: "16px" }}>
+              <div class="form-grid">
+                <section class="card col">
+                  <h2 class="h2">元信息刮削与海报补全</h2>
+                  <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
+                    补齐缺失的 NFO、封面与分集简介（严格先重命名后刮削门禁）。
+                  </p>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={busyPath === "/api/tools/scrape/run"}
+                    onClick={() => void runTool("/api/tools/scrape/run", "元信息刮削")}
+                  >
+                    {busyPath === "/api/tools/scrape/run" ? "刮削中..." : "开始补全"}
+                  </button>
+                </section>
+
+                <section class="card col">
+                  <div class="row" style={{ justifyContent: "space-between" }}>
+                    <h2 class="h2">Emby / Jellyfin 只读审计</h2>
+                    {auditInfo && auditInfo.configuredServers.length > 0 && <span class="tag tag-ok">已配置</span>}
+                  </div>
+                  {auditInfo && auditInfo.configuredServers.length > 0 && (
+                    <div class="dim mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
+                      {auditInfo.configuredServers.map((s) => `${s.kind.toUpperCase()}: ${s.baseUrl}`).join(" · ")}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={busyPath === "/api/tools/media-audit/run"}
+                    onClick={() => void runTool("/api/tools/media-audit/run", "媒体审计")}
+                  >
+                    {busyPath === "/api/tools/media-audit/run" ? "审计中..." : "发起只读审计"}
+                  </button>
+                </section>
+
+                <section class="card col">
+                  <h2 class="h2">豆瓣想看与 115 生活事件流</h2>
+                  <div class="row" style={{ gap: "6px", flexWrap: "wrap" }}>
+                    {doubanInfo && <span class="tag tag-cyan">豆瓣想看 {doubanInfo.total} 部</span>}
+                    {lifeStatus && (
+                      <span class={`tag ${lifeStatus.enabled ? "tag-ok" : ""}`}>
+                        115 生活流：{lifeStatus.enabled ? "已开启" : "未开启"}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={busyPath === "/api/tools/pan115-life/sync"}
+                    onClick={() => void runTool("/api/tools/pan115-life/sync", "115 生活事件同步")}
+                  >
+                    {busyPath === "/api/tools/pan115-life/sync" ? "同步中..." : "检查 115 生活流"}
+                  </button>
+                </section>
+              </div>
+
+              <section class="card col">
+                <div class="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
+                  <div>
+                    <div class="row" style={{ gap: "8px" }}>
+                      <h2 class="h2">近 14 天签到日历</h2>
+                      {calendar?.summary && (
+                        <span class="tag tag-cyan">
+                          今日已签 {calendar.summary.totalSuccessToday ?? 0} / 启用 {calendar.summary.enabledCount ?? 0}
+                        </span>
+                      )}
+                    </div>
+                    <div class="dim" style={{ fontSize: "12px", marginTop: "4px" }}>
+                      115 网盘严守零外呼红线，仅支持本地手动确认签到。
+                    </div>
+                  </div>
+                  <div class="row" style={{ gap: "8px" }}>
+                    <button type="button" class="btn btn-sm" disabled={calLoading} onClick={() => void loadCalendar()}>
+                      刷新日历
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      disabled={busyPath === "/api/tools/checkin/pan115-confirm"}
+                      onClick={() =>
+                        void runTool("/api/tools/checkin/pan115-confirm", "115 手动签到确认", { channel: "pan115", manual: true }, true)
+                      }
+                    >
+                      手动确认 115 今日已签
+                    </button>
+                  </div>
+                </div>
+                <div class="checkin-grid">
+                  {displayDates.slice(-14).map((day) => {
+                    const summary = summarizeDayCell(day);
+                    const isToday = day.date === todayDate;
+                    return (
+                      <div key={day.date} class={checkinDayClass(summary.status, isToday)} title={summary.tooltip}>
+                        <div class="mono" style={{ fontWeight: 700 }}>
+                          {formatShortDate(day.date)}{isToday ? " · 今日" : ""}
+                        </div>
+                        <div style={{ fontSize: "11px", marginTop: "3px" }}>
+                          {calLoading && !calendar ? "同步中..." : checkinStatusLabel(summary.status)}
+                        </div>
+                        {summary.badges.length > 0 && (
+                          <div class="checkin-channels">
+                            {summary.badges.slice(0, 3).map((b) => (
+                              <span key={b.ch} class="checkin-ch-pill">{b.label}</span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {strmTab === "conflicts" && (
+            <section class="card col">
+              <h2 class="h2">跨盘同名与多版本冲突（共 {strmConflicts.total} 项）</h2>
+              {strmConflicts.items.length === 0 ? (
+                <div class="empty"><div class="empty-title">当前没有待处理的 STRM 冲突</div></div>
+              ) : (
+                <div class="table-wrap">
+                  <table class="table">
+                    <thead>
+                      <tr>
+                        <th>识别键 / 影片</th>
+                        <th>状态</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {strmConflicts.items.slice(0, 40).map((c, idx) => {
+                        const cid = String(c.id ?? idx);
+                        return (
+                          <tr key={cid}>
+                            <td class="mono" style={{ wordBreak: "break-all" }}>
+                              {String(c.identityKey ?? c.title ?? `冲突 #${idx + 1}`)}
+                            </td>
+                            <td>
+                              <span class={`tag ${String(c.status) === "resolved" ? "tag-ok" : "tag-warn"}`}>
+                                {String(c.status ?? "pending")}
+                              </span>
+                            </td>
+                            <td>
+                              <div class="row" style={{ gap: "5px", flexWrap: "nowrap" }}>
+                                <button type="button" class="btn btn-sm" onClick={() => void resolveConflict(cid, "keep_existing")}>保留现有</button>
+                                <button type="button" class="btn btn-sm" onClick={() => void resolveConflict(cid, "replace")}>替换为新</button>
+                                <button type="button" class="btn btn-sm" onClick={() => void resolveConflict(cid, "keep_both")}>保留两者</button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          )}
+
+          {strmTab === "deletes" && (
+            <section class="card col">
+              <h2 class="h2">三层防误删安全事件（{deleteEvents.length}）</h2>
+              {deleteEvents.length === 0 ? (
+                <div class="empty"><div class="empty-title">当前没有触发熔断的删片事件</div></div>
+              ) : (
+                <div class="col" style={{ gap: "8px" }}>
+                  {deleteEvents.map((ev, idx) => {
+                    const eid = String(ev.id ?? idx);
+                    return (
+                      <div key={eid} class="switch-row">
+                        <div style={{ fontSize: "12.5px" }}>
+                          <div style={{ fontWeight: 700 }}>{String(ev.reason ?? ev.action ?? "删片熔断事件")}</div>
+                          <div class="dim mono" style={{ fontSize: "11.5px" }}>{String(ev.createdAt ?? "")} · 状态：{String(ev.status ?? "pending")}</div>
+                        </div>
+                        <div class="row" style={{ gap: "6px" }}>
+                          <button type="button" class="btn btn-sm" onClick={() => void handleDeleteEvent(eid, "dismiss")}>忽略</button>
+                          <button type="button" class="btn btn-danger btn-sm" onClick={() => void handleDeleteEvent(eid, "approve")}>确认删除</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          <section class="col" style={{ gap: "6px" }}>
+            <div class="row" style={{ justifyContent: "space-between" }}>
+              <h3 class="h3">实时 STRM 与任务滚动日志</h3>
+              <button type="button" class="btn btn-sm" onClick={() => setShowLogsDrawer((v) => !v)}>
+                {showLogsDrawer ? "折叠日志" : "展开日志"}
+              </button>
+            </div>
+            {showLogsDrawer && <SmartLogStream scope="all" compact />}
+          </section>
+        </div>
+      )}
+
+      {mainTab === "missing" && (
+        <section class="card col">
+          <h2 class="h2">剧集补缺清单（{missingItems.length}）</h2>
+          {missingItems.length === 0 ? (
+            <div class="empty"><div class="empty-title">暂未检测到缺集剧集</div></div>
+          ) : (
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>剧集标题</th>
+                    <th>缺集详情</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {missingItems.map((it, idx) => (
+                    <tr key={idx}>
+                      <td style={{ fontWeight: 700 }}>{String(it.title ?? `剧集 #${idx + 1}`)}</td>
+                      <td class="mono">{String(it.missingEpisodes ?? it.missingCount ?? "—")}</td>
+                      <td>
+                        {it.tmdbId ? (
+                          <button type="button" class="btn btn-sm" onClick={() => navigate(`/show/${String(it.tmdbId)}?type=tv`)}>
+                            查看详情
+                          </button>
+                        ) : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {mainTab === "duplicates" && (
+        <section class="card col">
+          <h2 class="h2">画质去重分析</h2>
+          {dupData && (
+            <div class="row" style={{ gap: "8px", flexWrap: "wrap" }}>
+              <span class="tag tag-cyan">重复组 {dupData.total}</span>
+              <span class="tag">冗余文件 {dupData.redundantFileCount} 项</span>
+              <span class="tag tag-warn">预计可释放 {formatBytes(dupData.reclaimableBytes)}</span>
+            </div>
+          )}
+          {!dupData || dupData.groups.length === 0 ? (
+            <div class="empty"><div class="empty-title">暂未发现可合并去重的重复视频组</div></div>
+          ) : (
+            <div class="col" style={{ gap: "8px" }}>
+              {dupData.groups.slice(0, 30).map((g, idx) => (
+                <div key={idx} class="switch-row">
+                  <div style={{ fontSize: "12.5px" }}>
+                    <strong>{String(g.title ?? g.identityKey ?? `重复组 #${idx + 1}`)}</strong>
+                    <div class="dim mono" style={{ fontSize: "11.5px" }}>{String(g.count ?? "")} 份版本</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {browseOpen && (
+        <div class="modal-backdrop" onClick={() => setBrowseOpen(false)}>
+          <div class="modal-box" onClick={(e) => e.stopPropagation()} style={{ padding: "16px" }}>
+            <div class="row" style={{ justifyContent: "space-between", marginBottom: "10px" }}>
+              <h3 class="h2">浏览 OpenList 目录</h3>
+              <button type="button" class="btn btn-sm" onClick={() => setBrowseOpen(false)}>关闭</button>
+            </div>
+            <div class="row" style={{ marginBottom: "10px" }}>
+              <code class="mono" style={{ flex: 1, padding: "4px 8px", borderRadius: "4px", background: "var(--bg-sunken)" }}>
+                {browsePath}
+              </code>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                onClick={() => {
+                  if (editingMap) setEditingMap({ ...editingMap, openlistPath: browsePath });
+                  setBrowseOpen(false);
+                }}
+              >
+                选择当前目录
+              </button>
+            </div>
+            <div style={{ maxHeight: "340px", overflowY: "auto", border: "2px solid var(--border)", borderRadius: "6px" }}>
+              {browseLoading ? (
+                <div style={{ padding: "20px", textAlign: "center" }} class="muted">正在读取 OpenList 目录...</div>
+              ) : browseEntries.length === 0 ? (
+                <div style={{ padding: "20px", textAlign: "center" }} class="muted">当前目录为空或无法连接 OpenList</div>
+              ) : (
+                browseEntries.map((ent, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    class="modal-item"
+                    onClick={() => {
+                      const next = browsePath.replace(/\/+$/, "") + "/" + ent.name;
+                      void openBrowseModal(next);
+                    }}
+                  >
+                    <span class="mono">{ent.isDir === false ? "📄 " : "📁 "}{ent.name}</span>
+                    <span class="dim" style={{ fontSize: "11.5px" }}>进入</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================
+// /system 原版三分栏：系统概览 / 运行日志 / 错误日志（带智能吸底滚动）
+// ============================================================
+function SystemPane() {
+  const [tab, setTab] = useState<"overview" | "runtime" | "errors">("overview");
+  const [info, setInfo] = useState<SystemInfo | null>(null);
+  const [errorUnread, setErrorUnread] = useState(0);
+
+  const loadInfo = useCallback(async () => {
+    const [infoRes, metaRes] = await Promise.all([
+      apiFetch<SystemInfo>("/api/system/info"),
+      apiFetch<{ unreadCount?: number }>("/api/system/logs/meta", { skipAuthRedirect: true }),
+    ]);
+    if (infoRes.ok && infoRes.data) setInfo(infoRes.data);
+    if (metaRes.ok && metaRes.data) setErrorUnread(metaRes.data.unreadCount || 0);
+  }, []);
+
+  useEffect(() => {
+    void loadInfo();
+  }, [loadInfo]);
+
+  return (
+    <div class="col" style={{ gap: "16px" }}>
+      <div class="panel-head" style={{ marginBottom: 0 }}>
+        <div class="tabs">
+          <button type="button" class={`tab ${tab === "overview" ? "active" : ""}`} onClick={() => setTab("overview")}>
+            系统概览
+          </button>
+          <button type="button" class={`tab ${tab === "runtime" ? "active" : ""}`} onClick={() => setTab("runtime")}>
+            运行日志
+          </button>
+          <button type="button" class={`tab ${tab === "errors" ? "active" : ""}`} onClick={() => setTab("errors")}>
+            错误日志 {errorUnread > 0 ? `(${errorUnread})` : ""}
+          </button>
+        </div>
+        <button type="button" class="btn btn-sm" onClick={() => void loadInfo()}>
+          <Icon name="refresh" size={14} /> 刷新状态
+        </button>
+      </div>
+
+      {tab === "overview" && (
+        <div class="col" style={{ gap: "16px" }}>
+          <div class="stat-grid">
+            <div class="stat-card">
+              <div class="stat-label">版本与提交</div>
+              <div class="stat-value mono" style={{ fontSize: "17px" }}>{info?.version || "—"}</div>
+              <div class="stat-sub mono">{info?.commit ? info.commit.slice(0, 12) : "本地构建"}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">运行环境</div>
+              <div class="stat-value mono" style={{ fontSize: "17px" }}>{info?.goVersion || "—"}</div>
+              <div class="stat-sub">运行时长 {formatUptime(info?.uptimeSec)}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">内存占用</div>
+              <div class="stat-value">{info ? `${info.rssMB.toFixed(1)} MB` : "—"}</div>
+              <div class="stat-sub">{info ? `堆分配 ${info.allocMB.toFixed(1)} MB` : "—"}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">并发协程</div>
+              <div class="stat-value">{info?.goroutines ?? "—"}</div>
+              <div class="stat-sub">今日操作 {info?.todayLog?.todayOperationCount ?? 0} · 错误 {info?.todayLog?.todayErrorCount ?? 0}</div>
+            </div>
+          </div>
+
+          {info?.jobs && info.jobs.length > 0 && (
+            <section class="card col" style={{ gap: "10px" }}>
+              <h2 class="h2">后台任务调度状态</h2>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>任务类型</th>
+                      <th>触发方式</th>
+                      <th>运行中</th>
+                      <th>成功 / 失败</th>
+                      <th>最近耗时</th>
+                      <th>最近错误</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {info.jobs.map((j) => (
+                      <tr key={j.kind}>
+                        <td class="mono">{j.kind}</td>
+                        <td>{j.mode}</td>
+                        <td>{j.running}</td>
+                        <td>{j.runCount} / <span style={{ color: j.failCount > 0 ? "var(--rose)" : undefined }}>{j.failCount}</span></td>
+                        <td class="mono">{j.lastDurationMs} ms</td>
+                        <td class="dim">{j.lastError || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {tab === "runtime" && <SmartLogStream scope="all" />}
+      {tab === "errors" && <SmartLogStream scope="errors" />}
     </div>
   );
 }

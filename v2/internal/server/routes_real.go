@@ -1127,21 +1127,25 @@ type strmSettingsDoc struct {
 
 func (s *Server) loadStrmSettingsDoc(acctID string) strmSettingsDoc {
 	ctx := context.Background()
+	resolvedRoot := strings.TrimSpace(s.deps.Config.StrmRootDir)
+	if kv, ok := s.deps.Store.KVGet("account_setting", acctID, "strm_local_root_dir"); ok {
+		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
+			resolvedRoot = custom
+		}
+	}
+	if resolvedRoot == strings.TrimSpace(s.deps.Config.StrmRootDir) || resolvedRoot == "" {
+		if kv, ok := s.deps.Store.KVGet("app_setting", "", "strm_local_root_dir"); ok {
+			if custom := parseSessionSecretJSON(kv.Val); custom != "" {
+				resolvedRoot = custom
+			}
+		}
+	}
 	doc := strmSettingsDoc{
-		StrmRootDir:          s.deps.Config.StrmRootDir,
+		StrmRootDir:          resolvedRoot,
 		URLEncodingMode:      strm.URLEncodingSegment,
 		DeleteBatchFuseCount: strm.DefaultDeleteBatchFuseCount,
 		AbortThresholdCount:  strm.DefaultAbortThresholdCount,
 		AbortThresholdRatio:  strm.DefaultAbortThresholdRatio,
-	}
-	if kv, ok := s.deps.Store.KVGet("account_setting", acctID, "strm_local_root_dir"); ok {
-		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
-			doc.StrmRootDir = custom
-		}
-	} else if kv, ok := s.deps.Store.KVGet("app_setting", "", "strm_local_root_dir"); ok {
-		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
-			doc.StrmRootDir = custom
-		}
 	}
 	if kv, ok := s.deps.Store.KVGet("strm_settings", acctID, "default"); ok && len(kv.Val) > 0 {
 		_ = json.Unmarshal(kv.Val, &doc)
@@ -1169,8 +1173,8 @@ func (s *Server) loadStrmSettingsDoc(acctID string) strmSettingsDoc {
 				doc.AbortThresholdRatio = legacy.CloudMissingAbortRatio
 			}
 		}
-		if doc.StrmRootDir == "" {
-			doc.StrmRootDir = s.deps.Config.StrmRootDir
+		if strings.TrimSpace(doc.StrmRootDir) == "" {
+			doc.StrmRootDir = resolvedRoot
 		}
 	}
 	return doc
@@ -1217,6 +1221,31 @@ func (s *Server) loadStrmMappings(acctID string) []strm.StrmMapping {
 		}
 		seen[m.ID] = true
 		list = append(list, m)
+	}
+	// 自动补全缺失的网盘显示标签
+	drvs := s.deps.Store.ListDrivesByAccount(acctID)
+	labelByID := make(map[string]string, len(drvs)*2)
+	for _, d := range drvs {
+		lbl := strings.TrimSpace(d.Label)
+		if lbl == "" {
+			lbl = d.Provider
+		}
+		if d.ID != "" {
+			labelByID[d.ID] = lbl
+		}
+		if d.Provider != "" {
+			labelByID[strings.ToLower(d.Provider)] = lbl
+		}
+	}
+	for i := range list {
+		if strings.TrimSpace(list[i].StorageLabel) == "" && strings.TrimSpace(list[i].ConnectedStorageID) != "" {
+			key := strings.TrimSpace(list[i].ConnectedStorageID)
+			if lbl, ok := labelByID[key]; ok {
+				list[i].StorageLabel = lbl
+			} else if lbl, ok := labelByID[strings.ToLower(key)]; ok {
+				list[i].StorageLabel = lbl
+			}
+		}
 	}
 	return list
 }
@@ -1367,6 +1396,7 @@ func (s *Server) handleStrmSettingsSave(w http.ResponseWriter, r *http.Request) 
 	if v := firstStrField(body, "strmRootDir"); v != "" {
 		cur.StrmRootDir = v
 		_ = s.persistKV(r.Context(), "account_setting", acctID, "strm_local_root_dir", v, nil)
+		_ = s.persistKV(r.Context(), "app_setting", "", "strm_local_root_dir", map[string]string{"value": v}, nil)
 	}
 	if v, ok := body["openlistBaseUrl"].(string); ok {
 		cur.OpenListBaseURL = strings.TrimSpace(v)

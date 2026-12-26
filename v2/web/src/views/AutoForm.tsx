@@ -9,6 +9,7 @@ import type {
   QRPollResponse,
   QRSessionResponse,
   SettingsValuesResponse,
+  StrmRootResponse,
   UpdateStatus,
 } from "../types";
 import { Icon } from "../components/Icons";
@@ -174,8 +175,21 @@ function updateStatusTag(status?: string, hasUpdate?: boolean): { text: string; 
   return { text: "状态待确认", cls: "tag-cyan" };
 }
 
+type SettingsTab = "drives" | "sources" | "prefs" | "patrol" | "bots" | "update" | "account";
+
+const ROOT_SOURCE_LABELS: Record<"setting" | "env" | "default", string> = {
+  setting: "自定义目录",
+  env: "环境变量",
+  default: "内置默认",
+};
+
 export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) {
-  const [section, setSection] = useState<"drives" | "plugins" | "update" | "account">("drives");
+  const [section, setSection] = useState<SettingsTab>(() => {
+    if (typeof window !== "undefined" && window.location.hash === "#strm-root") {
+      return "sources";
+    }
+    return "drives";
+  });
   const [serverValues, setServerValues] = useState<Record<string, unknown>>({});
   const [boundDrives, setBoundDrives] = useState<Record<string, BoundDriveInfo>>({});
   const [edits, setEdits] = useState<Record<string, Record<string, unknown>>>({});
@@ -183,6 +197,16 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
   const [testingKey, setTestingKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
   const [qrDrive, setQrDrive] = useState<DriveBrandMeta | null>(null);
+
+  // 本地 STRM 根目录状态（原版 #strm-root 卡片）
+  const [strmRootInfo, setStrmRootInfo] = useState<StrmRootResponse | null>(null);
+  const [strmRootInput, setStrmRootInput] = useState("");
+  const [strmRootBusy, setStrmRootBusy] = useState(false);
+
+  // 获取偏好
+  const [prefAutoAcquire, setPrefAutoAcquire] = useState(false);
+  const [prefQuality, setPrefQuality] = useState("4k_preferred");
+  const [prefChineseSub, setPrefChineseSub] = useState(true);
 
   // 更新检测状态
   const [updateInfo, setUpdateInfo] = useState<UpdateStatus | null>(null);
@@ -198,14 +222,83 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
   const loadSettingsValues = useCallback(async () => {
     const res = await apiFetch<SettingsValuesResponse>("/api/settings/values");
     if (res.ok && res.data) {
-      setServerValues(asObj(res.data.values) || {});
+      const vals = asObj(res.data.values) || {};
+      setServerValues(vals);
       setBoundDrives(normalizeBoundDrives(res.data.drives));
+      setPrefAutoAcquire(Boolean(vals.autoAcquire ?? false));
+      if (typeof vals.preferredQuality === "string" && vals.preferredQuality) {
+        setPrefQuality(vals.preferredQuality);
+      }
+      if (typeof vals.preferChineseSubs === "boolean") {
+        setPrefChineseSub(vals.preferChineseSubs);
+      }
+    }
+  }, []);
+
+  const loadStrmRoot = useCallback(async () => {
+    const res = await apiFetch<StrmRootResponse>("/api/settings/strm-root");
+    if (res.ok && res.data) {
+      setStrmRootInfo(res.data);
+      setStrmRootInput(res.data.configuredRoot || res.data.strmRootDir || "");
     }
   }, []);
 
   useEffect(() => {
     void loadSettingsValues();
-  }, [loadSettingsValues]);
+    void loadStrmRoot();
+  }, [loadSettingsValues, loadStrmRoot]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (window.location.hash === "#strm-root") {
+      setSection("sources");
+      window.setTimeout(() => {
+        document.getElementById("strm-root")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 120);
+    }
+  }, []);
+
+  const saveStrmRoot = async (nextDir: string) => {
+    setStrmRootBusy(true);
+    setFeedback(null);
+    const res = await apiFetch<StrmRootResponse>("/api/settings/strm-root", {
+      method: "PUT",
+      json: { strmRootDir: nextDir.trim() },
+    });
+    setStrmRootBusy(false);
+    if (!res.ok || !res.data) {
+      setFeedback({ kind: "err", text: res.error || "保存本地 STRM 根目录失败" });
+      return;
+    }
+    setStrmRootInfo(res.data);
+    setStrmRootInput(res.data.configuredRoot || res.data.strmRootDir || "");
+    setFeedback({
+      kind: "ok",
+      text: nextDir.trim()
+        ? `本地 STRM 根目录已保存为 ${res.data.strmRootDir}，全链路已立即生效`
+        : `已恢复默认 STRM 根目录（${res.data.strmRootDir}）`,
+    });
+  };
+
+  const savePreferences = async () => {
+    setSavingKey("prefs");
+    setFeedback(null);
+    const res = await apiFetch<{ ok?: boolean }>("/api/settings/values", {
+      method: "POST",
+      json: {
+        autoAcquire: prefAutoAcquire,
+        preferredQuality: prefQuality,
+        preferChineseSubs: prefChineseSub,
+      },
+    });
+    setSavingKey(null);
+    if (res.ok) {
+      setFeedback({ kind: "ok", text: "获取偏好已保存" });
+      await loadSettingsValues();
+    } else {
+      setFeedback({ kind: "err", text: res.error || "保存获取偏好失败" });
+    }
+  };
 
   const checkUpdate = useCallback(async (force = false) => {
     setCheckingUpdate(true);
@@ -401,14 +494,6 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
     navigate("/login", true);
   };
 
-  const groupedPlugins = new Map<string, PluginMeta[]>();
-  for (const p of plugins) {
-    const k = p.kind || "other";
-    const list = groupedPlugins.get(k) || [];
-    list.push(p);
-    groupedPlugins.set(k, list);
-  }
-
   const updateStatusCode = updateInfo?.status || updateInfo?.state;
   const hasUpdate = updateStatusCode === "available" || Boolean(updateInfo?.hasUpdate);
   const remoteVersion = updateInfo?.remoteVersion || updateInfo?.latestVersion || updateInfo?.remote?.version || "—";
@@ -416,26 +501,120 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
   const updateCheckedAt = updateInfo?.checkedAt || updateInfo?.remote?.checkedAt;
   const updateTag = updateStatusTag(updateStatusCode, hasUpdate);
 
+  const sourcePlugins = plugins.filter((p) => ["source", "community", "media_server", "solver"].includes(p.kind));
+  const patrolPlugins = plugins.filter((p) => ["checkin", "scraper", "notify"].includes(p.kind) || p.id === "media_server_audit");
+  const botPlugins = plugins.filter((p) => p.kind === "bot" || p.id === "messaging_bots");
+
+  const renderPluginCards = (list: PluginMeta[]) => {
+    const grouped = new Map<string, PluginMeta[]>();
+    for (const p of list) {
+      const k = p.kind || "other";
+      const arr = grouped.get(k) || [];
+      arr.push(p);
+      grouped.set(k, arr);
+    }
+    return (
+      <div class="col" style={{ gap: "16px" }}>
+        {[...grouped.entries()].map(([kind, items]) => (
+          <section class="col" key={kind}>
+            <h2 class="h2">{KIND_LABELS[kind] || kind}</h2>
+            <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
+              {items.map((p) => {
+                const scope = `plugin:${p.id}`;
+                const fields = p.configSchema || [];
+                const isConfigured = fields.some((f) => {
+                  const saved = lookupSavedRaw(scope, p.id, f.key);
+                  if (!saved.found || saved.value === null || saved.value === undefined) return false;
+                  if (typeof saved.value === "string") return saved.value.trim().length > 0;
+                  if (Array.isArray(saved.value)) return saved.value.length > 0;
+                  if (typeof saved.value === "object") return Object.keys(saved.value as object).length > 0;
+                  if (typeof saved.value === "boolean") return saved.value;
+                  return true;
+                });
+                return (
+                  <div class="card col" key={p.id}>
+                    <div class="row" style={{ justifyContent: "space-between" }}>
+                      <div>
+                        <div class="h3">{p.label}</div>
+                        {p.description && <div class="dim" style={{ fontSize: "12px" }}>{p.description}</div>}
+                      </div>
+                      <div class="row" style={{ gap: "6px" }}>
+                        {isConfigured && <span class="tag tag-ok">已配置</span>}
+                        <span class={`tag ${p.defaultOn ? "tag-cyan" : ""}`}>{p.defaultOn ? "默认启用" : "按需启用"}</span>
+                      </div>
+                    </div>
+                    {fields.length === 0 ? (
+                      <div class="muted" style={{ fontSize: "12.5px" }}>该插件暂无额外可配置字段。</div>
+                    ) : (
+                      fields.map((f) => {
+                        const st = getFieldState(scope, p.id, f);
+                        return (
+                          <SchemaField
+                            key={f.key}
+                            field={f}
+                            value={st.value}
+                            configuredSecret={st.configuredSecret}
+                            onChange={(v) => setFieldValue(scope, f.key, v)}
+                          />
+                        );
+                      })
+                    )}
+                    <div class="row" style={{ justifyContent: "flex-end" }}>
+                      {TESTABLE_PLUGINS.has(p.id) && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={testingKey === `test:${p.id}`}
+                          onClick={() => void testPlugin(p)}
+                        >
+                          {testingKey === `test:${p.id}` ? "测试中..." : "测试连通"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        disabled={savingKey === scope}
+                        onClick={() => void saveConfig(scope, p.id, `/api/settings/plugin/${p.id}`, p.label, fields)}
+                      >
+                        {savingKey === scope ? "保存中..." : "保存设置"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+      </div>
+    );
+  };
+
   return (
     <div class="col" style={{ gap: "18px" }}>
       <div class="panel-head" style={{ marginBottom: 0 }}>
         <div class="tabs">
           <button type="button" class={`tab ${section === "drives" ? "active" : ""}`} onClick={() => setSection("drives")}>
-            网盘连接（{activeDrives.length}）
+            网盘
           </button>
-          <button type="button" class={`tab ${section === "plugins" ? "active" : ""}`} onClick={() => setSection("plugins")}>
-            插件与服务（{plugins.length}）
+          <button type="button" class={`tab ${section === "sources" ? "active" : ""}`} onClick={() => setSection("sources")}>
+            资源与服务
+          </button>
+          <button type="button" class={`tab ${section === "prefs" ? "active" : ""}`} onClick={() => setSection("prefs")}>
+            获取偏好
+          </button>
+          <button type="button" class={`tab ${section === "patrol" ? "active" : ""}`} onClick={() => setSection("patrol")}>
+            巡检与通知
+          </button>
+          <button type="button" class={`tab ${section === "bots" ? "active" : ""}`} onClick={() => setSection("bots")}>
+            消息机器人
           </button>
           <button type="button" class={`tab ${section === "update" ? "active" : ""}`} onClick={() => setSection("update")}>
-            版本与更新
+            更新
           </button>
           <button type="button" class={`tab ${section === "account" ? "active" : ""}`} onClick={() => setSection("account")}>
-            账号与安全
+            账号
           </button>
         </div>
-        <span class="dim" style={{ fontSize: "12px" }}>
-          表单项由 <span class="mono">/api/meta/registry</span> 动态驱动生成
-        </span>
       </div>
 
       {feedback && (
@@ -465,13 +644,20 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
             return (
               <section class="card col" key={drv.provider}>
                 <div class="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
-                  <div>
-                    <div class="row" style={{ gap: "8px" }}>
-                      <div class="h2">{drv.label}</div>
-                      <span class={`tag ${statusBadge.cls}`}>{statusBadge.text}</span>
-                    </div>
-                    <div class="dim mono" style={{ fontSize: "11.5px", marginTop: "2px" }}>
-                      {drv.provider} · 写范围 {drv.writeScope}
+                  <div class="row" style={{ gap: "10px", alignItems: "center" }}>
+                    <img
+                      class="drive-brand-icon"
+                      src={`/brands/${encodeURIComponent(drv.provider)}.svg`}
+                      alt={drv.label}
+                    />
+                    <div>
+                      <div class="row" style={{ gap: "8px" }}>
+                        <div class="h2">{drv.label}</div>
+                        <span class={`tag ${statusBadge.cls}`}>{statusBadge.text}</span>
+                      </div>
+                      <div class="dim mono" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+                        {drv.provider} · 写范围 {drv.writeScope}
+                      </div>
                     </div>
                   </div>
                   <div class="row" style={{ gap: "6px" }}>
@@ -540,87 +726,135 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
         </div>
       )}
 
-      {section === "plugins" && (
-        plugins.length === 0 ? (
-          <div class="empty">
-            <div class="empty-title">当前未加载扩展插件</div>
-            <div class="empty-desc">
-              请检查后端服务状态或点击刷新后重试，已注册的插件将按注册表自动生成配置项。
-            </div>
-          </div>
-        ) : (
-          <div class="col" style={{ gap: "16px" }}>
-            {[...groupedPlugins.entries()].map(([kind, list]) => (
-              <section class="col" key={kind}>
-                <h2 class="h2">{KIND_LABELS[kind] || kind}</h2>
-                <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
-                  {list.map((p) => {
-                    const scope = `plugin:${p.id}`;
-                    const fields = p.configSchema || [];
-                    const isConfigured = fields.some((f) => {
-                      const saved = lookupSavedRaw(scope, p.id, f.key);
-                      if (!saved.found || saved.value === null || saved.value === undefined) return false;
-                      if (typeof saved.value === "string") return saved.value.trim().length > 0;
-                      if (Array.isArray(saved.value)) return saved.value.length > 0;
-                      if (typeof saved.value === "object") return Object.keys(saved.value as object).length > 0;
-                      if (typeof saved.value === "boolean") return saved.value;
-                      return true;
-                    });
-                    return (
-                      <div class="card col" key={p.id}>
-                        <div class="row" style={{ justifyContent: "space-between" }}>
-                          <div>
-                            <div class="h3">{p.label}</div>
-                            {p.description && <div class="dim" style={{ fontSize: "12px" }}>{p.description}</div>}
-                          </div>
-                          <div class="row" style={{ gap: "6px" }}>
-                            {isConfigured && <span class="tag tag-ok">已配置</span>}
-                            <span class={`tag ${p.defaultOn ? "tag-cyan" : ""}`}>{p.defaultOn ? "默认启用" : "按需启用"}</span>
-                          </div>
-                        </div>
-                        {fields.length === 0 ? (
-                          <div class="muted" style={{ fontSize: "12.5px" }}>该插件暂无额外可配置字段。</div>
-                        ) : (
-                          fields.map((f) => {
-                            const st = getFieldState(scope, p.id, f);
-                            return (
-                              <SchemaField
-                                key={f.key}
-                                field={f}
-                                value={st.value}
-                                configuredSecret={st.configuredSecret}
-                                onChange={(v) => setFieldValue(scope, f.key, v)}
-                              />
-                            );
-                          })
-                        )}
-                        <div class="row" style={{ justifyContent: "flex-end" }}>
-                          {TESTABLE_PLUGINS.has(p.id) && (
-                            <button
-                              type="button"
-                              class="btn btn-sm"
-                              disabled={testingKey === `test:${p.id}`}
-                              onClick={() => void testPlugin(p)}
-                            >
-                              {testingKey === `test:${p.id}` ? "测试中..." : "测试连通"}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            class="btn btn-primary btn-sm"
-                            disabled={savingKey === scope}
-                            onClick={() => void saveConfig(scope, p.id, `/api/settings/plugin/${p.id}`, p.label, fields)}
-                          >
-                            {savingKey === scope ? "保存中..." : "保存设置"}
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
+      {section === "sources" && (
+        <div class="col" style={{ gap: "18px" }}>
+          <section class="card col" id="strm-root">
+            <div class="row" style={{ justifyContent: "space-between" }}>
+              <div>
+                <h2 class="h2">本地 STRM 根目录</h2>
+                <div class="dim" style={{ fontSize: "12px", marginTop: "2px" }}>
+                  对应容器内挂载目录（例如 <span class="mono">/media</span>），所有 STRM 生成、巡检与 Emby 映射都基于此目录。
                 </div>
-              </section>
-            ))}
+              </div>
+              {strmRootInfo && (
+                <span class={`tag ${strmRootInfo.sentinelHealthy ? "tag-ok" : "tag-warn"}`}>
+                  {strmRootInfo.sentinelHealthy ? "目录可访问" : "待检查挂载"}
+                </span>
+              )}
+            </div>
+            <div class="switch-row" style={{ flexWrap: "wrap" }}>
+              <div style={{ fontSize: "13px" }}>
+                当前生效目录：
+                <code class="mono" style={{ fontWeight: 700, padding: "1px 6px", borderRadius: "4px", background: "var(--bg-sunken)" }}>
+                  {strmRootInfo?.strmRootDir || "读取中..."}
+                </code>
+                {strmRootInfo?.strmRootSource && (
+                  <span class="dim" style={{ fontSize: "12px", marginLeft: "8px" }}>
+                    （来源：{ROOT_SOURCE_LABELS[strmRootInfo.strmRootSource]}）
+                  </span>
+                )}
+                {strmRootInfo?.sentinelMessage && (
+                  <div class="dim" style={{ fontSize: "12px", marginTop: "4px" }}>{strmRootInfo.sentinelMessage}</div>
+                )}
+              </div>
+            </div>
+            <div class="row" style={{ gap: "10px", alignItems: "flex-end" }}>
+              <div class="field" style={{ flex: 1, minWidth: "240px" }}>
+                <label class="field-label">自定义本地 STRM 根目录（容器内绝对路径）</label>
+                <input
+                  class="input mono"
+                  placeholder="/media"
+                  value={strmRootInput}
+                  onInput={(e) => setStrmRootInput((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <button
+                type="button"
+                class="btn"
+                disabled={strmRootBusy}
+                onClick={() => void saveStrmRoot("")}
+              >
+                恢复默认
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={strmRootBusy || !strmRootInput.trim()}
+                onClick={() => void saveStrmRoot(strmRootInput)}
+              >
+                {strmRootBusy ? "保存中..." : "保存根目录"}
+              </button>
+            </div>
+          </section>
+
+          {sourcePlugins.length === 0 ? (
+            <div class="empty">
+              <div class="empty-title">当前未加载资源与服务插件</div>
+            </div>
+          ) : (
+            renderPluginCards(sourcePlugins)
+          )}
+        </div>
+      )}
+
+      {section === "prefs" && (
+        <section class="card col" style={{ maxWidth: "720px" }}>
+          <h2 class="h2">获取与追更偏好</h2>
+          <div class="switch-row">
+            <div>
+              <div class="field-label">默认开启自动追更（autoAcquire）</div>
+              <div class="field-desc">为保护网盘空间与避免误转存，默认保持关闭；开启前建议先核对过滤规则。</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={prefAutoAcquire}
+              class={`switch ${prefAutoAcquire ? "on" : ""}`}
+              onClick={() => setPrefAutoAcquire((v) => !v)}
+            />
           </div>
+          <div class="switch-row">
+            <div>
+              <div class="field-label">优先中文字幕与特效字幕</div>
+              <div class="field-desc">在候选资源打分时优先保留含简中 / ASS / SSA 特效字幕版本。</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={prefChineseSub}
+              class={`switch ${prefChineseSub ? "on" : ""}`}
+              onClick={() => setPrefChineseSub((v) => !v)}
+            />
+          </div>
+          <div class="field">
+            <label class="field-label">默认清晰度倾向</label>
+            <select class="select" value={prefQuality} onChange={(e) => setPrefQuality((e.target as HTMLSelectElement).value)}>
+              <option value="4k_preferred">4K 优先（HDR/DV 兼顾）</option>
+              <option value="1080p_preferred">1080P 稳定优先</option>
+              <option value="smallest">小体积省空间优先</option>
+            </select>
+          </div>
+          <div class="row" style={{ justifyContent: "flex-end" }}>
+            <button type="button" class="btn btn-primary" disabled={savingKey === "prefs"} onClick={() => void savePreferences()}>
+              {savingKey === "prefs" ? "保存中..." : "保存偏好"}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {section === "patrol" && (
+        patrolPlugins.length === 0 ? (
+          <div class="empty"><div class="empty-title">暂无巡检与通知插件</div></div>
+        ) : (
+          renderPluginCards(patrolPlugins)
+        )
+      )}
+
+      {section === "bots" && (
+        botPlugins.length === 0 ? (
+          <div class="empty"><div class="empty-title">暂无机器人与 AI 插件</div></div>
+        ) : (
+          renderPluginCards(botPlugins)
         )
       )}
 

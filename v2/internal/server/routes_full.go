@@ -742,16 +742,84 @@ func (s *Server) handleSettingsPluginSave(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pluginId": pluginID})
 }
 
-func (s *Server) handleStrmRootGet(w http.ResponseWriter, r *http.Request) {
-	acctID := s.effectiveAccountID(r)
-	root := s.deps.Config.StrmRootDir
+func (s *Server) resolveStrmRootState(acctID string) map[string]any {
+	configured := ""
+	source := ""
 	if kv, ok := s.deps.Store.KVGet("account_setting", acctID, "strm_local_root_dir"); ok {
-		var custom string
-		if json.Unmarshal(kv.Val, &custom) == nil && custom != "" {
-			root = custom
+		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
+			configured = custom
+			source = "setting"
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"strmRootDir": root})
+	if configured == "" {
+		if kv, ok := s.deps.Store.KVGet("app_setting", "", "strm_local_root_dir"); ok {
+			if custom := parseSessionSecretJSON(kv.Val); custom != "" {
+				configured = custom
+				source = "setting"
+			}
+		}
+	}
+	effective := configured
+	if effective == "" {
+		effective = strings.TrimSpace(s.deps.Config.StrmRootDir)
+		if strings.TrimSpace(os.Getenv("MEDIA_TRACK_STRM_ROOT")) != "" || strings.TrimSpace(os.Getenv("STRM_ROOT_DIR")) != "" {
+			source = "env"
+		} else {
+			source = "default"
+		}
+	}
+	sentinelHealthy := false
+	sentinelMessage := "尚未配置本地 STRM 根目录。"
+	if effective != "" {
+		if st, err := os.Stat(effective); err == nil && st.IsDir() {
+			sentinelHealthy = true
+			sentinelMessage = "目录已存在并可正常访问，STRM 写入与巡检就绪。"
+		} else if err != nil && os.IsNotExist(err) {
+			sentinelMessage = "当前容器内尚未看到该目录，请确认 docker-compose 挂载路径或点击保存后自动创建。"
+		} else if err != nil {
+			sentinelMessage = "检查目录状态失败：" + err.Error()
+		} else {
+			sentinelMessage = "该路径存在但不是文件夹，请更换为有效的目录路径。"
+		}
+	}
+	return map[string]any{
+		"ok":                 true,
+		"strmRootDir":        effective,
+		"strmRoot":           effective,
+		"configuredRoot":     configured,
+		"strmRootSource":     source,
+		"envDefaultStrmRoot": s.deps.Config.StrmRootDir,
+		"sentinelHealthy":    sentinelHealthy,
+		"sentinelMessage":    sentinelMessage,
+		"canEdit":            true,
+	}
+}
+
+func isSafeAbsoluteStrmRoot(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if strings.ContainsRune(raw, 0) {
+		return false
+	}
+	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return false
+		}
+	}
+	if strings.HasPrefix(raw, "/") {
+		return true
+	}
+	// 兼容 Windows 盘符绝对路径（如 D:\media）
+	if len(raw) >= 3 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/') {
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleStrmRootGet(w http.ResponseWriter, r *http.Request) {
+	acctID := s.effectiveAccountID(r)
+	writeJSON(w, http.StatusOK, s.resolveStrmRootState(acctID))
 }
 
 func (s *Server) handleStrmRootSave(w http.ResponseWriter, r *http.Request) {
@@ -764,11 +832,25 @@ func (s *Server) handleStrmRootSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	root := strings.TrimSpace(body.StrmRootDir)
+	if !isSafeAbsoluteStrmRoot(root) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "STRM 根目录必须是安全的绝对路径（例如 /media），且不能包含 .."})
+		return
+	}
 	if err := s.persistKV(r.Context(), "account_setting", acctID, "strm_local_root_dir", root, nil); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存 STRM 根目录失败: " + err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "strmRootDir": root})
+	_ = s.persistKV(r.Context(), "app_setting", "", "strm_local_root_dir", map[string]string{"value": root}, nil)
+	if kv, ok := s.deps.Store.KVGet("strm_settings", acctID, "default"); ok && len(kv.Val) > 0 {
+		doc := s.loadStrmSettingsDoc(acctID)
+		if root != "" {
+			doc.StrmRootDir = root
+		} else {
+			doc.StrmRootDir = s.deps.Config.StrmRootDir
+		}
+		_ = s.persistKV(r.Context(), "strm_settings", acctID, "default", doc, nil)
+	}
+	writeJSON(w, http.StatusOK, s.resolveStrmRootState(acctID))
 }
 
 func (s *Server) handleSettingsAttention(w http.ResponseWriter, r *http.Request) {

@@ -435,3 +435,40 @@ export interface CheckinCalendarView {
     streakDaysByChannel?: Record<string, number>;
   };
 }
+
+export interface StrmRootResponse {
+  ok: boolean;
+  strmRootDir: string;
+  strmRoot?: string;
+  configuredRoot?: string;
+  strmRootSource?: "setting" | "env" | "default";
+  envDefaultStrmRoot?: string;
+  sentinelHealthy?: boolean;
+  sentinelMessage?: string;
+  canEdit?: boolean;
+  error?: string;
+}
+
+export interface StrmMappingItem {
+  id: string;
+  connectedStorageId?: string;
+  storageLabel?: string;
+  mediaKind?: string;
+  remoteRootId?: string;
+  remoteRootPath?: string;
+  openlistPath: string;
+  localSubpath: string;
+  embyPathPrefix?: string;
+  copySubtitles?: boolean;
+  uploadScrapedToCloud?: boolean;
+  enabled: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SystemLogMeta {
+  unreadCount: number;
+  latestAt?: string | null;
+  latestSummary?: string | null;
+  totalRecentErrors?: number;
+}

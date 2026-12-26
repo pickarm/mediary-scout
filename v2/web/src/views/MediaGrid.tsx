@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { apiFetch, extractSearchItems, mediaTypeLabel, posterUrl, useSSE, workStatusLabel } from "../api";
 import { navigate } from "../router";
-import type { SearchResultItem, WallResult, WorkItem } from "../types";
+import type { BoundDriveInfo, SearchResultItem, SettingsValuesResponse, WallResult, WorkItem } from "../types";
 
 interface MediaGridProps {
   mode: "home" | "workspace" | "demo";
@@ -32,6 +32,8 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
   const [trendingHint, setTrendingHint] = useState<string | null>(null);
 
   // 媒体库海报墙状态
+  const [selectedDrive, setSelectedDrive] = useState(storageId || "");
+  const [boundDrives, setBoundDrives] = useState<BoundDriveInfo[]>([]);
   const [mediaType, setMediaType] = useState("");
   const [status, setStatus] = useState("");
   const [sortBy, setSortBy] = useState("updated_at");
@@ -40,6 +42,20 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
   const [wall, setWall] = useState<WallResult | null>(null);
   const [wallLoading, setWallLoading] = useState(false);
   const [wallErr, setWallErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedDrive(storageId || "");
+  }, [storageId]);
+
+  useEffect(() => {
+    if (tab !== "library") return;
+    void (async () => {
+      const res = await apiFetch<SettingsValuesResponse>("/api/settings/values");
+      if (!res.ok || !res.data?.drives) return;
+      const list = Array.isArray(res.data.drives) ? res.data.drives : Object.values(res.data.drives);
+      setBoundDrives(list.filter((d) => d && (d.bound || d.hasCredential || d.status === "active" || d.uid)));
+    })();
+  }, [tab]);
 
   const loadTrending = useCallback(async () => {
     setTrendingLoading(true);
@@ -65,7 +81,7 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
     setWallLoading(true);
     setWallErr(null);
     const params = new URLSearchParams();
-    if (storageId) params.set("storageId", storageId);
+    if (selectedDrive) params.set("storageId", selectedDrive);
     if (mediaType) params.set("type", mediaType);
     if (status) params.set("state", status);
     if (libFilter.trim()) params.set("search", libFilter.trim());
@@ -81,7 +97,7 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
       return;
     }
     setWall(res.data || { items: [], total: 0, page: 1, pageSize: 48 });
-  }, [storageId, mediaType, status, libFilter, sortBy, page]);
+  }, [selectedDrive, mediaType, status, libFilter, sortBy, page]);
 
   useEffect(() => {
     if (tab === "library") {
@@ -221,7 +237,7 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
                     ))}
                   </div>
                 </div>
-                <button type="button" class="btn btn-ghost btn-sm" onClick={() => setTab("library")}>
+                <button type="button" class="btn btn-ghost btn-sm" onClick={() => navigate("/?tab=library")}>
                   前往媒体库 →
                 </button>
               </div>
@@ -265,6 +281,37 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
         </>
       ) : (
         <section class="col">
+          {boundDrives.length > 0 && (
+            <div class="drive-pills">
+              <button
+                type="button"
+                class={`drive-pill ${selectedDrive === "" ? "active" : ""}`}
+                onClick={() => {
+                  setSelectedDrive("");
+                  setPage(1);
+                }}
+              >
+                全部网盘
+              </button>
+              {boundDrives.map((d) => {
+                const id = d.id || d.provider;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    class={`drive-pill ${selectedDrive === id ? "active" : ""}`}
+                    onClick={() => {
+                      setSelectedDrive(id);
+                      setPage(1);
+                    }}
+                  >
+                    <img src={`/brands/${encodeURIComponent(d.provider)}.svg`} alt={d.provider} />
+                    <span>{d.label || d.provider}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <div class="card" style={{ padding: "12px 14px" }}>
             <div class="row">
               <input

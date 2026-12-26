@@ -2,8 +2,8 @@ import { Component, type ComponentChildren } from "preact";
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { apiFetch, reportClientLog, startGlobalSSE, useSSE } from "./api";
 import { navigate, useRoute } from "./router";
-import type { NotificationMeta, RegistrySnapshot } from "./types";
-import { AppShell, FALLBACK_NAV } from "./components/AppShell";
+import type { NotificationMeta, RegistrySnapshot, SystemLogMeta } from "./types";
+import { AppShell, FALLBACK_NAV, FarmBackdrop } from "./components/AppShell";
 import { CommandPalette } from "./components/CommandPalette";
 import { LoginView } from "./views/LoginView";
 import { MediaGrid } from "./views/MediaGrid";
@@ -78,6 +78,7 @@ export function App() {
     nav: [],
   });
   const [unreadCount, setUnreadCount] = useState(0);
+  const [errorUnreadCount, setErrorUnreadCount] = useState(0);
   const [cmdOpen, setCmdOpen] = useState(false);
 
   const loadRegistry = useCallback(async () => {
@@ -86,8 +87,12 @@ export function App() {
   }, []);
 
   const loadNotificationsMeta = useCallback(async () => {
-    const res = await apiFetch<NotificationMeta>("/api/notifications/meta");
-    if (res.ok && res.data) setUnreadCount(res.data.unreadCount || 0);
+    const [nRes, eRes] = await Promise.all([
+      apiFetch<NotificationMeta>("/api/notifications/meta"),
+      apiFetch<SystemLogMeta>("/api/system/logs/meta", { skipAuthRedirect: true }),
+    ]);
+    if (nRes.ok && nRes.data) setUnreadCount(nRes.data.unreadCount || 0);
+    if (eRes.ok && eRes.data) setErrorUnreadCount(eRes.data.unreadCount || 0);
   }, []);
 
   useEffect(() => {
@@ -124,6 +129,7 @@ export function App() {
   if (route.name === "login") {
     return (
       <ErrorBoundary>
+        <FarmBackdrop />
         <LoginView
           onAuthed={() => {
             void loadRegistry();
@@ -187,6 +193,7 @@ export function App() {
         route={route}
         navItems={navItems}
         unreadCount={unreadCount}
+        errorUnreadCount={errorUnreadCount}
         title={topTitle}
         onOpenCommand={() => setCmdOpen(true)}
       >
