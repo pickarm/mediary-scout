@@ -42,7 +42,10 @@ jobs:
         working-directory: v2/web
         run: npm ci && npx tsc --noEmit && npm run build
       - name: 检查 Cloudflare Worker 类型
-        run: npx -y -p typescript -p @types/node tsc -p workers/tmdb-proxy/tsconfig.json --noEmit
+        run: |
+          mkdir -p /tmp/worker-tsc
+          npm --prefix /tmp/worker-tsc install --no-save typescript @types/node
+          /tmp/worker-tsc/node_modules/.bin/tsc -p workers/tmdb-proxy/tsconfig.json --typeRoots /tmp/worker-tsc/node_modules/@types --noEmit
       - name: Go 静态检查与竞态全测（含 PG 59 表一键迁移）
         working-directory: v2
         env:
