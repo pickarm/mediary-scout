@@ -1,21 +1,12 @@
-# 架构速览
+# 巡影 v2 系统架构与活插件设计
 
-网页端只负责入队；常驻的 worker 驱动一个沙盒里的 agent。agent 只有少量、会被记录的权限，所有真正改动网盘的动作都由确定的流程执行，做完再读回网盘上的真实状态来验证。
+## 一、核心设计理念
+1. **全内存热状态 + 极简 9 表 PostgreSQL（`xunying_v2` Schema）**：账号、网盘、作品、文件/STRM/刮削、异步任务、事件、消息、通用 CAS KV 常驻内存，`xiaoya_index` 数十万级全文检索保留在 PG `pg_trgm` 按需查。
+2. **5 招纳秒/微秒级优化**：RCU 预编码预压 Gzip 零拷贝快照、字符位图倒排模糊索引、单遍零分配词法扫描器、64 分片 O(1) 内容指纹短路、无锁内存通道事件调度。
+3. **活架构 6 大注册表**：`DriveRegistry`、`PluginRegistry`、`ActionRegistry`、`JobRegistry`、统一 `extra jsonb` 扩展槽与前端元数据驱动的 5 大万能视图引擎（`MediaGrid`、`ShowDetail`、`AutoForm`、`LiveConsole`、`ChatDrawer`）。
+4. **单容器零 Node 依赖**：`Dockerfile` 采用多阶段构建（`node:22-alpine` 构建 33 kB gzip 前端 → `golang:1.25-alpine` 静态编译 Go → `alpine:3.21` 极简运行镜像 + `/usr/local/bin/node` 软链垫片）。
 
-```mermaid
-flowchart LR
-    UI["网页<br/>(Next.js)"] -->|入队| Q["Postgres / SQLite<br/>队列 + 任务状态"]
-    Q --> W["进程内 worker"]
-    W --> AG["沙盒 agent"]
-    AG -->|搜索| SRC["PanSou / Prowlarr"]
-    AG -->|转存| DR["夸克 / 115 / 光鸭 / 123 / 天翼"]
-    AG -->|读回| DR
-    AG -->|验证并标记| Q
-    Q -->|实时| UI
-    CRON["定时巡检"] -->|只补缺集| Q
-```
-
-- 状态存在 **Postgres**（Docker）或 **SQLite**（桌面版），worker 重启后任务能接着跑：agent 按网盘和数据库里的真实状态重来，不靠缓存的对话记录。
-- 影视信息来自 **TMDB**（内置代理兜底，开箱即用）；资源搜索用 **PanSou**，可选再接 **Prowlarr**（磁力 / 种子索引器）。
-
-更细的模块拆解见 [架构深度分析](architecture-deep-dive.md)（2026-06 的快照，部分细节已变）。
+## 二、后续新增功能指南
+- **新增网盘**：在 `v2/internal/drives/` 新建驱动文件实现 `Driver` 接口并在 `bootstrap.go` 注册一行，扫码路由、工作区与设置表单自动生效。
+- **新增社区源/插件**：在 `v2/internal/providers/community/` 实现接口并在 `v2/internal/server/register_plugins.go` 注册声明式 `ConfigFieldSchema`，前端 `/settings` 自动长出配置表单与脱敏保存。
+- **新增 AI 工具/自动化动作**：通过 `registry.Hub.RegisterAction` 声明一次，同时暴露给 HTTP、`/api/agent/*`、AI 助手与机器人。
