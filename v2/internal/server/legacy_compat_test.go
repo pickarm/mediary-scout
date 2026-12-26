@@ -197,3 +197,45 @@ func TestDecryptDriveCredentialLegacyJSON(t *testing.T) {
 		t.Fatalf("光鸭老 JSON 凭据应原样保留: err=%v cred=%q", err, gCred)
 	}
 }
+
+func TestBareHostOriginWhitelistAndSingleUserLogin(t *testing.T) {
+	store := engine.NewMemStore(engine.MemStoreOptions{})
+	hash, err := auth.HashPassword("my-secret-pass-99")
+	if err != nil {
+		t.Fatalf("生成密码哈希失败: %v", err)
+	}
+	store.UpsertAccount(&engine.Account{
+		ID:           "acct_default",
+		Username:     "default",
+		PasswordHash: hash,
+		IsOwner:      true,
+	})
+	srv := New(Deps{
+		Config: &config.Config{
+			MultiUser:      false,
+			AllowedOrigins: []string{"media.95278848.xyz"},
+			SessionSecret:  "test-session-secret",
+		},
+		Store: store,
+	})
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"","password":"my-secret-pass-99"}`))
+	reqOK.Header.Set("Origin", "https://media.95278848.xyz")
+	recOK := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("单用户免填用户名 + 裸域名白名单应成功登录，实际 status=%d body=%s", recOK.Code, recOK.Body.String())
+	}
+
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"","password":"my-secret-pass-99"}`))
+	reqBad.Header.Set("Origin", "https://evil.example.com")
+	recBad := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusForbidden {
+		t.Fatalf("非法跨站 Origin 应被 403 拦截，实际 status=%d", recBad.Code)
+	}
+
+	if auth.IsCookieSecure(nil, "false") || !auth.IsCookieSecure(nil, "true") {
+		t.Fatalf("IsCookieSecure 兼容 false/true 失败")
+	}
+}

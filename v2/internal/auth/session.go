@@ -504,12 +504,12 @@ func BuildThrottleKeyWithTrust(r *http.Request, identity string, trustProxy bool
 }
 
 // IsCookieSecure 根据配置模式与请求协议判定会话 Cookie 是否携带 Secure 标记。
-// mode: "1" 强制开启 | "0" 强制关闭 | "" 按 X-Forwarded-Proto 与 r.TLS 自适应。
+// mode: "1"/"true" 强制开启 | "0"/"false" 强制关闭 | "" 按 X-Forwarded-Proto 与 r.TLS 自适应。
 func IsCookieSecure(r *http.Request, mode string) bool {
-	switch strings.TrimSpace(mode) {
-	case "0":
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "0", "false":
 		return false
-	case "1":
+	case "1", "true":
 		return true
 	}
 	if r == nil {

@@ -135,12 +135,13 @@ func Detect(ctx context.Context, pool *pgxpool.Pool, envSummary map[string]any) 
 }
 
 // VerifyLegacyOwner 严格只读 public.accounts 核验站主用户名与 scrypt 密码（拒绝普通用户与空密码）。
+// 单用户模式下 username 可留空，自动按 is_owner=true 的站主逐一核验 scrypt 密码。
 func VerifyLegacyOwner(ctx context.Context, pool *pgxpool.Pool, username, password string) (bool, string, error) {
 	if pool == nil {
 		return false, "", errors.New("数据库连接池未初始化，无法校验站主密码")
 	}
 	trimmedUser := strings.TrimSpace(username)
-	if trimmedUser == "" || password == "" {
+	if password == "" {
 		return false, "", nil
 	}
 
@@ -149,6 +150,35 @@ func VerifyLegacyOwner(ctx context.Context, pool *pgxpool.Pool, username, passwo
 		return false, "", fmt.Errorf("检查老库 accounts 表是否存在失败: %w", err)
 	}
 	if !publicTables["accounts"] {
+		return false, "", nil
+	}
+
+	if trimmedUser == "" {
+		rows, err := pool.Query(ctx, `
+			SELECT id, password_hash
+			FROM public.accounts
+			WHERE is_owner = true
+			ORDER BY created_at ASC, id ASC
+		`)
+		if err != nil {
+			return false, "", fmt.Errorf("查询老库站主账号失败: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var accountID, passwordHash string
+			if err := rows.Scan(&accountID, &passwordHash); err != nil {
+				return false, "", fmt.Errorf("读取老库站主密码字段失败: %w", err)
+			}
+			if strings.TrimSpace(passwordHash) == "" {
+				continue
+			}
+			if VerifyScryptPassword(password, passwordHash) {
+				return true, accountID, nil
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return false, "", fmt.Errorf("遍历老库站主账号失败: %w", err)
+		}
 		return false, "", nil
 	}
 

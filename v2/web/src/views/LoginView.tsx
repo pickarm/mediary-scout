@@ -44,6 +44,7 @@ export function LoginView({ onAuthed }: LoginViewProps) {
 
   const showLegacyCard = Boolean(migStatus?.detected && !migStatus.alreadyMigrated && !migSkipped);
   const canRegister = Boolean(bootstrap?.allowRegistration && !bootstrap?.needsBootstrap);
+  const isSingleUser = Boolean(bootstrap && !bootstrap.multiUser);
 
   const handlePreview = async () => {
     setError(null);
@@ -71,13 +72,11 @@ export function LoginView({ onAuthed }: LoginViewProps) {
       return;
     }
     setBusy(true);
-    const res = await apiFetch<MigrateResult>("/api/migrate/v1/execute", {
+    const res = await apiFetch<MigrateResult & { authed?: boolean }>("/api/migrate/v1/execute", {
       method: "POST",
       json: {
-        username: migUser.trim(),
-        password: migPass,
         newPassword: migNewPass,
-        confirmWithoutPassword: !migStatus?.hasOwnerPassword,
+        confirmWithoutPassword: true,
       },
       skipAuthRedirect: true,
     });
@@ -87,7 +86,13 @@ export function LoginView({ onAuthed }: LoginViewProps) {
       return;
     }
     setMigResult(res.data);
-    setNotice(`迁移成功！共导入 ${res.data.importedTables} 张数据表，耗时 ${res.data.durationMs} ms`);
+    if (res.data.authed) {
+      startGlobalSSE();
+      onAuthed();
+      navigate("/", true);
+      return;
+    }
+    setNotice(`迁移成功！共导入 ${res.data.importedTables} 张表（${res.data.durationMs} ms），输入原密码即可直接进入。`);
     await loadInit();
   };
 
@@ -113,9 +118,9 @@ export function LoginView({ onAuthed }: LoginViewProps) {
     setNotice(null);
     const isBoot = Boolean(bootstrap?.needsBootstrap);
     const isReg = !isBoot && canRegister && authMode === "register";
-    const user = username.trim();
-    if (!user || !password) {
-      setError("请输入用户名与密码");
+    const user = username.trim() || (isSingleUser ? "default" : "");
+    if (!password || (!isSingleUser && !user)) {
+      setError(isSingleUser ? "请输入密码" : "请输入用户名与密码");
       return;
     }
     if ((isBoot || isReg) && user.length < 2) {
@@ -196,39 +201,13 @@ export function LoginView({ onAuthed }: LoginViewProps) {
                       class="btn btn-primary"
                       onClick={() => {
                         setMigSkipped(true);
-                        if (migUser) setUsername(migUser);
-                        if (migNewPass || migPass) setPassword(migNewPass || migPass);
                       }}
                     >
-                      前往登录进入主页
+                      输入原密码进入主页
                     </button>
                   </div>
                 ) : (
                   <div class="col">
-                    {migStatus?.hasOwnerPassword && (
-                      <div class="form-grid" style={{ gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
-                        <div class="field">
-                          <label class="field-label">老站主账号</label>
-                          <input
-                            class="input"
-                            placeholder="v1 站主用户名"
-                            value={migUser}
-                            onInput={(e) => setMigUser((e.target as HTMLInputElement).value)}
-                          />
-                        </div>
-                        <div class="field">
-                          <label class="field-label">老站主密码</label>
-                          <input
-                            class="input"
-                            type="password"
-                            placeholder="用于核验身份"
-                            value={migPass}
-                            onInput={(e) => setMigPass((e.target as HTMLInputElement).value)}
-                          />
-                        </div>
-                      </div>
-                    )}
-
                     {preview && (
                       <div>
                         <div class="row" style={{ justifyContent: "space-between", fontSize: "12px" }}>
@@ -243,40 +222,28 @@ export function LoginView({ onAuthed }: LoginViewProps) {
                             </div>
                           ))}
                         </div>
-                        {!migStatus?.hasOwnerPassword && (
-                          <div class="field mt-2">
-                            <label class="field-label">可选：迁移后设置新站主密码（留空则沿用原状态，填写则至少 8 位）</label>
-                            <input
-                              class="input"
-                              type="password"
-                              placeholder="至少 8 位"
-                              value={migNewPass}
-                              onInput={(e) => setMigNewPass((e.target as HTMLInputElement).value)}
-                            />
-                          </div>
-                        )}
                       </div>
                     )}
 
-                    <div class="row" style={{ justifyContent: "flex-end", marginTop: "4px" }}>
+                    <div class="row" style={{ justifyContent: "flex-end", marginTop: "4px", gap: "8px", flexWrap: "wrap" }}>
                       <button type="button" class="btn btn-ghost btn-sm" disabled={busy} onClick={handleSkipMigrate}>
                         跳过，以全新空库启动
                       </button>
-                      {!preview ? (
-                        <button type="button" class="btn" disabled={busy} onClick={handlePreview}>
-                          {busy ? "盘点中..." : "预览 59 表盘点清单"}
-                        </button>
-                      ) : (
-                        <button type="button" class="btn btn-primary" disabled={busy} onClick={handleExecuteMigrate}>
-                          {busy ? "迁移中..." : "一键无损迁移"}
+                      {!preview && (
+                        <button type="button" class="btn btn-sm" disabled={busy} onClick={handlePreview}>
+                          {busy ? "盘点中..." : "查看 59 表盘点清单"}
                         </button>
                       )}
+                      <button type="button" class="btn btn-primary" disabled={busy} onClick={handleExecuteMigrate}>
+                        {busy ? "迁移中..." : "一键无损迁移"}
+                      </button>
                     </div>
                   </div>
                 )}
               </section>
             )}
 
+            {!(showLegacyCard && bootstrap?.needsBootstrap) && (
             <form class="col" onSubmit={handleAuthSubmit}>
               <div class="row" style={{ justifyContent: "space-between" }}>
                 <h1 class="h2">
@@ -321,16 +288,18 @@ export function LoginView({ onAuthed }: LoginViewProps) {
                 </div>
               )}
 
-              <div class="field">
-                <label class="field-label">用户名</label>
-                <input
-                  class="input"
-                  autocomplete="username"
-                  placeholder={bootstrap?.needsBootstrap || isRegisterMode ? "2～40 位用户名" : "请输入用户名"}
-                  value={username}
-                  onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
-                />
-              </div>
+              {(!isSingleUser || isRegisterMode) && (
+                <div class="field">
+                  <label class="field-label">用户名</label>
+                  <input
+                    class="input"
+                    autocomplete="username"
+                    placeholder={bootstrap?.needsBootstrap || isRegisterMode ? "2～40 位用户名" : "请输入用户名"}
+                    value={username}
+                    onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+              )}
 
               <div class="field">
                 <label class="field-label">密码</label>
@@ -368,6 +337,7 @@ export function LoginView({ onAuthed }: LoginViewProps) {
                       : "登录"}
               </button>
             </form>
+            )}
           </>
         )}
       </div>

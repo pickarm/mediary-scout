@@ -367,15 +367,27 @@ func shouldRedirectUnauthedPage(rawPath string) bool {
 }
 
 func (s *Server) originCheckMiddleware(next http.Handler) http.Handler {
-	allowed := make(map[string]struct{}, len(s.deps.Config.AllowedOrigins))
-	for _, o := range s.deps.Config.AllowedOrigins {
-		norm := normalizeOriginValue(o)
-		if norm != "" {
-			allowed[norm] = struct{}{}
+	allowedOrigins := make(map[string]struct{}, len(s.deps.Config.AllowedOrigins))
+	allowedHosts := make(map[string]struct{}, len(s.deps.Config.AllowedOrigins))
+	for _, raw := range s.deps.Config.AllowedOrigins {
+		t := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if t == "" {
+			continue
+		}
+		if strings.Contains(t, "://") {
+			if norm := normalizeOriginValue(t); norm != "" {
+				allowedOrigins[norm] = struct{}{}
+			}
+			if u, err := url.Parse(t); err == nil && u.Host != "" {
+				allowedHosts[strings.ToLower(u.Host)] = struct{}{}
+			}
+		} else {
+			// 兼容老版 MEDIA_TRACK_ALLOWED_ORIGINS=media.example.com 裸主机名配置
+			allowedHosts[strings.ToLower(t)] = struct{}{}
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(allowed) == 0 {
+		if len(allowedOrigins) == 0 && len(allowedHosts) == 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -401,7 +413,31 @@ func (s *Server) originCheckMiddleware(next http.Handler) http.Handler {
 		}
 		if origin != "" {
 			norm := normalizeOriginValue(origin)
-			if _, ok := allowed[norm]; !ok {
+			ok := false
+			if _, hit := allowedOrigins[norm]; hit {
+				ok = true
+			}
+			if !ok {
+				if u, err := url.Parse(origin); err == nil && u.Host != "" {
+					host := strings.ToLower(u.Host)
+					hostname := strings.ToLower(u.Hostname())
+					if _, hit := allowedHosts[host]; hit {
+						ok = true
+					} else if _, hit := allowedHosts[hostname]; hit {
+						ok = true
+					} else {
+						// 反代或直连同源请求始终放行
+						reqHost := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]))
+						if reqHost == "" {
+							reqHost = strings.ToLower(strings.TrimSpace(r.Host))
+						}
+						if reqHost != "" && (host == reqHost || hostname == reqHost) {
+							ok = true
+						}
+					}
+				}
+			}
+			if !ok {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": "请求来源 Origin 不在允许白名单内"})
 				return
 			}
@@ -857,12 +893,31 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	body.Username = strings.TrimSpace(body.Username)
 	now := time.Now()
-	key := auth.BuildThrottleKey(r, body.Username)
+	lookupUser := body.Username
+	var acc *engine.Account
+	var ok bool
+	if lookupUser != "" {
+		acc, ok = s.deps.Store.FindAccountByUsername(lookupUser)
+	} else if !s.deps.Config.MultiUser {
+		// 单用户模式免填用户名：默认定位内置站主（优先 default 或唯一站主）
+		if defAcc, found := s.deps.Store.FindAccountByUsername("default"); found && defAcc.IsOwner {
+			acc, ok = defAcc, true
+			lookupUser = defAcc.Username
+		} else {
+			for _, candidate := range s.listAccountsDeterministic() {
+				if candidate.IsOwner && strings.TrimSpace(candidate.PasswordHash) != "" {
+					acc, ok = candidate, true
+					lookupUser = candidate.Username
+					break
+				}
+			}
+		}
+	}
+	key := auth.BuildThrottleKey(r, lookupUser)
 	if verdict := s.throttle.Check(key, now); !verdict.Allowed {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": fmt.Sprintf("尝试次数过多，请 %d 秒后重试", verdict.RetryAfterSec)})
 		return
 	}
-	acc, ok := s.deps.Store.FindAccountByUsername(body.Username)
 	if !ok || acc.PasswordHash == "" || !auth.VerifyPassword(body.Password, acc.PasswordHash) {
 		s.throttle.RecordFailure(key, now)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "用户名或密码错误"})
@@ -1067,20 +1122,14 @@ func (s *Server) handleMigratePreview(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "老库已迁移或站主已存在，仅已登录站主可执行此操作"})
 			return
 		}
-	} else if rep.HasOwnerPassword {
-		ok, _, err := migratev1.VerifyLegacyOwner(r.Context(), s.deps.DB.Pool, body.Username, body.Password)
-		if err != nil || !ok {
-			s.throttle.RecordFailure(throttleKey, now)
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "老库站主账号或密码校验失败"})
-			return
-		}
 	} else if s.hasAnyAccount() {
 		if sess, ok := s.currentSession(r); !ok || sess.Role != "owner" {
 			s.throttle.RecordFailure(throttleKey, now)
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "v2 已存在账号，仅已登录站主可预览无密老库"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "v2 已存在账号，仅已登录站主可预览老库"})
 			return
 		}
 	}
+	// 全新空库首次挂载老库时，直接允许只读盘点预览（老表全程只读，不泄露任何密码/密钥）。
 	s.throttle.RecordSuccess(throttleKey)
 	writeJSON(w, http.StatusOK, rep)
 }
@@ -1125,26 +1174,14 @@ func (s *Server) handleMigrateExecute(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "老库已迁移或站主已存在，仅已登录站主可再次执行迁移"})
 			return
 		}
-	} else if rep.HasOwnerPassword {
-		ok, _, err := migratev1.VerifyLegacyOwner(r.Context(), s.deps.DB.Pool, body.Username, body.Password)
-		if err != nil || !ok {
+	} else if s.hasAnyAccount() {
+		if sess, ok := s.currentSession(r); !ok || sess.Role != "owner" {
 			s.throttle.RecordFailure(throttleKey, now)
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "老库站主账号或密码校验失败，已拒绝迁移"})
-			return
-		}
-	} else {
-		if s.hasAnyAccount() {
-			if sess, ok := s.currentSession(r); !ok || sess.Role != "owner" {
-				s.throttle.RecordFailure(throttleKey, now)
-				writeJSON(w, http.StatusForbidden, map[string]any{"error": "v2 已存在账号，仅已登录站主可迁移无密老库"})
-				return
-			}
-		} else if !body.ConfirmWithoutPassword {
-			s.throttle.RecordFailure(throttleKey, now)
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "老库站主未设置密码，请显式传入 confirmWithoutPassword=true 确认执行"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "v2 已存在账号，仅已登录站主可执行老库迁移"})
 			return
 		}
 	}
+	// 全新空库首次检测到老库时直接一键只读导入；迁完仍严格由原站主密码或有效会话把守。
 	s.throttle.RecordSuccess(throttleKey)
 
 	res, err := migratev1.Run(r.Context(), s.deps.DB.Pool, migratev1.MigrateOptions{
@@ -1171,7 +1208,15 @@ func (s *Server) handleMigrateExecute(w http.ResponseWriter, r *http.Request) {
 	}
 	s.sessions.Clear()
 	s.invalidateCachedSecret()
-	writeJSON(w, http.StatusOK, res)
+	_, authed := s.currentSession(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"importedTables": res.ImportedTables,
+		"rowsByTarget":   res.RowsByTarget,
+		"warnings":       res.Warnings,
+		"migratedAt":     res.MigratedAt,
+		"durationMs":     res.DurationMs,
+		"authed":         authed,
+	})
 }
 
 func (s *Server) handleMigrateSkip(w http.ResponseWriter, r *http.Request) {
