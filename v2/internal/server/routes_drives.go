@@ -27,6 +27,7 @@ func (s *Server) registerDriveQRRoutes(pr chi.Router) {
 	pr.Get("/api/drives/{provider}/qrcode/status", s.handleQRStatus)
 	pr.Get("/api/drives/{provider}/qrcode/image", s.handleQRImage)
 	pr.Post("/api/drives/{provider}/qrcode/confirm", s.handleQRConfirm)
+	pr.Post("/api/drives/{provider}/probe", s.handleDriveProbe)
 
 	// 兼容旧前端/外部调用的 6 盘固定别名
 	aliases := map[string]string{
@@ -396,6 +397,163 @@ func sanitizeIDPart(raw string) string {
 		return out[:48]
 	}
 	return out
+}
+
+// decryptDriveCredential 兼容 v2 enc:v1: 密文与老库迁入的 JSON/明文凭据。
+// 对于 quark / uc / pan115 若为 JSON 对象且含 cookie 字段则直接提取 cookie 值。
+func (s *Server) decryptDriveCredential(ctx context.Context, d *engine.Drive) (string, error) {
+	raw := strings.TrimSpace(d.CredentialsEnc)
+	if raw == "" {
+		return "", fmt.Errorf("网盘尚未配置访问凭证")
+	}
+	if strings.HasPrefix(raw, auth.SecretCipherPrefix) {
+		dec := s.decryptStoredSecret(ctx, raw)
+		if dec == "" {
+			return "", fmt.Errorf("解密网盘凭证失败，请检查主密钥或重新绑定")
+		}
+		raw = strings.TrimSpace(dec)
+	}
+	switch strings.ToLower(strings.TrimSpace(d.Provider)) {
+	case "quark", "uc", "pan115":
+		if strings.HasPrefix(raw, "{") {
+			var obj map[string]any
+			if json.Unmarshal([]byte(raw), &obj) == nil {
+				if ck, ok := obj["cookie"].(string); ok && strings.TrimSpace(ck) != "" {
+					return strings.TrimSpace(ck), nil
+				}
+			}
+		}
+	}
+	return raw, nil
+}
+
+// handleDriveProbe 对已绑定网盘执行只读连通性与空间探测（严禁任何写/删操作，绝不回显凭据）。
+func (s *Server) handleDriveProbe(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Config.RehearsalMode {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "当前处于演练模式，已禁用网盘连通探测"})
+		return
+	}
+	providerParam := strings.TrimSpace(chi.URLParam(r, "provider"))
+	acctID := s.effectiveAccountID(r)
+
+	var target *engine.Drive
+	for _, d := range s.listAccountDrives(r.Context(), acctID) {
+		if strings.EqualFold(d.Provider, providerParam) || d.ID == providerParam {
+			target = d
+			break
+		}
+	}
+	if target == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "当前账号尚未绑定该网盘"})
+		return
+	}
+	drv, ok := s.deps.Drives.Get(target.Provider)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "未注册的网盘驱动: " + target.Provider})
+		return
+	}
+	rawCred, err := s.decryptDriveCredential(r.Context(), target)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          false,
+			"driveId":     target.ID,
+			"provider":    target.Provider,
+			"label":       target.Label,
+			"authExpired": false,
+			"message":     err.Error(),
+		})
+		return
+	}
+
+	probeCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	var (
+		spaceOK    bool
+		listOK     bool
+		authExp    bool
+		spaceTotal *int64 = target.SpaceTotal
+		spaceUsed  *int64 = target.SpaceUsed
+		probedAt          = target.SpaceProbedAt
+		rootCount  int
+		sampleDirs []string
+		msgs       []string
+	)
+
+	if sp, sErr := drv.ProbeSpace(probeCtx, rawCred); sErr == nil && sp != nil {
+		spaceOK = true
+		if sp.TotalBytes > 0 {
+			tot := sp.TotalBytes
+			used := sp.UsedBytes
+			now := time.Now()
+			spaceTotal = &tot
+			spaceUsed = &used
+			probedAt = &now
+			target.SpaceTotal = spaceTotal
+			target.SpaceUsed = spaceUsed
+			target.SpaceProbedAt = probedAt
+			_ = s.persistDrive(r.Context(), target)
+		}
+	} else if sErr != nil {
+		if drv.IsAuthError(sErr) {
+			authExp = true
+		}
+		msgs = append(msgs, "空间查询："+sErr.Error())
+	}
+
+	rootCID := strings.TrimSpace(target.RootCID)
+	if rootCID == "" {
+		rootCID = drv.Meta().ProvisionRootID
+	}
+	if dp, lErr := drv.ListDir(probeCtx, rawCred, rootCID, drives.PageReq{Limit: 10}); lErr == nil && dp != nil {
+		listOK = true
+		rootCount = dp.Total
+		if rootCount < len(dp.Items) {
+			rootCount = len(dp.Items)
+		}
+		for _, it := range dp.Items {
+			if it.IsDir && len(sampleDirs) < 5 {
+				sampleDirs = append(sampleDirs, it.Name)
+			}
+		}
+	} else if lErr != nil {
+		if drv.IsAuthError(lErr) {
+			authExp = true
+		}
+		msgs = append(msgs, "根目录读取："+lErr.Error())
+	}
+
+	okResult := spaceOK || listOK
+	var msg string
+	if okResult {
+		msg = fmt.Sprintf("连通正常（根目录可见 %d 项）", rootCount)
+		if spaceTotal != nil && *spaceTotal > 0 {
+			msg = fmt.Sprintf("连通正常，已刷新容量（根目录可见 %d 项）", rootCount)
+		}
+	} else if authExp {
+		msg = "网盘凭证已失效，请重新扫码绑定"
+	} else if len(msgs) > 0 {
+		msg = strings.Join(msgs, "；")
+	} else {
+		msg = "网盘探测未返回有效结果"
+	}
+	if sampleDirs == nil {
+		sampleDirs = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            okResult,
+		"driveId":       target.ID,
+		"provider":      target.Provider,
+		"label":         target.Label,
+		"status":        target.Status,
+		"spaceTotal":    spaceTotal,
+		"spaceUsed":     spaceUsed,
+		"spaceProbedAt": probedAt,
+		"rootItemCount": rootCount,
+		"sampleDirs":    sampleDirs,
+		"authExpired":   authExp,
+		"message":       msg,
+	})
 }
 
 var _ drives.Driver

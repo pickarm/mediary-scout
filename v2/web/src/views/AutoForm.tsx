@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, formatTime, stopGlobalSSE } from "../api";
+import { apiFetch, formatBytes, formatTime, stopGlobalSSE } from "../api";
 import { navigate } from "../router";
 import type {
   BoundDriveInfo,
@@ -135,11 +135,13 @@ function normalizeBoundDrives(raw: SettingsValuesResponse["drives"]): Record<str
 
 function isDriveBound(info?: BoundDriveInfo): boolean {
   if (!info) return false;
-  if (info.bound === false || info.status === "unbound") return false;
+  if (info.bound === false || info.configured === false || info.status === "unbound") return false;
   return Boolean(
     info.bound === true ||
+      info.configured === true ||
       info.hasCredential === true ||
       info.uid ||
+      info.providerUid ||
       info.status === "active" ||
       info.status === "bound" ||
       info.status === "ok" ||
@@ -147,6 +149,8 @@ function isDriveBound(info?: BoundDriveInfo): boolean {
       info.status === "error",
   );
 }
+
+const TESTABLE_PLUGINS = new Set(["media_server", "pansou", "prowlarr", "llm", "tmdb"]);
 
 function driveStatusMeta(info?: BoundDriveInfo): { text: string; cls: string } {
   if (!info || !isDriveBound(info)) {
@@ -176,6 +180,7 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
   const [boundDrives, setBoundDrives] = useState<Record<string, BoundDriveInfo>>({});
   const [edits, setEdits] = useState<Record<string, Record<string, unknown>>>({});
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [testingKey, setTestingKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
   const [qrDrive, setQrDrive] = useState<DriveBrandMeta | null>(null);
 
@@ -281,8 +286,18 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
     for (const f of fields) {
       const isSecret = Boolean(f.secret || f.type === "secret");
       if (f.key in edited) {
-        const val = edited[f.key];
+        let val = edited[f.key];
         if (isSecret && (val === "" || isRedactedMask(val))) continue;
+        if (f.type === "json" && typeof val === "string") {
+          const trimmed = val.trim();
+          if (trimmed) {
+            try {
+              val = JSON.parse(trimmed);
+            } catch {
+              // 保留原始文本交由后端校验
+            }
+          }
+        }
         payload[f.key] = val;
       } else if (!isSecret) {
         const saved = lookupSavedRaw(scope, itemId, f.key);
@@ -310,6 +325,46 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
       onRefreshRegistry();
     } else {
       setFeedback({ kind: "err", text: res.error || `保存「${label}」失败` });
+    }
+  };
+
+  const probeDrive = async (drv: DriveBrandMeta) => {
+    const key = `probe:${drv.provider}`;
+    setTestingKey(key);
+    setFeedback(null);
+    const res = await apiFetch<{ ok?: boolean; message?: string; spaceTotal?: number; spaceUsed?: number }>(
+      `/api/drives/${encodeURIComponent(drv.provider)}/probe`,
+      { method: "POST" },
+    );
+    setTestingKey(null);
+    if (res.ok && res.data) {
+      setFeedback({
+        kind: res.data.ok ? "ok" : "warn",
+        text: `${drv.label}：${res.data.message || (res.data.ok ? "连通正常" : "探测未通过")}`,
+      });
+      await loadSettingsValues();
+    } else {
+      setFeedback({ kind: "err", text: `${drv.label} 探测失败：${res.error || "请求异常"}` });
+    }
+  };
+
+  const testPlugin = async (p: PluginMeta) => {
+    const key = `test:${p.id}`;
+    setTestingKey(key);
+    setFeedback(null);
+    const res = await apiFetch<{ ok?: boolean; message?: string; latencyMs?: number }>(
+      `/api/plugins/${encodeURIComponent(p.id)}/test`,
+      { method: "POST" },
+    );
+    setTestingKey(null);
+    if (res.ok && res.data) {
+      const lat = typeof res.data.latencyMs === "number" ? `（${res.data.latencyMs} ms）` : "";
+      setFeedback({
+        kind: res.data.ok ? "ok" : "warn",
+        text: `${p.label}：${res.data.message || (res.data.ok ? "连通正常" : "未通过")}${lat}`,
+      });
+    } else {
+      setFeedback({ kind: "err", text: `${p.label} 测试失败：${res.error || "请求异常"}` });
     }
   };
 
@@ -425,6 +480,22 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
                   </div>
                 </div>
 
+                {boundInfo && typeof boundInfo.spaceTotal === "number" && boundInfo.spaceTotal > 0 && (
+                  <div class="col" style={{ gap: "4px" }}>
+                    <div class="row dim" style={{ justifyContent: "space-between", fontSize: "11.5px" }}>
+                      <span>空间已用 {formatBytes(boundInfo.spaceUsed || 0)}</span>
+                      <span class="mono">{formatBytes(boundInfo.spaceTotal)}</span>
+                    </div>
+                    <div class="progress-bar">
+                      <span
+                        style={{
+                          width: `${Math.min(100, Math.max(2, ((boundInfo.spaceUsed || 0) / boundInfo.spaceTotal) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div class="col" style={{ gap: "10px" }}>
                   {fields.map((f) => {
                     const st = getFieldState(scope, drv.provider, f);
@@ -441,6 +512,16 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
                 </div>
 
                 <div class="row" style={{ justifyContent: "flex-end", marginTop: "4px" }}>
+                  {isDriveBound(boundInfo) && (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={testingKey === `probe:${drv.provider}`}
+                      onClick={() => void probeDrive(drv)}
+                    >
+                      {testingKey === `probe:${drv.provider}` ? "探测中..." : "测试连通"}
+                    </button>
+                  )}
                   <button type="button" class="btn btn-sm" onClick={() => setQrDrive(drv)}>
                     扫码绑定
                   </button>
@@ -476,6 +557,15 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
                   {list.map((p) => {
                     const scope = `plugin:${p.id}`;
                     const fields = p.configSchema || [];
+                    const isConfigured = fields.some((f) => {
+                      const saved = lookupSavedRaw(scope, p.id, f.key);
+                      if (!saved.found || saved.value === null || saved.value === undefined) return false;
+                      if (typeof saved.value === "string") return saved.value.trim().length > 0;
+                      if (Array.isArray(saved.value)) return saved.value.length > 0;
+                      if (typeof saved.value === "object") return Object.keys(saved.value as object).length > 0;
+                      if (typeof saved.value === "boolean") return saved.value;
+                      return true;
+                    });
                     return (
                       <div class="card col" key={p.id}>
                         <div class="row" style={{ justifyContent: "space-between" }}>
@@ -483,7 +573,10 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
                             <div class="h3">{p.label}</div>
                             {p.description && <div class="dim" style={{ fontSize: "12px" }}>{p.description}</div>}
                           </div>
-                          <span class={`tag ${p.defaultOn ? "tag-ok" : ""}`}>{p.defaultOn ? "默认启用" : "按需启用"}</span>
+                          <div class="row" style={{ gap: "6px" }}>
+                            {isConfigured && <span class="tag tag-ok">已配置</span>}
+                            <span class={`tag ${p.defaultOn ? "tag-cyan" : ""}`}>{p.defaultOn ? "默认启用" : "按需启用"}</span>
+                          </div>
                         </div>
                         {fields.length === 0 ? (
                           <div class="muted" style={{ fontSize: "12.5px" }}>该插件暂无额外可配置字段。</div>
@@ -502,6 +595,16 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
                           })
                         )}
                         <div class="row" style={{ justifyContent: "flex-end" }}>
+                          {TESTABLE_PLUGINS.has(p.id) && (
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              disabled={testingKey === `test:${p.id}`}
+                              onClick={() => void testPlugin(p)}
+                            >
+                              {testingKey === `test:${p.id}` ? "测试中..." : "测试连通"}
+                            </button>
+                          )}
                           <button
                             type="button"
                             class="btn btn-primary btn-sm"

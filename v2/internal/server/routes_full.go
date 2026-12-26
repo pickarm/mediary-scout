@@ -51,6 +51,8 @@ func (s *Server) registerFullCompatAuthedRoutes(pr chi.Router) {
 	pr.Post("/api/settings/values", s.handleAccountSettingsSave)
 	pr.Post("/api/settings/drive/{provider}", s.handleSettingsDriveSave)
 	pr.Post("/api/settings/plugin/{id}", s.handleSettingsPluginSave)
+	pr.Post("/api/plugins/{id}/test", s.handlePluginTest)
+	pr.Get("/api/douban/wish", s.handleDoubanWishGet)
 
 	// 三平台消息机器人状态
 	pr.Get("/api/messaging/status", s.handleMessagingStatus)
@@ -83,6 +85,7 @@ func (s *Server) registerFullCompatAuthedRoutes(pr chi.Router) {
 
 	// 已有库管理全量端点 + 新前端路径别名
 	pr.Get("/api/library/activity", s.handleActivity)
+	pr.Get("/api/library/manage/summary", s.handleLibraryManageSummary)
 	pr.Get("/api/library/configurations", s.handleLibraryConfigGet)
 	pr.Post("/api/library/configurations", s.handleLibraryConfigSave)
 	pr.Get("/api/library/template", s.handleLibraryTemplateGet)
@@ -505,8 +508,11 @@ func (s *Server) handleAccountSettingsGet(w http.ResponseWriter, r *http.Request
 		_ = json.Unmarshal(acc.Settings, &merged)
 	}
 	if kv, ok := s.deps.Store.KVGet("account_setting", acctID, "strm_local_root_dir"); ok {
-		var custom string
-		if json.Unmarshal(kv.Val, &custom) == nil && custom != "" {
+		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
+			merged["strm_local_root_dir"] = custom
+		}
+	} else if kv, ok := s.deps.Store.KVGet("app_setting", "", "strm_local_root_dir"); ok {
+		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
 			merged["strm_local_root_dir"] = custom
 		}
 	}
@@ -529,16 +535,23 @@ func (s *Server) handleAccountSettingsGet(w http.ResponseWriter, r *http.Request
 	drvs := s.listAccountDrives(r.Context(), acctID)
 	driveSummaries := make([]map[string]any, 0, len(drvs))
 	for _, d := range drvs {
+		bound := strings.TrimSpace(d.CredentialsEnc) != ""
 		driveSummaries = append(driveSummaries, map[string]any{
-			"id":           d.ID,
-			"provider":     d.Provider,
-			"providerUid":  d.ProviderUID,
-			"label":        d.Label,
-			"status":       d.Status,
-			"frozenReason": d.FrozenReason,
-			"rootCid":      d.RootCID,
-			"configured":   strings.TrimSpace(d.CredentialsEnc) != "",
-			"updatedAt":    d.UpdatedAt,
+			"id":            d.ID,
+			"provider":      d.Provider,
+			"providerUid":   d.ProviderUID,
+			"uid":           d.ProviderUID,
+			"label":         d.Label,
+			"status":        d.Status,
+			"frozenReason":  d.FrozenReason,
+			"rootCid":       d.RootCID,
+			"configured":    bound,
+			"bound":         bound,
+			"hasCredential": bound,
+			"spaceTotal":    d.SpaceTotal,
+			"spaceUsed":     d.SpaceUsed,
+			"spaceProbedAt": d.SpaceProbedAt,
+			"updatedAt":     d.UpdatedAt,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -862,7 +875,12 @@ func (s *Server) resolveWebhookExpectedSecret(r *http.Request) (accountID string
 			var cfg map[string]any
 			if json.Unmarshal(kv.Val, &cfg) == nil {
 				if sec := firstStrField(cfg, "webhookSecret", "strm_webhook_secret"); sec != "" {
-					return acc.ID, sec
+					return acc.ID, s.decryptStoredSecret(r.Context(), sec)
+				}
+				if enc := firstStrField(cfg, "embyWebhookSecretEncrypted"); enc != "" {
+					if dec := s.decryptStoredSecret(r.Context(), enc); dec != "" {
+						return acc.ID, dec
+					}
 				}
 			}
 		}
@@ -996,6 +1014,27 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 		Mode:           body.Mode,
 		UserMessage:    userMsg,
 	}
+	if acc, ok := s.deps.Store.GetAccount(acctID); ok && len(acc.Settings) > 0 {
+		var m map[string]any
+		if json.Unmarshal(acc.Settings, &m) == nil {
+			baseURL := firstStrField(m, "llm_base_url")
+			modelID := firstStrField(m, "llm_model_id")
+			apiKey := firstStrField(m, "llm_api_key")
+			if baseURL != "" {
+				if modelID == "" {
+					modelID = s.deps.Config.AgentModelID
+				}
+				if apiKey == "" {
+					apiKey = s.deps.Config.AgentModelAPIKey
+				}
+				req.LLMOverride = &assistant.LLMConfig{
+					BaseURL: baseURL,
+					ModelID: modelID,
+					APIKey:  apiKey,
+				}
+			}
+		}
+	}
 
 	if wantStream {
 		flusher, ok := w.(http.Flusher)
@@ -1059,12 +1098,20 @@ func (s *Server) handleAssistantChat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAssistantSessions(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Assistant == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"sessions": []any{}, "messages": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": []any{}, "messages": []any{}, "memoryCount": 0})
 		return
 	}
 	acctID := s.effectiveAccountID(r)
 	q := r.URL.Query()
-	msgs := s.deps.Assistant.ListMessages(acctID, q.Get("channel"), q.Get("conversationId"), false, 200)
+	rawMsgs := s.deps.Assistant.ListMessages(acctID, q.Get("channel"), q.Get("conversationId"), false, 200)
+	msgs := make([]*engine.Message, 0, len(rawMsgs))
+	filterCh := strings.TrimSpace(q.Get("channel"))
+	for _, m := range rawMsgs {
+		if filterCh == "" && m.Channel != "web" && m.Channel != "ai_chat" {
+			continue
+		}
+		msgs = append(msgs, m)
+	}
 	type convAgg struct {
 		ConversationID string            `json:"conversationId"`
 		Channel        string            `json:"channel"`
@@ -1097,10 +1144,43 @@ func (s *Server) handleAssistantSessions(w http.ResponseWriter, r *http.Request)
 	sort.Slice(sessions, func(i, j int) bool {
 		return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
 	})
-	if msgs == nil {
-		msgs = []*engine.Message{}
+
+	llmConfigured := strings.TrimSpace(s.deps.Config.AgentModelBaseURL) != ""
+	llmModel := strings.TrimSpace(s.deps.Config.AgentModelID)
+	if acc, ok := s.deps.Store.GetAccount(acctID); ok && len(acc.Settings) > 0 {
+		var m map[string]any
+		if json.Unmarshal(acc.Settings, &m) == nil {
+			if u := firstStrField(m, "llm_base_url"); u != "" {
+				llmConfigured = true
+			}
+			if mid := firstStrField(m, "llm_model_id"); mid != "" {
+				llmModel = mid
+			}
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions, "messages": msgs})
+	allMems := s.deps.Assistant.ListMemories(acctID, "")
+	recentMems := make([]map[string]any, 0, min(8, len(allMems)))
+	for i := 0; i < len(allMems) && i < 8; i++ {
+		val := allMems[i].Value
+		runes := []rune(val)
+		if len(runes) > 120 {
+			val = string(runes[:120]) + "…"
+		}
+		recentMems = append(recentMems, map[string]any{
+			"key":       allMems[i].Key,
+			"value":     val,
+			"tags":      allMems[i].Tags,
+			"updatedAt": allMems[i].UpdatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions":       sessions,
+		"messages":       msgs,
+		"memoryCount":    s.deps.Assistant.CountMemories(acctID),
+		"recentMemories": recentMems,
+		"llmConfigured":  llmConfigured,
+		"llmModel":       llmModel,
+	})
 }
 
 func (s *Server) handleAssistantArchiveGet(w http.ResponseWriter, r *http.Request) {
@@ -1159,13 +1239,10 @@ func (s *Server) handleAssistantArchivePost(w http.ResponseWriter, r *http.Reque
 // 三平台消息机器人（飞书 Webhook 验签 + 运行状态查询）
 // ============================================================================
 
-func (s *Server) syncAccountMessagingConfig(accountID string, settings map[string]any) {
-	if s.deps.MessagingRouter == nil || settings == nil {
-		return
-	}
-	raw, ok := settings["messaging_connections"]
-	if !ok || raw == nil {
-		return
+// ParseMessagingAccountConfig 同时兼容新版对象与老库 messaging_connections 数组格式。
+func ParseMessagingAccountConfig(accountID string, raw any) (messaging.AccountConfig, bool) {
+	if raw == nil {
+		return messaging.AccountConfig{}, false
 	}
 	var data []byte
 	switch tv := raw.(type) {
@@ -1174,15 +1251,75 @@ func (s *Server) syncAccountMessagingConfig(accountID string, settings map[strin
 	default:
 		data, _ = json.Marshal(tv)
 	}
-	if len(data) == 0 {
-		return
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return messaging.AccountConfig{}, false
 	}
+
+	// 老库数组格式：[{id, botId, enabled, platform, senderId, defaultStorageId, credentials: {...}}]
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []struct {
+			Enabled          bool           `json:"enabled"`
+			Platform         string         `json:"platform"`
+			SenderID         string         `json:"senderId"`
+			DefaultStorageID string         `json:"defaultStorageId"`
+			Credentials      map[string]any `json:"credentials"`
+		}
+		if json.Unmarshal(data, &arr) != nil || len(arr) == 0 {
+			return messaging.AccountConfig{}, false
+		}
+		cfg := messaging.AccountConfig{AccountID: accountID}
+		for _, item := range arr {
+			if item.Enabled {
+				cfg.Enabled = true
+			}
+			if cfg.DefaultMagnetDrive == "" && strings.TrimSpace(item.DefaultStorageID) != "" {
+				cfg.DefaultMagnetDrive = strings.TrimSpace(item.DefaultStorageID)
+			}
+			creds := item.Credentials
+			switch strings.ToLower(strings.TrimSpace(item.Platform)) {
+			case messaging.PlatformWeixin, "wechat", "ilink":
+				cfg.Weixin = messaging.WeixinBinding{
+					Enabled:  item.Enabled,
+					SenderID: strings.TrimSpace(item.SenderID),
+					BotToken: firstStrField(creds, "token", "botToken"),
+					BaseURL:  firstStrField(creds, "baseUrl", "base_url"),
+				}
+			case messaging.PlatformFeishu, "lark":
+				cfg.Feishu = messaging.FeishuBinding{
+					Enabled:           item.Enabled,
+					SenderID:          strings.TrimSpace(item.SenderID),
+					AppID:             firstStrField(creds, "appId", "app_id"),
+					AppSecret:         firstStrField(creds, "appSecret", "app_secret"),
+					VerificationToken: firstStrField(creds, "verificationToken", "verification_token"),
+					EncryptKey:        firstStrField(creds, "encryptKey", "encrypt_key"),
+				}
+			case messaging.PlatformTelegram, "tg":
+				cfg.Telegram = messaging.TelegramBinding{
+					Enabled:  item.Enabled,
+					SenderID: strings.TrimSpace(item.SenderID),
+					BotToken: firstStrField(creds, "token", "botToken", "bot_token"),
+				}
+			}
+		}
+		return cfg, true
+	}
+
 	var cfg messaging.AccountConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return
+		return messaging.AccountConfig{}, false
 	}
 	cfg.AccountID = accountID
-	s.deps.MessagingRouter.RegisterAccount(cfg)
+	return cfg, true
+}
+
+func (s *Server) syncAccountMessagingConfig(accountID string, settings map[string]any) {
+	if s.deps.MessagingRouter == nil || settings == nil {
+		return
+	}
+	if cfg, ok := ParseMessagingAccountConfig(accountID, settings["messaging_connections"]); ok {
+		s.deps.MessagingRouter.RegisterAccount(cfg)
+	}
 }
 
 func (s *Server) resolveFeishuAdapterForWebhook(r *http.Request) (accountID string, adapter *messaging.FeishuAdapter) {

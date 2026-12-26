@@ -161,6 +161,8 @@ export function ChatDrawer() {
   const [archiveLoading, setArchiveLoading] = useState(false);
   const [archived, setArchived] = useState<ChatMessage[]>([]);
   const [archiveHint, setArchiveHint] = useState<string | null>(null);
+  const [memoryCount, setMemoryCount] = useState<number>(0);
+  const [llmModel, setLlmModel] = useState<string>("");
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -179,12 +181,18 @@ export function ChatDrawer() {
     };
   }, []);
 
-  // 挂载时从后端恢复最近会话历史
+  // 挂载时从后端恢复最近会话历史与记忆/模型元信息
   useEffect(() => {
     let cancelled = false;
     const restore = async () => {
-      const res = await apiFetch<unknown>("/api/assistant/sessions");
+      const res = await apiFetch<Record<string, unknown>>("/api/assistant/sessions");
       if (cancelled || !res.ok || !res.data) return;
+      if (typeof res.data.memoryCount === "number") {
+        setMemoryCount(res.data.memoryCount);
+      }
+      if (typeof res.data.llmModel === "string") {
+        setLlmModel(res.data.llmModel);
+      }
       const list = extractSessions(res.data);
       setSessionsCache(list);
       if (list.length === 0) return;
@@ -389,6 +397,8 @@ export function ChatDrawer() {
               会话 {conversationId.slice(-8)}
             </span>
           )}
+          {memoryCount > 0 && <span class="tag tag-cyan">长期记忆 {memoryCount} 条</span>}
+          {llmModel && <span class="tag tag-ok mono">{llmModel}</span>}
         </div>
         <div class="row">
           <button type="button" class="btn btn-sm" disabled={archiving || sending} onClick={() => void archiveCurrent()}>

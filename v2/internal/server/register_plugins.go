@@ -44,6 +44,7 @@ func RegisterAllPlugins(hub *registry.Hub) {
 			ConfigSchema: []registry.ConfigFieldSchema{
 				{Key: "jev_prefilter_enabled", Label: "启用预筛", Type: "bool", Group: "基础源", Default: false},
 				{Key: "jev_base_url", Label: "服务地址", Type: "url", Group: "基础源"},
+				{Key: "jev_model", Label: "模型标识", Type: "string", Group: "基础源"},
 				{Key: "jev_api_key", Label: "API Key", Type: "secret", Group: "基础源", Secret: true},
 			},
 		},
@@ -142,6 +143,20 @@ func RegisterAllPlugins(hub *registry.Hub) {
 			ID: "douban", Kind: "scraper", Label: "豆瓣想看与多源刮削", DefaultOn: false, RehearsalOK: false,
 			ConfigSchema: []registry.ConfigFieldSchema{
 				{Key: "douban_wish_config", Label: "豆瓣想看配置（JSON）", Type: "json", Group: "增强能力"},
+			},
+		},
+		{
+			ID: "media_server", Kind: "media_server", Label: "Emby / Jellyfin / Plex 媒体服务器", DefaultOn: true, RehearsalOK: false,
+			Description: "配置媒体服务器地址与密钥，支持入库秒级局部刷新与真实库存审计。",
+			RedactedKeys: []string{"media_server_emby_api_key", "media_server_jellyfin_api_key", "media_server_plex_token"},
+			ConfigSchema: []registry.ConfigFieldSchema{
+				{Key: "media_server_emby_url", Label: "Emby 服务地址", Type: "url", Group: "媒体服务器"},
+				{Key: "media_server_emby_api_key", Label: "Emby API Key", Type: "secret", Group: "媒体服务器", Secret: true},
+				{Key: "media_server_jellyfin_url", Label: "Jellyfin 服务地址", Type: "url", Group: "媒体服务器"},
+				{Key: "media_server_jellyfin_api_key", Label: "Jellyfin API Key", Type: "secret", Group: "媒体服务器", Secret: true},
+				{Key: "media_server_plex_url", Label: "Plex 服务地址", Type: "url", Group: "媒体服务器"},
+				{Key: "media_server_plex_token", Label: "Plex Token", Type: "secret", Group: "媒体服务器", Secret: true},
+				{Key: "media_server_refresh_delay_sec", Label: "刷新防抖延迟（秒）", Type: "number", Group: "媒体服务器", Default: 3},
 			},
 		},
 		{

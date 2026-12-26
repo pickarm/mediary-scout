@@ -79,6 +79,7 @@ type ChatRequest struct {
 	UserMessage    string
 	MaxSteps       int
 	OnDelta        func(string)
+	LLMOverride    *LLMConfig
 }
 
 // ChatResult 助手对话结果。
@@ -202,9 +203,19 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest) (ChatResult, error)
 		Channel:   exposeChannel,
 	}
 
+	llmClient := s.LLM
+	if req.LLMOverride != nil && strings.TrimSpace(req.LLMOverride.BaseURL) != "" {
+		cfg := *req.LLMOverride
+		cfg.RehearsalMode = s.rehearsal
+		if cfg.HTTPClient == nil && s.LLM != nil {
+			cfg.HTTPClient = s.LLM.cfg.HTTPClient
+		}
+		llmClient = NewLLMClient(cfg)
+	}
+
 	for step := 1; step <= maxSteps; step++ {
 		res.Steps = step
-		llmResp, err := s.LLM.ChatStream(ctx, messages, toolDefs, req.OnDelta)
+		llmResp, err := llmClient.ChatStream(ctx, messages, toolDefs, req.OnDelta)
 		if err != nil {
 			if errors.Is(err, ErrRehearsalBlocked) {
 				res.Reply = llmResp.Content
@@ -464,19 +475,83 @@ func (s *Service) GetMemory(accountID, key string) (MemoryEntry, bool) {
 	return e, exists
 }
 
-// ListMemories 按关键词筛选并返回长期记忆列表（按更新时间倒序）。
+// ListMemories 按关键词筛选并返回长期记忆列表（同时兼容 v2 单键映射与老库迁入的独立 agent_memory 条目）。
 func (s *Service) ListMemories(accountID, keyword string) []MemoryEntry {
-	cur, ok := s.Store.KVGet(memoryKVNS, accountID, memoryKVKey)
-	if !ok || len(cur.Val) == 0 {
-		return nil
+	byKey := make(map[string]MemoryEntry)
+	if cur, ok := s.Store.KVGet(memoryKVNS, accountID, memoryKVKey); ok && len(cur.Val) > 0 {
+		var m map[string]MemoryEntry
+		if json.Unmarshal(cur.Val, &m) == nil {
+			for k, e := range m {
+				if strings.TrimSpace(e.Key) == "" {
+					e.Key = k
+				}
+				byKey[e.Key] = e
+			}
+		}
 	}
-	var m map[string]MemoryEntry
-	if err := json.Unmarshal(cur.Val, &m); err != nil {
-		return nil
+	for _, kv := range s.Store.ListKVByNamespace(memoryKVNS, accountID) {
+		if kv.Key == memoryKVKey || len(kv.Val) == 0 {
+			continue
+		}
+		var legacy struct {
+			ID          string `json:"id"`
+			Kind        string `json:"kind"`
+			Scope       string `json:"scope"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Body        string `json:"body"`
+			TitleKey    string `json:"titleKey"`
+			UpdatedAt   string `json:"updatedAt"`
+			LastUsedAt  string `json:"lastUsedAt"`
+		}
+		if json.Unmarshal(kv.Val, &legacy) != nil {
+			continue
+		}
+		key := strings.TrimSpace(legacy.Name)
+		if key == "" {
+			key = strings.TrimSpace(legacy.TitleKey)
+		}
+		if key == "" {
+			key = kv.Key
+		}
+		if _, exists := byKey[key]; exists {
+			continue
+		}
+		val := strings.TrimSpace(legacy.Body)
+		if desc := strings.TrimSpace(legacy.Description); desc != "" {
+			if val == "" {
+				val = desc
+			} else if !strings.Contains(val, desc) {
+				val = desc + " — " + val
+			}
+		}
+		if val == "" {
+			continue
+		}
+		ts := kv.UpdatedAt
+		for _, rawTs := range []string{legacy.LastUsedAt, legacy.UpdatedAt} {
+			if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawTs)); err == nil {
+				ts = parsed
+				break
+			}
+		}
+		var tags []string
+		if strings.TrimSpace(legacy.Kind) != "" {
+			tags = append(tags, strings.TrimSpace(legacy.Kind))
+		}
+		if strings.TrimSpace(legacy.Scope) != "" {
+			tags = append(tags, strings.TrimSpace(legacy.Scope))
+		}
+		byKey[key] = MemoryEntry{
+			Key:       key,
+			Value:     val,
+			Tags:      tags,
+			UpdatedAt: ts,
+		}
 	}
 	kw := strings.ToLower(strings.TrimSpace(keyword))
-	out := make([]MemoryEntry, 0, len(m))
-	for _, e := range m {
+	out := make([]MemoryEntry, 0, len(byKey))
+	for _, e := range byKey {
 		if kw != "" && !strings.Contains(strings.ToLower(e.Key+" "+e.Value+" "+strings.Join(e.Tags, " ")), kw) {
 			continue
 		}
@@ -486,6 +561,23 @@ func (s *Service) ListMemories(accountID, keyword string) []MemoryEntry {
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
 	return out
+}
+
+// CountMemories 统计当前账号名下全部长期记忆数量（含老库迁入条目）。
+func (s *Service) CountMemories(accountID string) int {
+	cnt := 0
+	if cur, ok := s.Store.KVGet(memoryKVNS, accountID, memoryKVKey); ok && len(cur.Val) > 0 {
+		var m map[string]MemoryEntry
+		if json.Unmarshal(cur.Val, &m) == nil {
+			cnt += len(m)
+		}
+	}
+	for _, kv := range s.Store.ListKVByNamespace(memoryKVNS, accountID) {
+		if kv.Key != memoryKVKey {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 // DeleteMemory 删除指定长期记忆键。
@@ -583,8 +675,19 @@ func (s *Service) ensureIndexLoadedLocked(accountID string) {
 	if cur, ok := s.Store.KVGet(archiveIndexNS, accountID, archiveIndexKey); ok && len(cur.Val) > 0 {
 		_ = json.Unmarshal(cur.Val, &persisted)
 	}
-	s.msgIndex[accountID] = dedupIDs(persisted, s.msgIndex[accountID])
+	var hydrated []string
+	for _, m := range s.Store.ListMessagesByAccount(accountID) {
+		hydrated = append(hydrated, m.ID)
+	}
+	s.msgIndex[accountID] = dedupIDs(hydrated, persisted, s.msgIndex[accountID])
 	s.idxLoaded[accountID] = true
+}
+
+func channelsCompatible(want, got string) bool {
+	if want == "" || want == got {
+		return true
+	}
+	return (want == "web" && got == "ai_chat") || (want == "ai_chat" && got == "web")
 }
 
 func (s *Service) persistMsgIndex(accountID string, ids []string) {
@@ -640,7 +743,7 @@ func (s *Service) loadConversationHistory(accountID, channel, conversationID, ex
 		if !ok || msg.Archived || msg.AccountID != accountID || msg.ConversationID != conversationID {
 			continue
 		}
-		if ch != "" && msg.Channel != ch {
+		if !channelsCompatible(ch, msg.Channel) {
 			continue
 		}
 		if msg.Role != "user" && msg.Role != "assistant" {
@@ -685,7 +788,7 @@ func (s *Service) ListMessages(accountID, channel, conversationID string, includ
 		if !includeArchived && msg.Archived {
 			continue
 		}
-		if ch != "" && msg.Channel != ch {
+		if !channelsCompatible(ch, msg.Channel) {
 			continue
 		}
 		if conv != "" && msg.ConversationID != conv {
@@ -711,7 +814,7 @@ func (s *Service) ArchiveSession(accountID, channel, conversationID string) (int
 		if !ok || msg.ConversationID != conversationID {
 			continue
 		}
-		if channel != "" && msg.Channel != channel {
+		if !channelsCompatible(channel, msg.Channel) {
 			continue
 		}
 		if !msg.Archived {
@@ -1087,11 +1190,33 @@ func (s *Service) toolManageMemory(_ context.Context, ac registry.ActionContext,
 }
 
 func (s *Service) toolSystemOverview(_ context.Context, ac registry.ActionContext, _ map[string]any) (any, error) {
-	works := s.Store.ListWorksWall(engine.WallQuery{AccountID: ac.AccountID, PageSize: 1})
+	works := s.Store.ListWorksWall(engine.WallQuery{AccountID: ac.AccountID, PageSize: 5000})
+	movies, tvShows, anime, other := 0, 0, 0, 0
+	for _, w := range works.Items {
+		switch strings.ToLower(strings.TrimSpace(w.MediaType)) {
+		case "movie":
+			movies++
+		case "tv":
+			tvShows++
+		case "anime":
+			anime++
+		default:
+			other++
+		}
+	}
 	jobs := s.Store.ListActiveJobs(ac.AccountID, "")
 	events := s.Store.ListRecentEvents(ac.AccountID, "", 10)
 	return map[string]any{
 		"totalWorks":    works.Total,
+		"movies":        movies,
+		"tvShows":       tvShows,
+		"anime":         anime,
+		"otherWorks":    other,
+		"strmEntries":   s.Store.CountKVByNamespace("strm_entry", ac.AccountID),
+		"strmMappings":  s.Store.CountKVByNamespace("strm_mapping", ac.AccountID),
+		"strmConflicts": s.Store.CountKVByNamespace("strm_conflict", ac.AccountID),
+		"doubanWishes":  s.Store.CountKVByNamespace("douban_wish", ac.AccountID),
+		"memories":      s.CountMemories(ac.AccountID),
 		"activeTasks":   len(jobs),
 		"recentEvents":  len(events),
 		"rehearsalMode": s.rehearsal,

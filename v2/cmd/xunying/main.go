@@ -1241,21 +1241,10 @@ func syncMessagingAccounts(
 		if !ok || raw == nil {
 			continue
 		}
-		var data []byte
-		switch tv := raw.(type) {
-		case string:
-			data = []byte(strings.TrimSpace(tv))
-		default:
-			data, _ = json.Marshal(tv)
-		}
-		if len(data) == 0 {
+		mc, ok := server.ParseMessagingAccountConfig(acc.ID, raw)
+		if !ok {
 			continue
 		}
-		var mc messaging.AccountConfig
-		if json.Unmarshal(data, &mc) != nil {
-			continue
-		}
-		mc.AccountID = acc.ID
 		router.RegisterAccount(mc)
 		if mc.Feishu.Enabled && feishu != nil && feishu.AppID == "" && mc.Feishu.AppID != "" {
 			feishu.AppID = mc.Feishu.AppID
@@ -1417,15 +1406,27 @@ func triggerMediaServerRefreshForAccounts(ctx context.Context, store *engine.Mem
 			continue
 		}
 		var msCfg extensions.MediaServerConfig
-		if eu, _ := m["emby_url"].(string); strings.TrimSpace(eu) != "" {
-			if ek, _ := m["emby_api_key"].(string); strings.TrimSpace(ek) != "" {
-				msCfg.Emby = &extensions.MediaServerEndpoint{URL: eu, APIKey: ek}
-			}
+		eu, _ := m["media_server_emby_url"].(string)
+		if strings.TrimSpace(eu) == "" {
+			eu, _ = m["emby_url"].(string)
 		}
-		if ju, _ := m["jellyfin_url"].(string); strings.TrimSpace(ju) != "" {
-			if jk, _ := m["jellyfin_api_key"].(string); strings.TrimSpace(jk) != "" {
-				msCfg.Jellyfin = &extensions.MediaServerEndpoint{URL: ju, APIKey: jk}
-			}
+		ek, _ := m["media_server_emby_api_key"].(string)
+		if strings.TrimSpace(ek) == "" {
+			ek, _ = m["emby_api_key"].(string)
+		}
+		if strings.TrimSpace(eu) != "" && strings.TrimSpace(ek) != "" {
+			msCfg.Emby = &extensions.MediaServerEndpoint{URL: strings.TrimSpace(eu), APIKey: strings.TrimSpace(ek)}
+		}
+		ju, _ := m["media_server_jellyfin_url"].(string)
+		if strings.TrimSpace(ju) == "" {
+			ju, _ = m["jellyfin_url"].(string)
+		}
+		jk, _ := m["media_server_jellyfin_api_key"].(string)
+		if strings.TrimSpace(jk) == "" {
+			jk, _ = m["jellyfin_api_key"].(string)
+		}
+		if strings.TrimSpace(ju) != "" && strings.TrimSpace(jk) != "" {
+			msCfg.Jellyfin = &extensions.MediaServerEndpoint{URL: strings.TrimSpace(ju), APIKey: strings.TrimSpace(jk)}
 		}
 		if msCfg.Emby == nil && msCfg.Jellyfin == nil {
 			continue
@@ -1545,11 +1546,22 @@ func registerScheduledJobs(hub *registry.Hub, sched *scheduler.Scheduler, d sche
 						}
 						enabled, _ := m["douban_sync_enabled"].(bool)
 						uid, _ := m["douban_uid"].(string)
+						cookie, _ := m["douban_cookie"].(string)
+						if dc, ok := m["douban_wish_config"].(map[string]any); ok && dc != nil {
+							if b, ok := dc["enabled"].(bool); ok {
+								enabled = b
+							}
+							if u, _ := dc["uid"].(string); strings.TrimSpace(u) != "" {
+								uid = u
+							}
+							if c, _ := dc["cookie"].(string); strings.TrimSpace(c) != "" {
+								cookie = c
+							}
+						}
 						uid = strings.TrimSpace(uid)
 						if !enabled || uid == "" {
 							continue
 						}
-						cookie, _ := m["douban_cookie"].(string)
 						mode := extensions.DoubanAuthPublicUID
 						if strings.TrimSpace(cookie) != "" {
 							mode = extensions.DoubanAuthCookie
@@ -1582,31 +1594,76 @@ func registerScheduledJobs(hub *registry.Hub, sched *scheduler.Scheduler, d sche
 							continue
 						}
 						var cfg struct {
-							Enabled         bool   `json:"enabled"`
-							StrmRootDir     string `json:"strmRootDir"`
-							OpenListBaseURL string `json:"openlistBaseUrl"`
-							OpenListToken   string `json:"openlistToken"`
-							OpenListMode    string `json:"openlistAuthMode"`
-							OpenListUser    string `json:"openlistUsername"`
-							OpenListPass    string `json:"openlistPassword"`
+							Enabled                bool   `json:"enabled"`
+							StrmRootDir            string `json:"strmRootDir"`
+							OpenListBaseURL        string `json:"openlistBaseUrl"`
+							OpenListToken          string `json:"openlistToken"`
+							OpenListTokenEncrypted string `json:"openlistTokenEncrypted"`
+							OpenListMode           string `json:"openlistAuthMode"`
+							OpenListUser           string `json:"openlistUsername"`
+							OpenListPass           string `json:"openlistPassword"`
+							OpenListPassEncrypted  string `json:"openlistPasswordEncrypted"`
 						}
 						if json.Unmarshal(kv.Val, &cfg) != nil || !cfg.Enabled || strings.TrimSpace(cfg.OpenListBaseURL) == "" {
 							continue
 						}
-						mapKV, ok := d.store.KVGet("strm_mappings", acc.ID, "list")
-						if !ok || len(mapKV.Val) == 0 {
-							continue
+						decrypt := func(raw string) string {
+							raw = strings.TrimSpace(raw)
+							if raw == "" || !strings.HasPrefix(raw, auth.SecretCipherPrefix) {
+								return raw
+							}
+							for _, sec := range []string{d.cfg.SecretKey, d.cfg.SessionSecret} {
+								if strings.TrimSpace(sec) == "" {
+									continue
+								}
+								if plain, err := auth.DecryptSecret(raw, strings.TrimSpace(sec)); err == nil {
+									return strings.TrimSpace(plain)
+								}
+							}
+							return ""
+						}
+						token := cfg.OpenListToken
+						if token == "" && cfg.OpenListTokenEncrypted != "" {
+							token = decrypt(cfg.OpenListTokenEncrypted)
+						}
+						pass := cfg.OpenListPass
+						if pass == "" && cfg.OpenListPassEncrypted != "" {
+							pass = decrypt(cfg.OpenListPassEncrypted)
 						}
 						var mappings []strm.StrmMapping
-						if json.Unmarshal(mapKV.Val, &mappings) != nil || len(mappings) == 0 {
+						seenMap := make(map[string]bool)
+						if mapKV, ok := d.store.KVGet("strm_mappings", acc.ID, "list"); ok && len(mapKV.Val) > 0 {
+							var saved []strm.StrmMapping
+							if json.Unmarshal(mapKV.Val, &saved) == nil {
+								for _, m := range saved {
+									if m.ID != "" {
+										seenMap[m.ID] = true
+									}
+									mappings = append(mappings, m)
+								}
+							}
+						}
+						for _, mkv := range d.store.ListKVByNamespace("strm_mapping", acc.ID) {
+							var m strm.StrmMapping
+							if json.Unmarshal(mkv.Val, &m) == nil {
+								if m.ID == "" {
+									m.ID = mkv.Key
+								}
+								if !seenMap[m.ID] {
+									seenMap[m.ID] = true
+									mappings = append(mappings, m)
+								}
+							}
+						}
+						if len(mappings) == 0 {
 							continue
 						}
 						ol, err := strm.NewOpenListClient(strm.OpenListConfig{
 							BaseURL:    cfg.OpenListBaseURL,
 							AuthMode:   cfg.OpenListMode,
-							Token:      cfg.OpenListToken,
+							Token:      token,
 							Username:   cfg.OpenListUser,
-							Password:   cfg.OpenListPass,
+							Password:   pass,
 							HTTPClient: d.httpClient,
 						})
 						if err != nil {

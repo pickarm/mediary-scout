@@ -28,14 +28,93 @@ import (
 
 func (s *Server) handleLibraryConfigGet(w http.ResponseWriter, r *http.Request) {
 	acctID := s.effectiveAccountID(r)
-	var configs []map[string]any
+	configs := make([]map[string]any, 0)
+	seen := make(map[string]bool)
 	if kv, ok := s.deps.Store.KVGet("library_config", acctID, "default"); ok && len(kv.Val) > 0 {
-		_ = json.Unmarshal(kv.Val, &configs)
+		var saved []map[string]any
+		if json.Unmarshal(kv.Val, &saved) == nil {
+			for _, cfg := range saved {
+				id := firstStrField(cfg, "id", "configId")
+				if id != "" {
+					seen[id] = true
+				}
+				configs = append(configs, cfg)
+			}
+		}
 	}
-	if configs == nil {
-		configs = []map[string]any{}
+	for _, kv := range s.deps.Store.ListKVByNamespace("library_scan_config", acctID) {
+		var doc map[string]any
+		if json.Unmarshal(kv.Val, &doc) != nil {
+			continue
+		}
+		id := firstStrField(doc, "configId", "id")
+		if id == "" {
+			id = kv.Key
+			doc["id"] = id
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		configs = append(configs, doc)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"configurations": configs, "total": len(configs)})
+}
+
+func (s *Server) handleLibraryManageSummary(w http.ResponseWriter, r *http.Request) {
+	acctID := s.effectiveAccountID(r)
+	configs := make([]map[string]any, 0)
+	seen := make(map[string]bool)
+	if kv, ok := s.deps.Store.KVGet("library_config", acctID, "default"); ok && len(kv.Val) > 0 {
+		var saved []map[string]any
+		if json.Unmarshal(kv.Val, &saved) == nil {
+			for _, cfg := range saved {
+				id := firstStrField(cfg, "id", "configId")
+				if id != "" {
+					seen[id] = true
+				}
+				configs = append(configs, cfg)
+			}
+		}
+	}
+	for _, kv := range s.deps.Store.ListKVByNamespace("library_scan_config", acctID) {
+		var doc map[string]any
+		if json.Unmarshal(kv.Val, &doc) != nil {
+			continue
+		}
+		id := firstStrField(doc, "configId", "id")
+		if id == "" {
+			id = kv.Key
+			doc["id"] = id
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		configs = append(configs, doc)
+	}
+	scans := s.listAccountJobs(r.Context(), acctID, "library_scan")
+	recentScans := scans
+	if len(recentScans) > 15 {
+		recentScans = recentScans[:15]
+	}
+	if recentScans == nil {
+		recentScans = []*engine.Job{}
+	}
+	files := s.listAccountFiles(r.Context(), acctID, "")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configurations":      configs,
+		"configCount":         len(configs),
+		"recentScans":         recentScans,
+		"scanTaskCount":       len(scans),
+		"fileCount":           len(files),
+		"identificationCount": s.deps.Store.CountKVByNamespace("library_identification", acctID),
+		"orgOpCount":          s.deps.Store.CountKVByNamespace("library_org_op", acctID),
+		"autoOrgCount":        s.deps.Store.CountKVByNamespace("library_auto_org_item", acctID),
+		"namingDirCount":      s.deps.Store.CountKVByNamespace("library_naming_dir", acctID),
+		"namingFileCount":     s.deps.Store.CountKVByNamespace("library_naming_file", acctID),
+		"templates":           s.loadLibraryTemplates(acctID),
+	})
 }
 
 func (s *Server) handleLibraryConfigSave(w http.ResponseWriter, r *http.Request) {
@@ -671,14 +750,29 @@ func (s *Server) handleScanTaskOrgOpRun(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleLibraryOrgHistory(w http.ResponseWriter, r *http.Request) {
 	acctID := s.effectiveAccountID(r)
-	var history []map[string]any
+	history := make([]map[string]any, 0)
 	if kv, ok := s.deps.Store.KVGet("library_org_history", acctID, "list"); ok && len(kv.Val) > 0 {
-		_ = json.Unmarshal(kv.Val, &history)
+		var saved []map[string]any
+		if json.Unmarshal(kv.Val, &saved) == nil {
+			history = append(history, saved...)
+		}
 	}
-	if history == nil {
-		history = []map[string]any{}
+	legacyOps := s.deps.Store.ListKVByNamespace("library_org_op", acctID)
+	total := len(history) + len(legacyOps)
+	limit := parseIntOr(r.URL.Query().Get("limit"), 50)
+	if limit > 200 {
+		limit = 200
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"history": history, "total": len(history)})
+	for _, kv := range legacyOps {
+		if len(history) >= limit {
+			break
+		}
+		var op map[string]any
+		if json.Unmarshal(kv.Val, &op) == nil {
+			history = append(history, op)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"history": history, "total": total})
 }
 
 func (s *Server) handleLibraryOrganizedIndexGet(w http.ResponseWriter, r *http.Request) {
@@ -980,23 +1074,59 @@ func (s *Server) handleLibraryTrackingSave(w http.ResponseWriter, r *http.Reques
 // 二、STRM 与刮削真接线
 // ============================================================================
 
+// decryptStoredSecret 解密老库或 v2 的 enc:v1: 密文；非 enc:v1: 前缀原样返回。
+// 所有候选主密钥均解密失败时返回空字符串，绝不把密文当明文发往外部。
+func (s *Server) decryptStoredSecret(ctx context.Context, raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	if !strings.HasPrefix(val, auth.SecretCipherPrefix) {
+		return val
+	}
+	candidates := []string{
+		s.masterSecret(ctx),
+		s.sessionSecret(ctx),
+		s.deps.Config.SecretKey,
+		s.deps.Config.SessionSecret,
+	}
+	seen := make(map[string]bool, len(candidates))
+	for _, sec := range candidates {
+		sec = strings.TrimSpace(sec)
+		if sec == "" || seen[sec] {
+			continue
+		}
+		seen[sec] = true
+		if plain, err := auth.DecryptSecret(val, sec); err == nil {
+			return strings.TrimSpace(plain)
+		}
+	}
+	return ""
+}
+
 type strmSettingsDoc struct {
-	Enabled              bool    `json:"enabled"`
-	StrmRootDir          string  `json:"strmRootDir"`
-	OpenListBaseURL      string  `json:"openlistBaseUrl"`
-	OpenListAuthMode     string  `json:"openlistAuthMode"`
-	OpenListToken        string  `json:"openlistToken,omitempty"`
-	OpenListUsername     string  `json:"openlistUsername,omitempty"`
-	OpenListPassword     string  `json:"openlistPassword,omitempty"`
-	PlayURLPrefix        string  `json:"playUrlPrefix,omitempty"`
-	URLEncodingMode      string  `json:"urlEncodingMode,omitempty"`
-	WebhookSecret        string  `json:"webhookSecret,omitempty"`
-	DeleteBatchFuseCount int     `json:"deleteBatchFuseCount,omitempty"`
-	AbortThresholdCount  int     `json:"abortThresholdCount,omitempty"`
-	AbortThresholdRatio  float64 `json:"abortThresholdRatio,omitempty"`
+	Enabled               bool            `json:"enabled"`
+	StrmRootDir           string          `json:"strmRootDir"`
+	OpenListBaseURL       string          `json:"openlistBaseUrl"`
+	OpenListAuthMode      string          `json:"openlistAuthMode"`
+	OpenListToken         string          `json:"openlistToken,omitempty"`
+	OpenListUsername      string          `json:"openlistUsername,omitempty"`
+	OpenListPassword      string          `json:"openlistPassword,omitempty"`
+	PlayURLPrefix         string          `json:"playUrlPrefix,omitempty"`
+	URLEncodingMode       string          `json:"urlEncodingMode,omitempty"`
+	WebhookSecret         string          `json:"webhookSecret,omitempty"`
+	DeleteSyncMode        string          `json:"deleteSyncMode,omitempty"`
+	DeleteDelaySeconds    int             `json:"deleteDelaySeconds,omitempty"`
+	DeleteBatchFuseCount  int             `json:"deleteBatchFuseCount,omitempty"`
+	AbortThresholdCount   int             `json:"abortThresholdCount,omitempty"`
+	AbortThresholdRatio   float64         `json:"abortThresholdRatio,omitempty"`
+	DailyReconcileEnabled bool            `json:"dailyReconcileEnabled,omitempty"`
+	DailyReconcileHour    int             `json:"dailyReconcileHour,omitempty"`
+	ScraperConfig         json.RawMessage `json:"scraperConfig,omitempty"`
 }
 
 func (s *Server) loadStrmSettingsDoc(acctID string) strmSettingsDoc {
+	ctx := context.Background()
 	doc := strmSettingsDoc{
 		StrmRootDir:          s.deps.Config.StrmRootDir,
 		URLEncodingMode:      strm.URLEncodingSegment,
@@ -1005,13 +1135,40 @@ func (s *Server) loadStrmSettingsDoc(acctID string) strmSettingsDoc {
 		AbortThresholdRatio:  strm.DefaultAbortThresholdRatio,
 	}
 	if kv, ok := s.deps.Store.KVGet("account_setting", acctID, "strm_local_root_dir"); ok {
-		var custom string
-		if json.Unmarshal(kv.Val, &custom) == nil && custom != "" {
+		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
+			doc.StrmRootDir = custom
+		}
+	} else if kv, ok := s.deps.Store.KVGet("app_setting", "", "strm_local_root_dir"); ok {
+		if custom := parseSessionSecretJSON(kv.Val); custom != "" {
 			doc.StrmRootDir = custom
 		}
 	}
 	if kv, ok := s.deps.Store.KVGet("strm_settings", acctID, "default"); ok && len(kv.Val) > 0 {
 		_ = json.Unmarshal(kv.Val, &doc)
+		var legacy struct {
+			OpenListTokenEncrypted     string  `json:"openlistTokenEncrypted"`
+			OpenListPasswordEncrypted  string  `json:"openlistPasswordEncrypted"`
+			EmbyWebhookSecretEncrypted string  `json:"embyWebhookSecretEncrypted"`
+			CloudMissingAbortCount     int     `json:"cloudMissingAbortThresholdCount"`
+			CloudMissingAbortRatio     float64 `json:"cloudMissingAbortThresholdRatio"`
+		}
+		if json.Unmarshal(kv.Val, &legacy) == nil {
+			if doc.OpenListToken == "" && legacy.OpenListTokenEncrypted != "" {
+				doc.OpenListToken = s.decryptStoredSecret(ctx, legacy.OpenListTokenEncrypted)
+			}
+			if doc.OpenListPassword == "" && legacy.OpenListPasswordEncrypted != "" {
+				doc.OpenListPassword = s.decryptStoredSecret(ctx, legacy.OpenListPasswordEncrypted)
+			}
+			if doc.WebhookSecret == "" && legacy.EmbyWebhookSecretEncrypted != "" {
+				doc.WebhookSecret = s.decryptStoredSecret(ctx, legacy.EmbyWebhookSecretEncrypted)
+			}
+			if legacy.CloudMissingAbortCount > 0 {
+				doc.AbortThresholdCount = legacy.CloudMissingAbortCount
+			}
+			if legacy.CloudMissingAbortRatio > 0 && legacy.CloudMissingAbortRatio <= 1 {
+				doc.AbortThresholdRatio = legacy.CloudMissingAbortRatio
+			}
+		}
 		if doc.StrmRootDir == "" {
 			doc.StrmRootDir = s.deps.Config.StrmRootDir
 		}
@@ -1034,12 +1191,32 @@ func (s *Server) loadStrmSettings(acctID string) strm.StrmSettings {
 }
 
 func (s *Server) loadStrmMappings(acctID string) []strm.StrmMapping {
-	var list []strm.StrmMapping
+	seen := make(map[string]bool)
+	list := make([]strm.StrmMapping, 0)
 	if kv, ok := s.deps.Store.KVGet("strm_mappings", acctID, "list"); ok && len(kv.Val) > 0 {
-		_ = json.Unmarshal(kv.Val, &list)
+		var saved []strm.StrmMapping
+		if json.Unmarshal(kv.Val, &saved) == nil {
+			for _, m := range saved {
+				if m.ID != "" {
+					seen[m.ID] = true
+				}
+				list = append(list, m)
+			}
+		}
 	}
-	if list == nil {
-		list = []strm.StrmMapping{}
+	for _, kv := range s.deps.Store.ListKVByNamespace("strm_mapping", acctID) {
+		var m strm.StrmMapping
+		if json.Unmarshal(kv.Val, &m) != nil {
+			continue
+		}
+		if m.ID == "" {
+			m.ID = kv.Key
+		}
+		if seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		list = append(list, m)
 	}
 	return list
 }
@@ -1055,14 +1232,48 @@ func (s *Server) loadStrmDeleteEvents(acctID string) []map[string]any {
 	return list
 }
 
+func (s *Server) listMergedStrmConflicts(acctID, identityKey string) []strm.StrmConflict {
+	seen := make(map[string]bool)
+	out := make([]strm.StrmConflict, 0)
+	for _, c := range s.deps.StrmStore.ListConflicts(acctID, identityKey) {
+		if c.ID != "" {
+			seen[c.ID] = true
+		}
+		out = append(out, c)
+	}
+	for _, kv := range s.deps.Store.ListKVByNamespace("strm_conflict", acctID) {
+		var c strm.StrmConflict
+		if json.Unmarshal(kv.Val, &c) != nil {
+			continue
+		}
+		if c.ID == "" {
+			c.ID = kv.Key
+		}
+		if identityKey != "" && c.IdentityKey != identityKey {
+			continue
+		}
+		if seen[c.ID] {
+			continue
+		}
+		seen[c.ID] = true
+		out = append(out, c)
+	}
+	return out
+}
+
 func (s *Server) handleStrmOverview(w http.ResponseWriter, r *http.Request) {
 	acctID := s.effectiveAccountID(r)
 	doc := s.loadStrmSettingsDoc(acctID)
-	entries := s.deps.StrmStore.ListActiveEntries(acctID, "")
-	conflicts := s.deps.StrmStore.ListConflicts(acctID, "")
+	memEntries := s.deps.StrmStore.ListActiveEntries(acctID, "")
+	kvEntryCount := s.deps.Store.CountKVByNamespace("strm_entry", acctID)
+	entryCount := len(memEntries)
+	if kvEntryCount > entryCount {
+		entryCount = kvEntryCount
+	}
+	conflicts := s.listMergedStrmConflicts(acctID, "")
 	pendingConflicts := 0
 	for _, c := range conflicts {
-		if c.Status == "pending" {
+		if strings.EqualFold(c.Status, "pending") || strings.EqualFold(c.Status, "open") {
 			pendingConflicts++
 		}
 	}
@@ -1075,32 +1286,71 @@ func (s *Server) handleStrmOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	mappings := s.loadStrmMappings(acctID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":          doc.Enabled,
-		"strmRootDir":      doc.StrmRootDir,
-		"mappings":         len(mappings),
-		"entries":          len(entries),
-		"conflicts":        pendingConflicts,
-		"totalConflicts":   len(conflicts),
-		"deleteFuses":      fuses,
-		"deleteEventCount": len(delEvents),
+		"enabled":             doc.Enabled,
+		"strmRootDir":         doc.StrmRootDir,
+		"openlistBaseUrl":     doc.OpenListBaseURL,
+		"openlistAuthMode":    doc.OpenListAuthMode,
+		"hasOpenListToken":    strings.TrimSpace(doc.OpenListToken) != "",
+		"playUrlPrefix":       doc.PlayURLPrefix,
+		"deleteSyncMode":      doc.DeleteSyncMode,
+		"mappings":            len(mappings),
+		"entries":             entryCount,
+		"conflicts":           pendingConflicts,
+		"totalConflicts":      len(conflicts),
+		"scrapeCount":         s.deps.Store.CountKVByNamespace("strm_scrape", acctID),
+		"dirIndexCount":       s.deps.Store.CountKVByNamespace("strm_dir_index", acctID),
+		"deleteFuses":         fuses,
+		"deleteEventCount":    len(delEvents),
 	})
 }
 
 func (s *Server) handleStrmSettingsGet(w http.ResponseWriter, r *http.Request) {
 	acctID := s.effectiveAccountID(r)
 	doc := s.loadStrmSettingsDoc(acctID)
-	// 返回脱敏副本
+	// 返回严格脱敏副本（绝不回传明文或 enc:v1: 密文）
+	hasToken := strings.TrimSpace(doc.OpenListToken) != ""
+	hasPwd := strings.TrimSpace(doc.OpenListPassword) != ""
+	hasWebhook := strings.TrimSpace(doc.WebhookSecret) != ""
 	safe := doc
-	if safe.OpenListToken != "" {
+	if hasToken {
 		safe.OpenListToken = auth.MaskSecret(safe.OpenListToken)
 	}
-	if safe.OpenListPassword != "" {
+	if hasPwd {
 		safe.OpenListPassword = auth.MaskSecret(safe.OpenListPassword)
 	}
-	if safe.WebhookSecret != "" {
+	if hasWebhook {
 		safe.WebhookSecret = auth.MaskSecret(safe.WebhookSecret)
 	}
-	writeJSON(w, http.StatusOK, safe)
+	var safeScraper any
+	if len(safe.ScraperConfig) > 0 {
+		var parsed any
+		if json.Unmarshal(safe.ScraperConfig, &parsed) == nil {
+			safeScraper = redactSettingsAny(parsed, s.collectRedactedKeySet())
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":               safe.Enabled,
+		"strmRootDir":           safe.StrmRootDir,
+		"openlistBaseUrl":       safe.OpenListBaseURL,
+		"openlistAuthMode":      safe.OpenListAuthMode,
+		"openlistToken":         safe.OpenListToken,
+		"openlistUsername":      safe.OpenListUsername,
+		"openlistPassword":      safe.OpenListPassword,
+		"playUrlPrefix":         safe.PlayURLPrefix,
+		"urlEncodingMode":       safe.URLEncodingMode,
+		"webhookSecret":         safe.WebhookSecret,
+		"deleteSyncMode":        safe.DeleteSyncMode,
+		"deleteDelaySeconds":    safe.DeleteDelaySeconds,
+		"deleteBatchFuseCount":  safe.DeleteBatchFuseCount,
+		"abortThresholdCount":   safe.AbortThresholdCount,
+		"abortThresholdRatio":   safe.AbortThresholdRatio,
+		"dailyReconcileEnabled": safe.DailyReconcileEnabled,
+		"dailyReconcileHour":    safe.DailyReconcileHour,
+		"scraperConfig":         safeScraper,
+		"hasOpenListToken":      hasToken,
+		"hasOpenListPassword":   hasPwd,
+		"hasWebhookSecret":      hasWebhook,
+	})
 }
 
 func (s *Server) handleStrmSettingsSave(w http.ResponseWriter, r *http.Request) {
@@ -1188,6 +1438,7 @@ func (s *Server) handleStrmMappingCreate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存 STRM 映射失败: " + err.Error()})
 		return
 	}
+	_ = s.persistKV(r.Context(), "strm_mapping", acctID, m.ID, m, nil)
 	s.deps.StrmEngine.RegisterMappings(m)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mapping": m})
 }
@@ -1226,6 +1477,7 @@ func (s *Server) handleStrmMappingUpdate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "更新 STRM 映射失败: " + err.Error()})
 		return
 	}
+	_ = s.persistKV(r.Context(), "strm_mapping", acctID, patch.ID, patch, nil)
 	s.deps.StrmEngine.RegisterMappings(patch)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mapping": patch})
 }
@@ -1248,6 +1500,7 @@ func (s *Server) handleStrmMappingDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_ = s.persistKV(r.Context(), "strm_mappings", acctID, "list", next, nil)
+	s.deps.Store.KVDelete("strm_mapping", acctID, id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deletedId": id})
 }
 
@@ -1277,11 +1530,17 @@ func (s *Server) handleStrmMappingsAutoAlign(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleStrmConflictsGet(w http.ResponseWriter, r *http.Request) {
 	acctID := s.effectiveAccountID(r)
-	conflicts := s.deps.StrmStore.ListConflicts(acctID, strings.TrimSpace(r.URL.Query().Get("identityKey")))
-	if conflicts == nil {
-		conflicts = []strm.StrmConflict{}
+	all := s.listMergedStrmConflicts(acctID, strings.TrimSpace(r.URL.Query().Get("identityKey")))
+	total := len(all)
+	limit := parseIntOr(r.URL.Query().Get("limit"), 50)
+	if limit > 500 {
+		limit = 500
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"conflicts": conflicts, "total": len(conflicts)})
+	out := all
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conflicts": out, "total": total})
 }
 
 func (s *Server) handleStrmConflictResolve(w http.ResponseWriter, r *http.Request) {
@@ -1946,6 +2205,48 @@ func (s *Server) handleCheckinRun(w http.ResponseWriter, r *http.Request) {
 // 五、Emby / Jellyfin 真实库存审计真接线（双重 403 拦截）
 // ============================================================================
 
+func (s *Server) resolveMediaServerCreds(acctID, preferredKind string) (extensions.MediaServerAuditKind, string, string, []map[string]any) {
+	configured := make([]map[string]any, 0)
+	var embyURL, embyKey, jfURL, jfKey, subURL, subKey, subKind string
+	if acc, ok := s.deps.Store.GetAccount(acctID); ok && len(acc.Settings) > 0 {
+		var m map[string]any
+		if json.Unmarshal(acc.Settings, &m) == nil {
+			embyURL = firstStrField(m, "media_server_emby_url", "emby_url")
+			embyKey = firstStrField(m, "media_server_emby_api_key", "emby_api_key")
+			jfURL = firstStrField(m, "media_server_jellyfin_url", "jellyfin_url")
+			jfKey = firstStrField(m, "media_server_jellyfin_api_key", "jellyfin_api_key")
+			if ms, ok := m["media_server"].(map[string]any); ok {
+				subURL = firstStrField(ms, "baseUrl", "url")
+				subKey = firstStrField(ms, "apiKey")
+				subKind = firstStrField(ms, "kind")
+			}
+		}
+	}
+	if embyURL != "" {
+		configured = append(configured, map[string]any{"kind": "emby", "baseUrl": embyURL, "configured": embyKey != ""})
+	}
+	if jfURL != "" {
+		configured = append(configured, map[string]any{"kind": "jellyfin", "baseUrl": jfURL, "configured": jfKey != ""})
+	}
+	if strings.EqualFold(preferredKind, "jellyfin") && jfURL != "" && jfKey != "" {
+		return extensions.AuditServerJellyfin, jfURL, jfKey, configured
+	}
+	if embyURL != "" && embyKey != "" {
+		return extensions.AuditServerEmby, embyURL, embyKey, configured
+	}
+	if jfURL != "" && jfKey != "" {
+		return extensions.AuditServerJellyfin, jfURL, jfKey, configured
+	}
+	if subURL != "" && subKey != "" {
+		k := extensions.AuditServerEmby
+		if strings.EqualFold(subKind, "jellyfin") {
+			k = extensions.AuditServerJellyfin
+		}
+		return k, subURL, subKey, configured
+	}
+	return extensions.AuditServerEmby, "", "", configured
+}
+
 func (s *Server) handleAuditGet(w http.ResponseWriter, r *http.Request) {
 	acctID := s.effectiveAccountID(r)
 	var report any
@@ -1961,11 +2262,13 @@ func (s *Server) handleAuditGet(w http.ResponseWriter, r *http.Request) {
 			items = append(items, arr...)
 		}
 	}
+	_, _, _, configured := s.resolveMediaServerCreds(acctID, "")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"rehearsal": s.deps.Config.RehearsalMode,
-		"report":    report,
-		"items":     items,
-		"total":     len(items),
+		"rehearsal":         s.deps.Config.RehearsalMode,
+		"configuredServers": configured,
+		"report":            report,
+		"items":             items,
+		"total":             len(items),
 	})
 }
 
@@ -1985,34 +2288,21 @@ func (s *Server) handleAuditRun(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 	}
-	// 兜底从账号设置读取媒体服务器地址与密钥
-	if body.BaseURL == "" || body.APIKey == "" {
-		if acc, ok := s.deps.Store.GetAccount(acctID); ok && len(acc.Settings) > 0 {
-			var m map[string]any
-			if json.Unmarshal(acc.Settings, &m) == nil {
-				if body.BaseURL == "" {
-					body.BaseURL = firstStrField(m, "emby_url", "jellyfin_url")
-				}
-				if body.APIKey == "" {
-					body.APIKey = firstStrField(m, "emby_api_key", "jellyfin_api_key")
-				}
-				if ms, ok := m["media_server"].(map[string]any); ok {
-					if body.BaseURL == "" {
-						body.BaseURL = firstStrField(ms, "baseUrl", "url")
-					}
-					if body.APIKey == "" {
-						body.APIKey = firstStrField(ms, "apiKey")
-					}
-					if body.ServerKind == "" {
-						body.ServerKind = firstStrField(ms, "kind")
-					}
-				}
-			}
-		}
-	}
 	kind := extensions.AuditServerEmby
 	if strings.EqualFold(body.ServerKind, "jellyfin") {
 		kind = extensions.AuditServerJellyfin
+	}
+	if body.BaseURL == "" || body.APIKey == "" {
+		resKind, resURL, resKey, _ := s.resolveMediaServerCreds(acctID, body.ServerKind)
+		if body.BaseURL == "" {
+			body.BaseURL = resURL
+		}
+		if body.APIKey == "" {
+			body.APIKey = resKey
+		}
+		if body.ServerKind == "" {
+			kind = resKind
+		}
 	}
 
 	now := time.Now()
@@ -2190,6 +2480,204 @@ func (s *Server) handleHDHiveOAuthCallback(w http.ResponseWriter, r *http.Reques
 		s.deps.Store.KVDelete("oauth_state", acctID, "hdhive:"+state)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ============================================================================
+// 七、豆瓣想看总览与核心插件只读连通探活
+// ============================================================================
+
+func (s *Server) handleDoubanWishGet(w http.ResponseWriter, r *http.Request) {
+	acctID := s.effectiveAccountID(r)
+	cfgOut := map[string]any{"enabled": false, "hasCookie": false}
+	if acc, ok := s.deps.Store.GetAccount(acctID); ok && len(acc.Settings) > 0 {
+		var m map[string]any
+		if json.Unmarshal(acc.Settings, &m) == nil {
+			if raw, exists := m["douban_wish_config"].(map[string]any); exists && raw != nil {
+				hasCk := strings.TrimSpace(firstStrField(raw, "cookie")) != ""
+				for k, v := range raw {
+					if strings.EqualFold(k, "cookie") {
+						if hasCk {
+							cfgOut["cookie"] = auth.MaskSecret(firstStrField(raw, "cookie"))
+						}
+						continue
+					}
+					cfgOut[k] = v
+				}
+				cfgOut["hasCookie"] = hasCk
+			}
+		}
+	}
+	all := s.deps.Store.ListKVByNamespace("douban_wish", acctID)
+	statusCounts := make(map[string]int)
+	items := make([]map[string]any, 0, min(30, len(all)))
+	limit := parseIntOr(r.URL.Query().Get("limit"), 30)
+	if limit > 100 {
+		limit = 100
+	}
+	for _, kv := range all {
+		var doc map[string]any
+		if json.Unmarshal(kv.Val, &doc) != nil {
+			continue
+		}
+		st := firstStrField(doc, "status")
+		if st == "" {
+			st = "unknown"
+		}
+		statusCounts[st]++
+		if len(items) < limit {
+			items = append(items, doc)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":       cfgOut,
+		"total":        len(all),
+		"statusCounts": statusCounts,
+		"items":        items,
+	})
+}
+
+func (s *Server) handlePluginTest(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Config.RehearsalMode {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "演练模式已禁用外部服务连通性测试"})
+		return
+	}
+	pluginID := strings.TrimSpace(chi.URLParam(r, "id"))
+	acctID := s.effectiveAccountID(r)
+	settings := map[string]any{}
+	if acc, ok := s.deps.Store.GetAccount(acctID); ok && len(acc.Settings) > 0 {
+		_ = json.Unmarshal(acc.Settings, &settings)
+	}
+	start := time.Now()
+	probeCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+
+	client := s.deps.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 12 * time.Second}
+	}
+
+	reply := func(ok bool, msg string) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        ok,
+			"pluginId":  pluginID,
+			"latencyMs": time.Since(start).Milliseconds(),
+			"message":   msg,
+		})
+	}
+
+	doGET := func(rawURL string, headers map[string]string) (int, error) {
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return 0, err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+
+	switch pluginID {
+	case "media_server":
+		kind, baseURL, apiKey, _ := s.resolveMediaServerCreds(acctID, "")
+		if baseURL == "" || apiKey == "" {
+			reply(false, "尚未配置 Emby/Jellyfin 服务地址与 API Key")
+			return
+		}
+		target := strings.TrimRight(baseURL, "/") + "/System/Info"
+		code, err := doGET(target, map[string]string{"X-Emby-Token": apiKey})
+		if err != nil {
+			reply(false, fmt.Sprintf("连接 %s 失败: %v", kind, err))
+			return
+		}
+		if code >= 200 && code < 300 {
+			reply(true, fmt.Sprintf("%s 连通正常（HTTP %d）", kind, code))
+			return
+		}
+		reply(false, fmt.Sprintf("%s 返回状态 HTTP %d", kind, code))
+	case "prowlarr":
+		baseURL := strings.TrimRight(firstStrField(settings, "prowlarr_base_url"), "/")
+		apiKey := firstStrField(settings, "prowlarr_api_key")
+		if baseURL == "" || apiKey == "" {
+			reply(false, "尚未配置 Prowlarr 服务地址与 API Key")
+			return
+		}
+		code, err := doGET(baseURL+"/api/v1/system/status", map[string]string{"X-Api-Key": apiKey})
+		if err != nil {
+			reply(false, fmt.Sprintf("连接 Prowlarr 失败: %v", err))
+			return
+		}
+		if code >= 200 && code < 300 {
+			reply(true, fmt.Sprintf("Prowlarr 连通正常（HTTP %d）", code))
+			return
+		}
+		reply(false, fmt.Sprintf("Prowlarr 返回状态 HTTP %d", code))
+	case "pansou":
+		candidates := []string{}
+		if u := strings.TrimRight(firstStrField(settings, "pansou_base_url"), "/"); u != "" {
+			candidates = append(candidates, u)
+		} else {
+			candidates = append(candidates, "http://media-track-pansou-1:8888", "https://so.252035.xyz")
+		}
+		var lastErr string
+		for _, base := range candidates {
+			code, err := doGET(base, nil)
+			if err == nil && code >= 200 && code < 400 {
+				reply(true, fmt.Sprintf("PanSou 连通正常：%s（HTTP %d）", base, code))
+				return
+			}
+			if err != nil {
+				lastErr = fmt.Sprintf("%s: %v", base, err)
+			} else {
+				lastErr = fmt.Sprintf("%s: HTTP %d", base, code)
+			}
+		}
+		reply(false, "PanSou 探测失败（"+lastErr+"）")
+	case "llm":
+		baseURL := strings.TrimRight(firstStrField(settings, "llm_base_url"), "/")
+		apiKey := firstStrField(settings, "llm_api_key")
+		if baseURL == "" {
+			baseURL = strings.TrimRight(s.deps.Config.AgentModelBaseURL, "/")
+		}
+		if apiKey == "" {
+			apiKey = s.deps.Config.AgentModelAPIKey
+		}
+		if baseURL == "" {
+			reply(false, "尚未配置 LLM Base URL")
+			return
+		}
+		hdr := map[string]string{}
+		if apiKey != "" {
+			hdr["Authorization"] = "Bearer " + apiKey
+		}
+		code, err := doGET(baseURL+"/models", hdr)
+		if err != nil {
+			reply(false, fmt.Sprintf("连接 LLM 服务失败: %v", err))
+			return
+		}
+		if code >= 200 && code < 300 {
+			reply(true, fmt.Sprintf("LLM 接口连通正常（HTTP %d）", code))
+			return
+		}
+		reply(false, fmt.Sprintf("LLM 接口返回 HTTP %d", code))
+	case "tmdb":
+		if s.deps.TMDB == nil {
+			reply(false, "TMDB 客户端未初始化")
+			return
+		}
+		items, err := s.deps.TMDB.SearchMulti(probeCtx, "Dune", 5)
+		if err != nil {
+			reply(false, fmt.Sprintf("TMDB 探测失败: %v", err))
+			return
+		}
+		reply(true, fmt.Sprintf("TMDB 连通正常，测试检索返回 %d 条结果", len(items)))
+	default:
+		reply(false, "当前插件暂不支持在线只读探活: "+pluginID)
+	}
 }
 
 var _ = sort.Strings

@@ -257,6 +257,55 @@ function LibraryManagePane() {
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [lastResult, setLastResult] = useState<Record<string, unknown> | null>(null);
   const [template, setTemplate] = useState("{title} ({year})/Season {season:02}/{title}.S{season:02}E{episode:02}{ext}");
+  const [summary, setSummary] = useState<{
+    configCount: number;
+    scanTaskCount: number;
+    fileCount: number;
+    identificationCount: number;
+    orgOpCount: number;
+    autoOrgCount: number;
+    configurations: Array<Record<string, unknown>>;
+    recentScans: Array<Record<string, unknown>>;
+  } | null>(null);
+  const [dupSummary, setDupSummary] = useState<{ total: number; redundantFileCount: number; reclaimableBytes: number } | null>(null);
+
+  const loadSummary = useCallback(async () => {
+    const [sumRes, tplRes, dupRes] = await Promise.all([
+      apiFetch<Record<string, unknown>>("/api/library/manage/summary"),
+      apiFetch<{ templates?: { episodeFile?: string } }>("/api/library/template"),
+      apiFetch<{ total?: number; redundantFileCount?: number; reclaimableBytes?: number }>("/api/library/quality-duplicates"),
+    ]);
+    if (sumRes.ok && sumRes.data) {
+      setSummary({
+        configCount: Number(sumRes.data.configCount ?? 0),
+        scanTaskCount: Number(sumRes.data.scanTaskCount ?? 0),
+        fileCount: Number(sumRes.data.fileCount ?? 0),
+        identificationCount: Number(sumRes.data.identificationCount ?? 0),
+        orgOpCount: Number(sumRes.data.orgOpCount ?? 0),
+        autoOrgCount: Number(sumRes.data.autoOrgCount ?? 0),
+        configurations: Array.isArray(sumRes.data.configurations)
+          ? (sumRes.data.configurations as Array<Record<string, unknown>>)
+          : [],
+        recentScans: Array.isArray(sumRes.data.recentScans)
+          ? (sumRes.data.recentScans as Array<Record<string, unknown>>)
+          : [],
+      });
+    }
+    if (tplRes.ok && tplRes.data?.templates?.episodeFile) {
+      setTemplate(tplRes.data.templates.episodeFile);
+    }
+    if (dupRes.ok && dupRes.data) {
+      setDupSummary({
+        total: Number(dupRes.data.total ?? 0),
+        redundantFileCount: Number(dupRes.data.redundantFileCount ?? 0),
+        reclaimableBytes: Number(dupRes.data.reclaimableBytes ?? 0),
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary]);
 
   const trigger = async (actionPath: string, label: string, payload?: unknown) => {
     setBusyPath(actionPath);
@@ -317,6 +366,33 @@ function LibraryManagePane() {
         <div class={`alert ${feedback.kind === "ok" ? "alert-ok" : "alert-err"}`}>{feedback.text}</div>
       )}
 
+      {summary && (
+        <div class="stat-grid">
+          <div class="stat-card">
+            <div class="stat-label">扫描配置 / 任务</div>
+            <div class="stat-value">{summary.configCount} / {summary.scanTaskCount}</div>
+            <div class="stat-sub">已迁移全部历史配置</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">索引文件节点</div>
+            <div class="stat-value">{summary.fileCount.toLocaleString()}</div>
+            <div class="stat-sub">跨盘统一去重视图</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">识别匹配记录</div>
+            <div class="stat-value">{summary.identificationCount.toLocaleString()}</div>
+            <div class="stat-sub">自动整理操作 {summary.orgOpCount.toLocaleString()} 条</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">画质重复组</div>
+            <div class="stat-value">{dupSummary ? dupSummary.total : "—"}</div>
+            <div class="stat-sub">
+              {dupSummary ? `冗余 ${dupSummary.redundantFileCount} 项 · 可释放 ${formatBytes(dupSummary.reclaimableBytes)}` : "统计中..."}
+            </div>
+          </div>
+        </div>
+      )}
+
       {active === "scan" && (
         <section class="card col">
           <div class="row" style={{ justifyContent: "space-between" }}>
@@ -333,6 +409,34 @@ function LibraryManagePane() {
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
             基于 O(1) 目录指纹哈希短路跳过未变动目录，仅增量拉取变更文件节点并落入 PostgreSQL。
           </p>
+          {summary && summary.configurations.length > 0 && (
+            <div class="col" style={{ gap: "6px", marginTop: "6px" }}>
+              <div class="field-label">已配置的扫描任务（{summary.configurations.length}）</div>
+              {summary.configurations.map((c, idx) => (
+                <div key={idx} class="switch-row">
+                  <div class="mono" style={{ fontSize: "12px" }}>
+                    {String(c.connectedStorageId ?? c.rawStorageId ?? "默认网盘")} · 配置 {String(c.configId ?? c.id ?? idx + 1).slice(0, 16)}
+                  </div>
+                  <span class="tag tag-ok">已加载</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {summary && summary.recentScans.length > 0 && (
+            <div class="col" style={{ gap: "6px", marginTop: "6px" }}>
+              <div class="field-label">近期扫描历史（{summary.recentScans.length}）</div>
+              {summary.recentScans.slice(0, 6).map((j, idx) => (
+                <div key={idx} class="switch-row">
+                  <div class="mono" style={{ fontSize: "12px" }}>
+                    {String(j.id ?? "").slice(0, 22)} · {String(j.driveId ?? "")}
+                  </div>
+                  <span class={`tag ${String(j.status) === "completed" || String(j.status) === "succeeded" ? "tag-ok" : "tag-cyan"}`}>
+                    {String(j.status ?? "unknown")}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
       {active === "identify" && (
@@ -556,6 +660,12 @@ function LibraryToolsPane() {
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
   const [calendar, setCalendar] = useState<CheckinCalendarView | null>(null);
   const [calLoading, setCalLoading] = useState(true);
+  const [strmOverview, setStrmOverview] = useState<Record<string, unknown> | null>(null);
+  const [strmMappings, setStrmMappings] = useState<Array<Record<string, unknown>>>([]);
+  const [strmConflicts, setStrmConflicts] = useState<{ total: number; items: Array<Record<string, unknown>> }>({ total: 0, items: [] });
+  const [auditInfo, setAuditInfo] = useState<{ configuredServers: Array<{ kind: string; baseUrl: string; configured: boolean }>; total: number } | null>(null);
+  const [doubanInfo, setDoubanInfo] = useState<{ total: number; items: Array<Record<string, unknown>> } | null>(null);
+  const [lifeStatus, setLifeStatus] = useState<Record<string, unknown> | null>(null);
 
   const fallbackDates = useMemo<CheckinCalendarDay[]>(() => {
     const out: CheckinCalendarDay[] = [];
@@ -578,9 +688,44 @@ function LibraryToolsPane() {
     }
   }, []);
 
+  const loadOverviewData = useCallback(async () => {
+    const [ovRes, mapRes, cfRes, audRes, dbRes, lifeRes] = await Promise.all([
+      apiFetch<Record<string, unknown>>("/api/strm/overview"),
+      apiFetch<{ mappings?: Array<Record<string, unknown>> }>("/api/strm/mappings"),
+      apiFetch<{ conflicts?: Array<Record<string, unknown>>; total?: number }>("/api/strm/conflicts?limit=15"),
+      apiFetch<{ configuredServers?: Array<{ kind: string; baseUrl: string; configured: boolean }>; total?: number }>("/api/media-server/audit"),
+      apiFetch<{ total?: number; items?: Array<Record<string, unknown>> }>("/api/douban/wish?limit=8"),
+      apiFetch<{ cursor?: Record<string, unknown> }>("/api/115/life"),
+    ]);
+    if (ovRes.ok && ovRes.data) setStrmOverview(ovRes.data);
+    if (mapRes.ok && mapRes.data?.mappings) setStrmMappings(mapRes.data.mappings);
+    if (cfRes.ok && cfRes.data) {
+      setStrmConflicts({
+        total: Number(cfRes.data.total ?? 0),
+        items: Array.isArray(cfRes.data.conflicts) ? cfRes.data.conflicts : [],
+      });
+    }
+    if (audRes.ok && audRes.data) {
+      setAuditInfo({
+        configuredServers: Array.isArray(audRes.data.configuredServers) ? audRes.data.configuredServers : [],
+        total: Number(audRes.data.total ?? 0),
+      });
+    }
+    if (dbRes.ok && dbRes.data) {
+      setDoubanInfo({
+        total: Number(dbRes.data.total ?? 0),
+        items: Array.isArray(dbRes.data.items) ? dbRes.data.items : [],
+      });
+    }
+    if (lifeRes.ok && lifeRes.data?.cursor) {
+      setLifeStatus(lifeRes.data.cursor);
+    }
+  }, []);
+
   useEffect(() => {
     void loadCalendar();
-  }, [loadCalendar]);
+    void loadOverviewData();
+  }, [loadCalendar, loadOverviewData]);
 
   const runTool = async (path: string, label: string, payload?: unknown, refreshCalendarAfter = false) => {
     setBusyPath(path);
@@ -619,9 +764,44 @@ function LibraryToolsPane() {
 
       <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
         <section class="card col">
-          <h2 class="h2">STRM 聚合生成</h2>
-          <p class="muted" style={{ margin: 0, fontSize: "13px" }}>按统一规则为已入库多网盘视频生成轻量 STRM 索引与目录结构。</p>
-          <div>
+          <div class="row" style={{ justifyContent: "space-between" }}>
+            <h2 class="h2">STRM 聚合生成</h2>
+            {strmOverview && (
+              <span class={`tag ${strmOverview.enabled ? "tag-ok" : ""}`}>
+                {strmOverview.enabled ? "已启用" : "待启用"}
+              </span>
+            )}
+          </div>
+          {strmOverview ? (
+            <div class="col" style={{ gap: "6px", fontSize: "12.5px" }}>
+              <div class="row" style={{ gap: "6px", flexWrap: "wrap" }}>
+                <span class="tag tag-cyan">STRM {Number(strmOverview.entries ?? 0).toLocaleString()} 条</span>
+                <span class="tag">映射 {Number(strmOverview.mappings ?? 0)}</span>
+                <span class={`tag ${Number(strmOverview.totalConflicts ?? 0) > 0 ? "tag-warn" : "tag-ok"}`}>
+                  冲突 {Number(strmOverview.totalConflicts ?? 0)}
+                </span>
+                <span class="tag">刮削 {Number(strmOverview.scrapeCount ?? 0)}</span>
+              </div>
+              <div class="dim mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
+                OpenList：{String(strmOverview.openlistBaseUrl || "未配置")}
+                {strmOverview.hasOpenListToken ? " · Token 已加密保存" : ""}
+              </div>
+              <div class="dim mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
+                根目录：{String(strmOverview.strmRootDir || "—")}
+              </div>
+            </div>
+          ) : (
+            <p class="muted" style={{ margin: 0, fontSize: "13px" }}>按统一规则为已入库多网盘视频生成轻量 STRM 索引与目录结构。</p>
+          )}
+          <div class="row" style={{ gap: "8px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyPath === "/api/strm/openlist/test"}
+              onClick={() => void runTool("/api/strm/openlist/test", "OpenList 连通测试")}
+            >
+              {busyPath === "/api/strm/openlist/test" ? "测试中..." : "测试 OpenList 连通"}
+            </button>
             <button
               type="button"
               class="btn btn-sm"
@@ -635,7 +815,14 @@ function LibraryToolsPane() {
 
         <section class="card col">
           <h2 class="h2">元信息刮削与海报补全</h2>
-          <p class="muted" style={{ margin: 0, fontSize: "13px" }}>补齐缺失的 NFO、封面与分集简介，供 Emby / Jellyfin / Plex 秒扫。</p>
+          <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
+            补齐缺失的 NFO、封面与分集简介，供 Emby / Jellyfin / Plex 秒扫（遵守先重命名后刮削门禁）。
+          </p>
+          {strmOverview && (
+            <div class="dim" style={{ fontSize: "12px" }}>
+              已累计刮削记录 {Number(strmOverview.scrapeCount ?? 0).toLocaleString()} 条 · 目录索引 {Number(strmOverview.dirIndexCount ?? 0).toLocaleString()} 条
+            </div>
+          )}
           <div>
             <button
               type="button"
@@ -649,8 +836,24 @@ function LibraryToolsPane() {
         </section>
 
         <section class="card col">
-          <h2 class="h2">Emby / Jellyfin 缺集与洗版审计</h2>
-          <p class="muted" style={{ margin: 0, fontSize: "13px" }}>核对媒体服务器实际可播放集数与网盘事实库差异。</p>
+          <div class="row" style={{ justifyContent: "space-between" }}>
+            <h2 class="h2">Emby / Jellyfin 真实库存审计</h2>
+            {auditInfo && auditInfo.configuredServers.length > 0 && (
+              <span class="tag tag-ok">已配置</span>
+            )}
+          </div>
+          {auditInfo && auditInfo.configuredServers.length > 0 ? (
+            <div class="col" style={{ gap: "4px", fontSize: "12px" }}>
+              {auditInfo.configuredServers.map((sv, idx) => (
+                <div key={idx} class="dim mono" style={{ wordBreak: "break-all" }}>
+                  {sv.kind.toUpperCase()}：{sv.baseUrl} {sv.configured ? "（密钥已保护）" : "（缺密钥）"}
+                </div>
+              ))}
+              <div class="dim">最近审计发现：{auditInfo.total} 项</div>
+            </div>
+          ) : (
+            <p class="muted" style={{ margin: 0, fontSize: "13px" }}>核对媒体服务器实际可播放集数与网盘事实库差异（物理拦截 /Shows/Missing）。</p>
+          )}
           <div>
             <button
               type="button"
@@ -658,14 +861,28 @@ function LibraryToolsPane() {
               disabled={busyPath === "/api/tools/media-audit/run"}
               onClick={() => void runTool("/api/tools/media-audit/run", "媒体审计")}
             >
-              {busyPath === "/api/tools/media-audit/run" ? "审计中..." : "发起审计"}
+              {busyPath === "/api/tools/media-audit/run" ? "审计中..." : "发起只读审计"}
             </button>
           </div>
         </section>
 
         <section class="card col">
-          <h2 class="h2">115 生活事件流</h2>
-          <p class="muted" style={{ margin: 0, fontSize: "13px" }}>基于游标增量同步云端新增/移动/删除事件，快速触发局部刷新。</p>
+          <h2 class="h2">豆瓣想看与 115 生活事件流</h2>
+          <div class="col" style={{ gap: "6px", fontSize: "12.5px" }}>
+            <div class="row" style={{ gap: "6px", flexWrap: "wrap" }}>
+              {doubanInfo && <span class="tag tag-cyan">豆瓣想看 {doubanInfo.total} 部</span>}
+              {lifeStatus && (
+                <span class={`tag ${lifeStatus.enabled ? "tag-ok" : ""}`}>
+                  115 生活流：{lifeStatus.enabled ? "已开启" : "未开启"}
+                </span>
+              )}
+            </div>
+            {doubanInfo && doubanInfo.items.length > 0 && (
+              <div class="dim" style={{ fontSize: "12px" }}>
+                近期想看：{doubanInfo.items.slice(0, 4).map((it) => String(it.title ?? "")).filter(Boolean).join("、")}
+              </div>
+            )}
+          </div>
           <div>
             <button
               type="button"
@@ -673,11 +890,47 @@ function LibraryToolsPane() {
               disabled={busyPath === "/api/tools/pan115-life/sync"}
               onClick={() => void runTool("/api/tools/pan115-life/sync", "115 生活事件同步")}
             >
-              {busyPath === "/api/tools/pan115-life/sync" ? "同步中..." : "查看与同步"}
+              {busyPath === "/api/tools/pan115-life/sync" ? "同步中..." : "检查 115 生活流"}
             </button>
           </div>
         </section>
       </div>
+
+      {(strmMappings.length > 0 || strmConflicts.total > 0) && (
+        <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
+          {strmMappings.length > 0 && (
+            <section class="card col" style={{ gap: "8px" }}>
+              <h3 class="h3">STRM 挂载映射（{strmMappings.length}）</h3>
+              {strmMappings.map((m, idx) => (
+                <div key={idx} class="switch-row">
+                  <div class="mono" style={{ fontSize: "12px", wordBreak: "break-all" }}>
+                    {String(m.openlistPath ?? "/")} → {String(m.localSubpath ?? "")}
+                  </div>
+                  <span class={`tag ${m.enabled === false ? "" : "tag-ok"}`}>
+                    {String(m.storageLabel || m.mediaKind || "已启用")}
+                  </span>
+                </div>
+              ))}
+            </section>
+          )}
+          {strmConflicts.total > 0 && (
+            <section class="card col" style={{ gap: "8px" }}>
+              <h3 class="h3">STRM 冲突待处理样本（共 {strmConflicts.total} 项）</h3>
+              {strmConflicts.items.slice(0, 6).map((c, idx) => (
+                <div key={idx} class="switch-row">
+                  <div style={{ fontSize: "12.5px" }}>
+                    {String(c.title ?? c.identityKey ?? `冲突 #${idx + 1}`)}
+                    {c.episodeCode ? ` · ${String(c.episodeCode)}` : ""}
+                  </div>
+                  <span class={`tag ${String(c.status) === "resolved" ? "tag-ok" : "tag-warn"}`}>
+                    {String(c.status ?? "pending")}
+                  </span>
+                </div>
+              ))}
+            </section>
+          )}
+        </div>
+      )}
 
       <section class="card col">
         <div class="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>

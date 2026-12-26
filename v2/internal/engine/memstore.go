@@ -1361,9 +1361,77 @@ func (ms *MemStore) GetMessage(id string) (*Message, bool) {
 	return cloneMessage(m), true
 }
 
+// ListMessagesByAccount 按创建时间升序返回指定账号（或全部）的消息副本。
+func (ms *MemStore) ListMessagesByAccount(accountID string) []*Message {
+	ms.msgMu.RLock()
+	out := make([]*Message, 0, len(ms.messages))
+	for _, m := range ms.messages {
+		if accountID != "" && m.AccountID != accountID {
+			continue
+		}
+		out = append(out, cloneMessage(m))
+	}
+	ms.msgMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // KV CAS（原子版本比较替换）
 // ---------------------------------------------------------------------------
+
+// ListKVByNamespace 返回指定命名空间下未过期的全部 KV 条目副本（按更新时间倒序）。
+func (ms *MemStore) ListKVByNamespace(ns, accountID string) []*KVEntry {
+	now := time.Now()
+	ms.kvMu.RLock()
+	out := make([]*KVEntry, 0)
+	for k, entry := range ms.kvs {
+		if k.Namespace != ns {
+			continue
+		}
+		if accountID != "" && k.AccountID != accountID {
+			continue
+		}
+		if entry.ExpiresAt != nil && !now.Before(*entry.ExpiresAt) {
+			continue
+		}
+		out = append(out, cloneKV(entry))
+	}
+	ms.kvMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].UpdatedAt.After(out[j].UpdatedAt)
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+// CountKVByNamespace 统计指定命名空间下未过期的 KV 条目数量（零拷贝）。
+func (ms *MemStore) CountKVByNamespace(ns, accountID string) int {
+	now := time.Now()
+	ms.kvMu.RLock()
+	cnt := 0
+	for k, entry := range ms.kvs {
+		if k.Namespace != ns {
+			continue
+		}
+		if accountID != "" && k.AccountID != accountID {
+			continue
+		}
+		if entry.ExpiresAt != nil && !now.Before(*entry.ExpiresAt) {
+			continue
+		}
+		cnt++
+	}
+	ms.kvMu.RUnlock()
+	return cnt
+}
 
 // KVGet 读取未过期的 KV 条目副本。
 func (ms *MemStore) KVGet(ns, accountID, key string) (*KVEntry, bool) {

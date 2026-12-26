@@ -29,11 +29,18 @@ export interface DriveBrandMeta {
 export interface BoundDriveInfo {
   id?: string;
   provider: string;
+  providerUid?: string;
   label?: string;
   uid?: string;
   status?: string;
   bound?: boolean;
+  configured?: boolean;
   hasCredential?: boolean;
+  frozenReason?: string;
+  rootCid?: string;
+  spaceTotal?: number | null;
+  spaceUsed?: number | null;
+  spaceProbedAt?: string | null;
   updatedAt?: string;
 }
 
