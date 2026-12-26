@@ -1,11 +1,11 @@
 import type { MediaType, ResourceType } from "../domain.js";
 
 /**
- * 社区资源源标识（波次 2：HDHive 影巢与聚影 JuYing）。
+ * 社区资源源标识（波次 2：HDHive 影巢与聚影 JuYing；波次 6：HDHaven 与 Dian115）。
  * 本文件严格保持纯类型与纯函数，严禁导入 pg、Node 原生模块或 AI SDK，
  * 以便直接暴露给 Next.js 客户端组件复用。
  */
-export type CommunitySourceId = "hdhive" | "juying";
+export type CommunitySourceId = "hdhive" | "juying" | "hdhaven" | "dian115";
 
 /** HDHive（影巢）OpenAPI 三种无冲突接入模式 */
 export type HdhiveAuthMode = "own_openapi" | "oauth_broker" | "manual_token";
@@ -55,6 +55,59 @@ export interface JuyingConfig {
   password: string;
 }
 
+/** SeedHub 公开资源站配置（波次 6：直连优先 + 云端过盾服务兜底） */
+export interface SeedhubConfig {
+  enabled: boolean;
+  baseUrl: string;
+  resultLimit: number;
+  timeoutSeconds: number;
+}
+
+/** HDHaven 社区资源站配置（波次 6：Turnstile 云端求解登录 + 按需解锁 + 签到） */
+export interface HdhavenConfig {
+  enabled: boolean;
+  baseUrl: string;
+  username: string;
+  password: string;
+  magnetEnabled: boolean;
+  resultLimit: number;
+  timeoutSeconds: number;
+}
+
+/** Dian115 门户配置（波次 6：原生 P-256 ECDSA 证明 + Turnstile 云端求解 + 按需解锁 + 签到） */
+export interface Dian115Config {
+  enabled: boolean;
+  baseUrl: string;
+  email: string;
+  password: string;
+  resultLimit: number;
+  timeoutSeconds: number;
+}
+
+/** 片库（Pianku）配置（波次 6：Turnstile 门控 + SSE 流解析 + 跳转直链） */
+export interface PiankuConfig {
+  enabled: boolean;
+  baseUrl: string;
+  resultLimit: number;
+  timeoutSeconds: number;
+}
+
+/** 蜗牛（Woniu）配置（波次 6：账号登录 + 频控保护 + 签到） */
+export interface WoniuConfig {
+  enabled: boolean;
+  baseUrl: string;
+  username: string;
+  password: string;
+  resultLimit: number;
+  timeoutSeconds: number;
+}
+
+export const DEFAULT_SEEDHUB_BASE_URL = "https://www.seedhub.cc";
+export const DEFAULT_HDHAVEN_BASE_URL = "https://hdhaven.com";
+export const DEFAULT_DIAN115_BASE_URL = "https://m.dian115.com";
+export const DEFAULT_PIANKU_BASE_URL = "https://4k.pianku.online";
+export const DEFAULT_WONIU_BASE_URL = "https://www.wn4k.com";
+
 /** 社区按需积分预算配置（account_settings 键 community_unlock_budget_json） */
 export interface CommunityUnlockBudgetConfig {
   /** 默认 false：绝不在未授权时自动扣除社区积分 */
@@ -80,7 +133,12 @@ export const HDHIVE_OFFICIAL_HOSTS = [
   "www.re0.me",
 ] as const;
 
-const VALID_COMMUNITY_SOURCES = new Set<CommunitySourceId>(["hdhive", "juying"]);
+const VALID_COMMUNITY_SOURCES = new Set<CommunitySourceId>([
+  "hdhive",
+  "juying",
+  "hdhaven",
+  "dian115",
+]);
 
 const VALID_RESOURCE_TYPES = new Set<ResourceType>([
   "115",
@@ -228,6 +286,41 @@ export function validateHdhiveOAuthBrokerUrl(raw: string): string {
 export function validateJuyingBaseUrl(raw: string): string {
   return validateSecureHttpUrl(raw, {
     label: "聚影服务地址",
+    requireOriginOnly: false,
+  });
+}
+
+export function validateSeedhubBaseUrl(raw?: string | null): string {
+  return validateSecureHttpUrl((raw ?? "").trim() || DEFAULT_SEEDHUB_BASE_URL, {
+    label: "SeedHub 服务地址",
+    requireOriginOnly: false,
+  });
+}
+
+export function validateHdhavenBaseUrl(raw?: string | null): string {
+  return validateSecureHttpUrl((raw ?? "").trim() || DEFAULT_HDHAVEN_BASE_URL, {
+    label: "HDHaven 服务地址",
+    requireOriginOnly: true,
+  });
+}
+
+export function validateDian115BaseUrl(raw?: string | null): string {
+  return validateSecureHttpUrl((raw ?? "").trim() || DEFAULT_DIAN115_BASE_URL, {
+    label: "Dian115 服务地址",
+    requireOriginOnly: false,
+  });
+}
+
+export function validatePiankuBaseUrl(raw?: string | null): string {
+  return validateSecureHttpUrl((raw ?? "").trim() || DEFAULT_PIANKU_BASE_URL, {
+    label: "片库服务地址",
+    requireOriginOnly: false,
+  });
+}
+
+export function validateWoniuBaseUrl(raw?: string | null): string {
+  return validateSecureHttpUrl((raw ?? "").trim() || DEFAULT_WONIU_BASE_URL, {
+    label: "蜗牛服务地址",
     requireOriginOnly: false,
   });
 }

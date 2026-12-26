@@ -215,6 +215,9 @@ export async function saveCheckinConfigAction(
                 hdhive: Boolean(rawChannels.hdhive),
                 juying: Boolean(rawChannels.juying),
                 quark: Boolean(rawChannels.quark),
+                hdhaven: Boolean(rawChannels.hdhaven),
+                dian115: Boolean(rawChannels.dian115),
+                woniu: Boolean(rawChannels.woniu),
                 pan115: false,
               },
             }

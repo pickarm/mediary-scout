@@ -6,7 +6,14 @@
  * 以便 Next.js 客户端组件安全复用。
  */
 
-export type CheckinChannelId = "hdhive" | "juying" | "quark" | "pan115";
+export type CheckinChannelId =
+  | "hdhive"
+  | "juying"
+  | "quark"
+  | "hdhaven"
+  | "dian115"
+  | "woniu"
+  | "pan115";
 
 export type SafeAutoCheckinChannelId = Exclude<CheckinChannelId, "pan115">;
 
@@ -14,6 +21,9 @@ export const CHECKIN_CHANNEL_IDS: readonly CheckinChannelId[] = [
   "hdhive",
   "juying",
   "quark",
+  "hdhaven",
+  "dian115",
+  "woniu",
   "pan115",
 ] as const;
 
@@ -21,6 +31,9 @@ export const SAFE_AUTO_CHECKIN_CHANNEL_IDS: readonly SafeAutoCheckinChannelId[] 
   "hdhive",
   "juying",
   "quark",
+  "hdhaven",
+  "dian115",
+  "woniu",
 ] as const;
 
 export type CheckinAutomationPolicy = "safe_auto" | "paused_high_risk";
@@ -53,6 +66,9 @@ export interface CheckinScheduleConfig {
     hdhive: boolean;
     juying: boolean;
     quark: boolean;
+    hdhaven: boolean;
+    dian115: boolean;
+    woniu: boolean;
     pan115: boolean;
   };
   juyingLuckyEnabled: boolean;
@@ -67,6 +83,9 @@ export const DEFAULT_CHECKIN_SCHEDULE_CONFIG: CheckinScheduleConfig = {
     hdhive: false,
     juying: false,
     quark: false,
+    hdhaven: false,
+    dian115: false,
+    woniu: false,
     pan115: false,
   },
   juyingLuckyEnabled: true,
@@ -101,6 +120,24 @@ export const CHECKIN_CHANNEL_DESCRIPTORS: Record<
     id: "quark",
     label: "夸克网盘空间",
     description: "使用独立的抓包成长参数每日领取空间容量奖励，不触碰主网盘 Cookie",
+    automationPolicy: "safe_auto",
+  },
+  hdhaven: {
+    id: "hdhaven",
+    label: "HDHaven",
+    description: "通过外部云端人机验证登录后自动完成每日签到获取积分",
+    automationPolicy: "safe_auto",
+  },
+  dian115: {
+    id: "dian115",
+    label: "Dian115",
+    description: "使用原生 P-256 签名与外部人机验证登录后自动完成每日签到",
+    automationPolicy: "safe_auto",
+  },
+  woniu: {
+    id: "woniu",
+    label: "蜗牛（Woniu）",
+    description: "复用蜗牛登录会话自动完成每日签到获取积分",
     automationPolicy: "safe_auto",
   },
   pan115: {
@@ -341,6 +378,9 @@ export function normalizeCheckinScheduleConfig(
       hdhive: typeof rawChannels?.hdhive === "boolean" ? rawChannels.hdhive : false,
       juying: typeof rawChannels?.juying === "boolean" ? rawChannels.juying : false,
       quark: typeof rawChannels?.quark === "boolean" ? rawChannels.quark : false,
+      hdhaven: typeof rawChannels?.hdhaven === "boolean" ? rawChannels.hdhaven : false,
+      dian115: typeof rawChannels?.dian115 === "boolean" ? rawChannels.dian115 : false,
+      woniu: typeof rawChannels?.woniu === "boolean" ? rawChannels.woniu : false,
       // 115 枫叶签到暂停自动化，任何输入均强制关闭
       pan115: false,
     },
@@ -588,6 +628,9 @@ export function computeCheckinStreakDays(input: {
     hdhive: 0,
     juying: 0,
     quark: 0,
+    hdhaven: 0,
+    dian115: 0,
+    woniu: 0,
     pan115: 0,
   };
 

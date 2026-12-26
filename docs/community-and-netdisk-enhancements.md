@@ -1,10 +1,10 @@
-# 社区资源源与网盘增强能力（波次 1～5）
+# 社区资源源与网盘增强能力（波次 1～6）
 
-本文档汇总「巡影 · Mediary Scout」参考 MoviePilot 插件生态后落地的 5 个波次增强能力，涵盖多源搜索、按需解锁预算、转存硬过滤、自动签到中心、115 生活事件流增量同步与 Emby/Jellyfin 真实库存缺集回扫及画质洗版。
+本文档汇总「巡影 · Mediary Scout」参考 MoviePilot 插件生态后落地的 6 个波次增强能力，涵盖多源搜索、按需解锁预算、转存硬过滤、自动签到中心、115 生活事件流增量同步、Emby/Jellyfin 真实库存缺集回扫及画质洗版，以及零本地无头浏览器的云端过盾网关与五大社区源。
 
 ## 一、六大新增社区与资源源（波次 1～2）
 
-在既有 PanSou、Prowlarr、HaiSou 之外，新增 6 个可按账号配置并独立启停的资源源；所有 Cloudflare Turnstile 或重型反爬站点（SeedHub、HDHaven、Dian115、Pianku、Woniu）均已明确排除。
+在既有 PanSou、Prowlarr、HaiSou 之外，波次 1～2 接入 6 个可按账号配置并独立启停的资源源；波次 6 新增统一云端过盾/人机验证网关并按纯 HTTP 方式接入其余 5 个站点（见第六节）。
 
 | 资源源 | 实现位置 | 核心能力与边界 |
 | :--- | :--- | :--- |
@@ -61,3 +61,24 @@
   - `apps/web/lib/community-maintenance-worker.ts`（社区维护与签到调度）
   - `apps/web/lib/pan115-life-worker.ts`（115 生活事件流增量轮询与防抖冲刷）
   - `apps/web/lib/media-server-audit-worker.ts`（Emby/Jellyfin 缺集回扫与洗版定时调度）
+
+## 六、云端过盾 / 人机验证网关与五大社区源（波次 6）
+
+容器内**严禁引入 Playwright / Puppeteer / Chromium 等无头浏览器依赖**，全部人机验证与质询页面渲染均通过标准 HTTP 请求转发至外部云端服务。全部配置与会话持久化复用现有 `account_settings`（零数据库表结构变更）。
+
+### 统一云端过盾与人机验证服务网关
+- **核心模块**：`packages/workflow/src/cloud-solver/`（对外公开 `./cloud-solver-config` 纯类型子入口与 `./cloud-solver` 完整网关）。
+- **运行时与界面**：`apps/web/lib/cloud-solver-runtime.ts`、`apps/web/components/cloud-solver-config-form.tsx`、`apps/web/app/api/community/cloud-solver/test/route.ts`。
+- **支持协议**：
+  - **人机验证（Turnstile）**：自动探测同步网关（`/health` + `POST /solve`）、CapSolver（`AntiTurnstileTaskProxyLess`）、YesCaptcha（`TurnstileTaskProxyless`）、2Captcha（JSON v2 或经典 `in.php` / `res.php`），以及手动预置 Cloudflare 令牌。
+  - **云浏览器 / 页面过盾**：FlareSolverr / Byparr（`POST /v1`）、Browserless 云浏览器（`POST /content`）、自定义 HTTP 抓取代理，以及预配 `cf_clearance` Cookie + User-Agent。
+- **安全边界**：拦截 `0.0.0.0`、`::`、`169.254.0.0/16`、`fe80::/10`、`::ffff:169.254.*` 与内嵌账密 URL；演练模式（`MEDIA_TRACK_REHEARSAL=1`）阻断环境变量回退与外网请求；界面与报错全程脱敏。
+
+### 五大新增社区站点（均位于 `packages/workflow/src/community/`）
+| 站点 | 实现文件 | 能力与对接方式 |
+| :--- | :--- | :--- |
+| **SeedHub** | `seedhub-provider.ts` | 直连优先，遇 Cloudflare 质询自动走云浏览器 / FlareSolverr 过盾，解析磁力与网盘直链。 |
+| **HDHaven** | `hdhaven-client.ts`、`hdhaven-provider.ts` | 外部 Turnstile 令牌登录，按 TMDB 检索网盘与可选原生磁力；复用统一积分解锁预算账本与签到中心。 |
+| **Dian115** | `dian115-client.ts`、`dian115-provider.ts` | 纯 Node.js `node:crypto` 生成 P-256 ECDSA IEEE-P1363 浏览器证明签名 + 外部 Turnstile 登录/解锁；复用统一积分解锁预算账本与签到中心。 |
+| **片库（Pianku）** | `pianku-provider.ts` | 搜索遇盾走云端页面过盾；资源列表走外部 Turnstile 门控 + SSE 流解析 + `open.php` 302/JS 跳转解析。 |
+| **蜗牛（Woniu）** | `woniu-client.ts`、`woniu-provider.ts` | 维持账号登录会话，遵守频控中间页重试保护并识别封禁熔断，检索直链并接入签到中心。 |

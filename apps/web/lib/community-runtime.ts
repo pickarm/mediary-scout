@@ -674,6 +674,84 @@ export async function buildCommunityUnlockRuntimeDeps(
         }
       }
 
+      if (request.source === "hdhaven") {
+        try {
+          const {
+            buildCloudChallengeGateway,
+            createAccountHdhavenSessionStore,
+            resolveHdhavenConfig,
+          } = await import("./cloud-solver-runtime");
+          const { HdhavenClient } = await import("@media-track/workflow/community");
+          const cfg = await resolveHdhavenConfig(reader);
+          if (!cfg.enabled || !cfg.username || !cfg.password) {
+            return {
+              ok: false,
+              deadLink: false,
+              notCharged: true,
+              reason: "HDHaven 尚未启用或账号配置不完整，已跳过按需解锁",
+            };
+          }
+          const cloudGateway = await buildCloudChallengeGateway(reader, env);
+          const client = new HdhavenClient({
+            baseUrl: cfg.baseUrl,
+            username: cfg.username,
+            password: cfg.password,
+            timeoutSeconds: cfg.timeoutSeconds,
+            cloudGateway,
+            sessionStore: createAccountHdhavenSessionStore(accountId),
+          });
+          return await client.unlockResource(request.unlockRef || request.slug);
+        } catch (error) {
+          return {
+            ok: false,
+            deadLink: false,
+            notCharged: true,
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+
+      if (request.source === "dian115") {
+        try {
+          const {
+            buildCloudChallengeGateway,
+            createAccountDian115SessionStore,
+            resolveDian115Config,
+          } = await import("./cloud-solver-runtime");
+          const { Dian115Client } = await import("@media-track/workflow/community");
+          const cfg = await resolveDian115Config(reader);
+          if (!cfg.enabled || !cfg.email || !cfg.password) {
+            return {
+              ok: false,
+              deadLink: false,
+              notCharged: true,
+              reason: "Dian115 尚未启用或账号配置不完整，已跳过按需解锁",
+            };
+          }
+          const cloudGateway = await buildCloudChallengeGateway(reader, env);
+          const client = new Dian115Client({
+            baseUrl: cfg.baseUrl,
+            email: cfg.email,
+            password: cfg.password,
+            timeoutSeconds: cfg.timeoutSeconds,
+            cloudGateway,
+            sessionStore: createAccountDian115SessionStore(accountId),
+          });
+          const [shareIdStr, resourceIdStr] = (request.unlockRef || request.slug).split(":");
+          return await client.unlockShare({
+            shareId: Number(shareIdStr || 0),
+            ...(resourceIdStr && Number(resourceIdStr) > 0 ? { resourceId: Number(resourceIdStr) } : {}),
+          });
+        } catch (error) {
+          return {
+            ok: false,
+            deadLink: false,
+            notCharged: true,
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
+
       return {
         ok: false,
         deadLink: false,

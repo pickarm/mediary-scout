@@ -121,3 +121,4 @@ export * from "./runner-v2.js";
 export * from "./staging-janitor.js";
 export * from "./staging-recovery.js";
 export * from "./media-server-audit/index.js";
+export * from "./cloud-solver/index.js";

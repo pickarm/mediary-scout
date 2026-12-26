@@ -3607,6 +3607,17 @@ export async function getWorkerResourceProvider(
         console.warn(`[workflow-runtime] 装配聚影源失败已跳过：${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    try {
+      const { buildProtectedSiteProviders } = await import("./cloud-solver-runtime");
+      const protectedProviders = await buildProtectedSiteProviders({
+        accountId: accountId ?? DEFAULT_ACCOUNT_ID,
+        settings,
+        allowedTypes,
+      });
+      providers.push(...protectedProviders);
+    } catch (error) {
+      console.warn(`[workflow-runtime] 装配云端过盾社区源失败已跳过：${error instanceof Error ? error.message : String(error)}`);
+    }
     return providers.length > 1
       ? new CompositeResourceProvider({ providers })
       : providers[0]!.provider;

@@ -136,6 +136,9 @@ describe("波次3 M1 纯函数与前后端边界", () => {
         hdhive: true,
         juying: false,
         quark: true,
+        hdhaven: false,
+        dian115: false,
+        woniu: false,
         pan115: true,
       },
     });
@@ -354,6 +357,9 @@ describe("InMemoryCheckinStore 状态机、CAS 与打卡日历", () => {
           hdhive: true,
           juying: false,
           quark: true,
+          hdhaven: false,
+          dian115: false,
+          woniu: false,
           pan115: true, // 应被规范化忽略
         },
       },

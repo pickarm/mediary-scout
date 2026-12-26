@@ -37,6 +37,13 @@ import { TransferFilterForm } from "../../components/transfer-filter-form";
 import { HdhiveConfigForm } from "../../components/hdhive-config-form";
 import { JuyingConfigForm } from "../../components/juying-config-form";
 import { CommunityUnlockBudgetForm } from "../../components/community-unlock-budget-form";
+import { CloudSolverConfigForm } from "../../components/cloud-solver-config-form";
+import { ProtectedSiteConfigForm } from "../../components/protected-sites-config-form";
+import {
+  getProtectedSitesView,
+  resolveCloudSolverConfig,
+  toCloudSolverConfigView,
+} from "../../lib/cloud-solver-runtime";
 import {
   getCommunityUnlockBudgetView,
   getHdhiveConfigView,
@@ -54,6 +61,7 @@ import {
 import {
   animeSourcesPills,
   assrtPills,
+  cloudSolverPills,
   haisouPills,
   hdhivePills,
   isEnvBackedValue,
@@ -63,6 +71,7 @@ import {
   nullbrPills,
   onlineDocsPills,
   pansouPills,
+  protectedSitePills,
   prowlarrPills,
   tmdbPills,
   xiaoyaPills,
@@ -1014,7 +1023,150 @@ async function ResourceProviderSection({
           passwordSet={juyingView.passwordSet}
         />
       </ServiceBlock>
+      <CloudProtectedSourcesBlocks />
     </section>
+  );
+}
+
+async function CloudProtectedSourcesBlocks() {
+  await connection();
+  const accountId = await getCurrentAccountId();
+  const scoped = getAccountScopedSettings(accountId);
+  const [{ config: solverCfg, fromEnv: solverFromEnv }, sites] = await Promise.all([
+    resolveCloudSolverConfig(scoped),
+    getProtectedSitesView(scoped),
+  ]);
+  const solverView = toCloudSolverConfigView(solverCfg, solverFromEnv);
+
+  return (
+    <>
+      <ServiceBlock
+        name="云端过盾与人机验证服务"
+        pills={cloudSolverPills({
+          turnstileEnabled: solverView.turnstileEnabled,
+          turnstileConfigured: Boolean(
+            solverView.turnstileEndpoint ||
+              solverView.manualTurnstileTokenSet ||
+              solverView.turnstileMode === "capsolver" ||
+              solverView.turnstileMode === "yescaptcha" ||
+              solverView.turnstileMode === "twocaptcha",
+          ),
+          pageSolverEnabled: solverView.pageSolverEnabled,
+          pageSolverConfigured: Boolean(solverView.pageSolverEndpoint),
+          fromEnv: solverView.fromEnv,
+        })}
+        summary="纯 HTTP 调用外部 Turnstile 求解服务、Cloudflare 令牌或云浏览器（FlareSolverr / Byparr / Browserless），容器内零无头浏览器。"
+        details={
+          <p>
+            开启下方 SeedHub、HDHaven、Dian115、片库（Pianku）或蜗牛（Woniu）时，所有验证令牌和质询页均会按配置转发至这里的外部云端服务。
+          </p>
+        }
+      >
+        <CloudSolverConfigForm initialView={solverView} />
+      </ServiceBlock>
+      <ServiceBlock
+        name="SeedHub"
+        pills={protectedSitePills({
+          enabled: sites.seedhub.enabled,
+          configured: Boolean(sites.seedhub.baseUrl),
+          tag: "磁力 / 网盘",
+        })}
+        summary="直连优先、遇 Cloudflare 质询自动转发云浏览器 / FlareSolverr 过盾，解析磁力与网盘直链。"
+      >
+        <ProtectedSiteConfigForm
+          site="seedhub"
+          label="SeedHub"
+          initialEnabled={sites.seedhub.enabled}
+          initialBaseUrl={sites.seedhub.baseUrl}
+          defaultBaseUrl="https://www.seedhub.cc"
+          initialResultLimit={sites.seedhub.resultLimit}
+          initialTimeoutSeconds={sites.seedhub.timeoutSeconds}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="HDHaven"
+        pills={protectedSitePills({
+          enabled: sites.hdhaven.enabled,
+          configured: Boolean(sites.hdhaven.username && sites.hdhaven.passwordSet),
+          tag: "Turnstile / 积分解锁",
+        })}
+        summary="通过外部 Turnstile 服务完成登录鉴权，按 TMDB 编号检索网盘分享与原生磁力，复用统一积分解锁预算账本。"
+      >
+        <ProtectedSiteConfigForm
+          site="hdhaven"
+          label="HDHaven"
+          initialEnabled={sites.hdhaven.enabled}
+          initialBaseUrl={sites.hdhaven.baseUrl}
+          defaultBaseUrl="https://hdhaven.com"
+          initialUsername={sites.hdhaven.username}
+          passwordSet={sites.hdhaven.passwordSet}
+          initialMagnetEnabled={sites.hdhaven.magnetEnabled}
+          initialResultLimit={sites.hdhaven.resultLimit}
+          initialTimeoutSeconds={sites.hdhaven.timeoutSeconds}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="Dian115"
+        pills={protectedSitePills({
+          enabled: sites.dian115.enabled,
+          configured: Boolean(sites.dian115.email && sites.dian115.passwordSet),
+          tag: "115 / Turnstile",
+        })}
+        summary="使用纯 Node.js P-256 ECDSA 浏览器证明签名 + 外部 Turnstile 令牌登录与解锁 115 资源。"
+      >
+        <ProtectedSiteConfigForm
+          site="dian115"
+          label="Dian115"
+          initialEnabled={sites.dian115.enabled}
+          initialBaseUrl={sites.dian115.baseUrl}
+          defaultBaseUrl="https://m.dian115.com"
+          initialEmail={sites.dian115.email}
+          passwordSet={sites.dian115.passwordSet}
+          initialResultLimit={sites.dian115.resultLimit}
+          initialTimeoutSeconds={sites.dian115.timeoutSeconds}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="片库（Pianku）"
+        pills={protectedSitePills({
+          enabled: sites.pianku.enabled,
+          configured: Boolean(sites.pianku.baseUrl),
+          tag: "SSE / Turnstile",
+        })}
+        summary="检索影片后通过外部 Turnstile 门控获取 SSE 资源流，并自动解析跳转直链。"
+      >
+        <ProtectedSiteConfigForm
+          site="pianku"
+          label="片库（Pianku）"
+          initialEnabled={sites.pianku.enabled}
+          initialBaseUrl={sites.pianku.baseUrl}
+          defaultBaseUrl="https://4k.pianku.online"
+          initialResultLimit={sites.pianku.resultLimit}
+          initialTimeoutSeconds={sites.pianku.timeoutSeconds}
+        />
+      </ServiceBlock>
+      <ServiceBlock
+        name="蜗牛（Woniu）"
+        pills={protectedSitePills({
+          enabled: sites.woniu.enabled,
+          configured: Boolean(sites.woniu.username && sites.woniu.passwordSet),
+          tag: "账号登录 / 多盘",
+        })}
+        summary="使用蜗牛账号维护登录态并内置频控中间页重试保护，检索高清与原盘网盘分享直链。"
+      >
+        <ProtectedSiteConfigForm
+          site="woniu"
+          label="蜗牛（Woniu）"
+          initialEnabled={sites.woniu.enabled}
+          initialBaseUrl={sites.woniu.baseUrl}
+          defaultBaseUrl="https://www.wn4k.com"
+          initialUsername={sites.woniu.username}
+          passwordSet={sites.woniu.passwordSet}
+          initialResultLimit={sites.woniu.resultLimit}
+          initialTimeoutSeconds={sites.woniu.timeoutSeconds}
+        />
+      </ServiceBlock>
+    </>
   );
 }
 

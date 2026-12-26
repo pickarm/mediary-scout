@@ -341,6 +341,7 @@ export function CheckinCenterPanel({ initialOverview }: CheckinCenterPanelProps)
             windowStartHour,
             windowEndHour,
             channels: {
+              ...config.channels,
               hdhive: hdhiveEnabled,
               juying: juyingEnabled,
               quark: quarkEnabled,

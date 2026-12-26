@@ -342,6 +342,9 @@ function buildCalendarView(input: {
         hdhive: null,
         juying: null,
         quark: null,
+        hdhaven: null,
+        dian115: null,
+        woniu: null,
         pan115: null,
       };
       recordsByDate.set(record.checkinDate, bucket);
@@ -359,6 +362,9 @@ function buildCalendarView(input: {
         hdhive: existing?.hdhive ?? null,
         juying: existing?.juying ?? null,
         quark: existing?.quark ?? null,
+        hdhaven: existing?.hdhaven ?? null,
+        dian115: existing?.dian115 ?? null,
+        woniu: existing?.woniu ?? null,
         pan115: existing?.pan115 ?? null,
       },
     });

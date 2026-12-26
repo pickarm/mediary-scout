@@ -1017,6 +1017,9 @@ export async function writeAgentConfig(
                   hdhive: Boolean(input.checkin.channels.hdhive),
                   juying: Boolean(input.checkin.channels.juying),
                   quark: Boolean(input.checkin.channels.quark),
+                  hdhaven: Boolean(input.checkin.channels.hdhaven),
+                  dian115: Boolean(input.checkin.channels.dian115),
+                  woniu: Boolean(input.checkin.channels.woniu),
                   // 115 枫叶高危风控红线：服务端强制关闭自动签到
                   pan115: false,
                 },

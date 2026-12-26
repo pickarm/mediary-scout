@@ -2316,4 +2316,243 @@ export async function saveCommunityUnlockBudgetAction(
   }
 }
 
+/** 保存当前账号的云端过盾与人机验证服务配置（敏感字段留空保留原值）。 */
+export async function saveCloudSolverConfigAction(input: {
+  turnstileEnabled: boolean;
+  turnstileMode: string;
+  turnstileEndpoint: string;
+  turnstileApiKey?: string;
+  turnstileTaskType?: string;
+  manualTurnstileToken?: string;
+  clearTurnstileApiKey?: boolean;
+  clearManualToken?: boolean;
+  pageSolverEnabled: boolean;
+  pageSolverMode: string;
+  pageSolverEndpoint: string;
+  pageSolverApiKey?: string;
+  pageSolverProxy?: string;
+  clearPageSolverApiKey?: boolean;
+  clearPageSolverProxy?: boolean;
+  cfClearanceCookie?: string;
+  clearCfClearanceCookie?: boolean;
+  cfUserAgent?: string;
+  timeoutSeconds: number;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      normalizeCloudSolverConfig,
+      validateCloudServiceUrl,
+    } = await import("@media-track/workflow/cloud-solver-config");
+    const {
+      getAccountScopedSettings,
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+    } = await import("../lib/workflow-runtime");
+    const {
+      CLOUD_SOLVER_CONFIG_SETTING_KEY,
+      resolveCloudSolverConfig,
+    } = await import("../lib/cloud-solver-runtime");
+
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    const { config: existing } = await resolveCloudSolverConfig(
+      getAccountScopedSettings(accountId, repository),
+    );
+
+    for (const secretCandidate of [
+      input.turnstileApiKey,
+      input.manualTurnstileToken,
+      input.pageSolverApiKey,
+      input.cfClearanceCookie,
+    ]) {
+      if (secretCandidate && secretCandidate.includes("***")) {
+        return { success: false, message: "请勿提交脱敏占位符（***），留空即可保留原值。" };
+      }
+    }
+
+    const turnstileEndpoint = input.turnstileEndpoint.trim()
+      ? validateCloudServiceUrl(input.turnstileEndpoint.trim(), "人机验证服务地址")
+      : "";
+    const pageSolverEndpoint = input.pageSolverEndpoint.trim()
+      ? validateCloudServiceUrl(input.pageSolverEndpoint.trim(), "云浏览器 / 页面过盾服务地址")
+      : "";
+
+    const next = normalizeCloudSolverConfig({
+      turnstileEnabled: input.turnstileEnabled,
+      turnstileMode: input.turnstileMode,
+      turnstileEndpoint,
+      turnstileApiKey: input.clearTurnstileApiKey
+        ? ""
+        : (input.turnstileApiKey?.trim() || existing.turnstileApiKey),
+      turnstileTaskType: input.turnstileTaskType?.trim() ?? "",
+      manualTurnstileToken: input.clearManualToken
+        ? ""
+        : (input.manualTurnstileToken?.trim() || existing.manualTurnstileToken),
+      pageSolverEnabled: input.pageSolverEnabled,
+      pageSolverMode: input.pageSolverMode,
+      pageSolverEndpoint,
+      pageSolverApiKey: input.clearPageSolverApiKey
+        ? ""
+        : (input.pageSolverApiKey?.trim() || existing.pageSolverApiKey),
+      pageSolverProxy: input.clearPageSolverProxy
+        ? ""
+        : (input.pageSolverProxy?.trim() || existing.pageSolverProxy),
+      cfClearanceCookie: input.clearCfClearanceCookie
+        ? ""
+        : (input.cfClearanceCookie?.trim() || existing.cfClearanceCookie),
+      cfUserAgent: input.cfUserAgent?.trim() ?? "",
+      timeoutSeconds: input.timeoutSeconds,
+    });
+
+    await repository.setAccountSetting(
+      accountId,
+      CLOUD_SOLVER_CONFIG_SETTING_KEY,
+      JSON.stringify(next),
+    );
+    revalidatePath("/settings");
+    return { success: true, message: "云端过盾与人机验证服务配置已保存。" };
+  } catch (error) {
+    return {
+      success: false,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/** 保存五个反爬社区站点（SeedHub / HDHaven / Dian115 / 片库 / 蜗牛）的账号级配置。 */
+export async function saveProtectedSiteConfigAction(input: {
+  site: "seedhub" | "hdhaven" | "dian115" | "pianku" | "woniu";
+  enabled: boolean;
+  baseUrl: string;
+  username?: string;
+  email?: string;
+  password?: string;
+  clearPassword?: boolean;
+  magnetEnabled?: boolean;
+  resultLimit: number;
+  timeoutSeconds: number;
+}): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const {
+      validateDian115BaseUrl,
+      validateHdhavenBaseUrl,
+      validatePiankuBaseUrl,
+      validateSeedhubBaseUrl,
+      validateWoniuBaseUrl,
+    } = await import("@media-track/workflow/community-config");
+    const {
+      getAccountScopedSettings,
+      getWorkflowRepository,
+      requireAuthenticatedAccountId,
+    } = await import("../lib/workflow-runtime");
+    const {
+      DIAN115_CONFIG_SETTING_KEY,
+      DIAN115_SESSION_SETTING_KEY,
+      HDHAVEN_CONFIG_SETTING_KEY,
+      HDHAVEN_SESSION_SETTING_KEY,
+      PIANKU_CONFIG_SETTING_KEY,
+      SEEDHUB_CONFIG_SETTING_KEY,
+      WONIU_CONFIG_SETTING_KEY,
+      WONIU_SESSION_SETTING_KEY,
+      resolveDian115Config,
+      resolveHdhavenConfig,
+      resolveWoniuConfig,
+    } = await import("../lib/cloud-solver-runtime");
+
+    if (input.password && input.password.includes("***")) {
+      return { success: false, message: "请勿提交脱敏占位符（***），留空即可保留原密码。" };
+    }
+
+    const accountId = await requireAuthenticatedAccountId();
+    const repository = getWorkflowRepository();
+    const scoped = getAccountScopedSettings(accountId, repository);
+    const resultLimit = Math.max(1, Math.min(80, Math.trunc(input.resultLimit || 10)));
+    const timeoutSeconds = Math.max(10, Math.min(120, Math.trunc(input.timeoutSeconds || 45)));
+
+    if (input.site === "seedhub") {
+      const baseUrl = validateSeedhubBaseUrl(input.baseUrl);
+      await repository.setAccountSetting(
+        accountId,
+        SEEDHUB_CONFIG_SETTING_KEY,
+        JSON.stringify({ enabled: input.enabled, baseUrl, resultLimit, timeoutSeconds }),
+      );
+    } else if (input.site === "pianku") {
+      const baseUrl = validatePiankuBaseUrl(input.baseUrl);
+      await repository.setAccountSetting(
+        accountId,
+        PIANKU_CONFIG_SETTING_KEY,
+        JSON.stringify({ enabled: input.enabled, baseUrl, resultLimit, timeoutSeconds }),
+      );
+    } else if (input.site === "hdhaven") {
+      const existing = await resolveHdhavenConfig(scoped);
+      const baseUrl = validateHdhavenBaseUrl(input.baseUrl);
+      const password = input.clearPassword ? "" : (input.password?.trim() || existing.password);
+      await repository.setAccountSetting(
+        accountId,
+        HDHAVEN_CONFIG_SETTING_KEY,
+        JSON.stringify({
+          enabled: input.enabled,
+          baseUrl,
+          username: input.username?.trim() ?? "",
+          password,
+          magnetEnabled: Boolean(input.magnetEnabled),
+          resultLimit: Math.min(20, resultLimit),
+          timeoutSeconds,
+        }),
+      );
+      if (input.clearPassword || input.username?.trim() !== existing.username) {
+        await repository.setAccountSetting(accountId, HDHAVEN_SESSION_SETTING_KEY, "");
+      }
+    } else if (input.site === "dian115") {
+      const existing = await resolveDian115Config(scoped);
+      const baseUrl = validateDian115BaseUrl(input.baseUrl);
+      const password = input.clearPassword ? "" : (input.password?.trim() || existing.password);
+      await repository.setAccountSetting(
+        accountId,
+        DIAN115_CONFIG_SETTING_KEY,
+        JSON.stringify({
+          enabled: input.enabled,
+          baseUrl,
+          email: input.email?.trim() ?? "",
+          password,
+          resultLimit: Math.min(20, resultLimit),
+          timeoutSeconds,
+        }),
+      );
+      if (input.clearPassword || input.email?.trim() !== existing.email) {
+        await repository.setAccountSetting(accountId, DIAN115_SESSION_SETTING_KEY, "");
+      }
+    } else if (input.site === "woniu") {
+      const existing = await resolveWoniuConfig(scoped);
+      const baseUrl = validateWoniuBaseUrl(input.baseUrl);
+      const password = input.clearPassword ? "" : (input.password?.trim() || existing.password);
+      await repository.setAccountSetting(
+        accountId,
+        WONIU_CONFIG_SETTING_KEY,
+        JSON.stringify({
+          enabled: input.enabled,
+          baseUrl,
+          username: input.username?.trim() ?? "",
+          password,
+          resultLimit: Math.min(20, resultLimit),
+          timeoutSeconds,
+        }),
+      );
+      if (input.clearPassword || input.username?.trim() !== existing.username) {
+        await repository.setAccountSetting(accountId, WONIU_SESSION_SETTING_KEY, "");
+      }
+    }
+
+    revalidatePath("/settings");
+    return { success: true, message: "站点配置已保存。" };
+  } catch (error) {
+    return {
+      success: false,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 

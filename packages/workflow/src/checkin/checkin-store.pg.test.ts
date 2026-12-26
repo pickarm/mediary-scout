@@ -310,7 +310,7 @@ describe.skipIf(!reachable)("PostgresCheckinStore", () => {
         timeZone: "Asia/Shanghai",
         schedule: {
           enabled: true,
-          channels: { hdhive: true, juying: true, quark: false, pan115: true },
+          channels: { hdhive: true, juying: true, quark: false, hdhaven: false, dian115: false, woniu: false, pan115: true },
         },
       });
       expect(cal.dates).toHaveLength(14);

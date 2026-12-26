@@ -212,13 +212,22 @@ export async function getCheckinOverviewForAccount(
   const store = options?.store ?? getCheckinStore();
 
   const { resolveHdhiveConfig, resolveJuyingConfig } = await import("./community-runtime");
+  const {
+    resolveDian115Config,
+    resolveHdhavenConfig,
+    resolveWoniuConfig,
+  } = await import("./cloud-solver-runtime");
 
-  const [rawSchedule, rawQuark, hdhiveCfg, juyingCfg] = await Promise.all([
-    settings.getSetting(CHECKIN_CONFIG_JSON_SETTING_KEY),
-    readQuarkParamsRaw(settings),
-    resolveHdhiveConfig(settings),
-    resolveJuyingConfig(settings),
-  ]);
+  const [rawSchedule, rawQuark, hdhiveCfg, juyingCfg, hdhavenCfg, dian115Cfg, woniuCfg] =
+    await Promise.all([
+      settings.getSetting(CHECKIN_CONFIG_JSON_SETTING_KEY),
+      readQuarkParamsRaw(settings),
+      resolveHdhiveConfig(settings),
+      resolveJuyingConfig(settings),
+      resolveHdhavenConfig(settings),
+      resolveDian115Config(settings),
+      resolveWoniuConfig(settings),
+    ]);
 
   const config = parseCheckinScheduleSetting(rawSchedule);
   const quarkCredentialStatus = toQuarkCredentialStatus(rawQuark);
@@ -231,6 +240,11 @@ export async function getCheckinOverviewForAccount(
       juyingCfg.enabled &&
       Boolean(juyingCfg.baseUrl.trim() && juyingCfg.username.trim() && juyingCfg.password),
     quark: quarkCredentialStatus.configured,
+    hdhaven:
+      hdhavenCfg.enabled && Boolean(hdhavenCfg.username.trim() && hdhavenCfg.password),
+    dian115:
+      dian115Cfg.enabled && Boolean(dian115Cfg.email.trim() && dian115Cfg.password),
+    woniu: woniuCfg.enabled && Boolean(woniuCfg.username.trim() && woniuCfg.password),
     pan115: false,
   };
 
@@ -469,6 +483,97 @@ async function runChannelWithAccountSettings(input: {
       juyingConfig: juyingCfg,
       juyingLuckyEnabled: input.config.juyingLuckyEnabled,
       ...(input.juyingFetchFn ? { juyingFetchFn: input.juyingFetchFn } : {}),
+    });
+  }
+
+  if (input.channel === "hdhaven" || input.channel === "dian115" || input.channel === "woniu") {
+    const channel = input.channel;
+    return executeChannelCheckin({
+      store: input.store,
+      accountId: input.accountId,
+      channel,
+      triggerSource: input.triggerSource,
+      timeZone: input.config.timeZone,
+      ...(input.now !== undefined ? { now: input.now } : {}),
+      customRunner: async () => {
+        const {
+          buildCloudChallengeGateway,
+          createAccountDian115SessionStore,
+          createAccountHdhavenSessionStore,
+          createAccountWoniuSessionStore,
+          resolveDian115Config,
+          resolveHdhavenConfig,
+          resolveWoniuConfig,
+        } = await import("./cloud-solver-runtime");
+        const { Dian115Client, HdhavenClient, WoniuClient } = await import(
+          "@media-track/workflow/community"
+        );
+        const cloudGateway = await buildCloudChallengeGateway(input.settings);
+        if (channel === "hdhaven") {
+          const cfg = await resolveHdhavenConfig(input.settings);
+          if (!cfg.enabled || !cfg.username || !cfg.password) {
+            return { status: "skipped", rewardSummary: "", errorMessage: "HDHaven 尚未启用或未配置账号密码", details: { channel } };
+          }
+          const client = new HdhavenClient({
+            baseUrl: cfg.baseUrl,
+            username: cfg.username,
+            password: cfg.password,
+            timeoutSeconds: cfg.timeoutSeconds,
+            cloudGateway,
+            sessionStore: createAccountHdhavenSessionStore(input.accountId),
+          });
+          const res = await client.checkin("normal");
+          return {
+            status: res.success ? (res.alreadyCheckedIn ? "already_checked_in" : "success") : "failed",
+            rewardSummary: res.success ? res.message : "",
+            ...(res.success ? {} : { errorMessage: res.message }),
+            details: { channel, ...(res.pointsDelta !== null ? { pointsDelta: res.pointsDelta } : {}) },
+            secretsToRedact: [cfg.password],
+          };
+        }
+        if (channel === "dian115") {
+          const cfg = await resolveDian115Config(input.settings);
+          if (!cfg.enabled || !cfg.email || !cfg.password) {
+            return { status: "skipped", rewardSummary: "", errorMessage: "Dian115 尚未启用或未配置邮箱密码", details: { channel } };
+          }
+          const client = new Dian115Client({
+            baseUrl: cfg.baseUrl,
+            email: cfg.email,
+            password: cfg.password,
+            timeoutSeconds: cfg.timeoutSeconds,
+            cloudGateway,
+            sessionStore: createAccountDian115SessionStore(input.accountId),
+          });
+          const res = await client.checkin("normal");
+          return {
+            status: res.success ? (res.alreadyCheckedIn ? "already_checked_in" : "success") : "failed",
+            rewardSummary: res.success ? res.message : "",
+            ...(res.success ? {} : { errorMessage: res.message }),
+            details: { channel, ...(res.pointsDelta !== null ? { pointsDelta: res.pointsDelta } : {}) },
+            secretsToRedact: [cfg.password],
+          };
+        }
+        const cfg = await resolveWoniuConfig(input.settings);
+        if (!cfg.enabled || !cfg.username || !cfg.password) {
+          return { status: "skipped", rewardSummary: "", errorMessage: "蜗牛尚未启用或未配置账号密码", details: { channel } };
+        }
+        const client = new WoniuClient({
+          baseUrl: cfg.baseUrl,
+          username: cfg.username,
+          password: cfg.password,
+          timeoutSeconds: cfg.timeoutSeconds,
+          cloudGateway,
+          sessionStore: createAccountWoniuSessionStore(input.accountId),
+        });
+        const res = await client.checkin();
+        return {
+          status: res.success ? (res.alreadyCheckedIn ? "already_checked_in" : "success") : "failed",
+          rewardSummary: res.success ? res.message : "",
+          ...(res.success ? {} : { errorMessage: res.message }),
+          details: { channel, ...(res.pointsDelta !== null ? { pointsDelta: res.pointsDelta } : {}) },
+          secretsToRedact: [cfg.password],
+        };
+      },
     });
   }
 

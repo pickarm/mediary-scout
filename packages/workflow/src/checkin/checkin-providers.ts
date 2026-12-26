@@ -103,6 +103,7 @@ export interface ExecuteCheckinProviderInput {
   quarkEnabled?: boolean;
   quarkParams?: Partial<QuarkCheckinParams> | null;
   quarkFetchFn?: CheckinFetchFn;
+  customRunner?: () => Promise<CheckinProviderResult>;
   requestTimeoutMs?: number;
   nowMs?: () => number;
 }
@@ -774,6 +775,18 @@ export async function executeCheckinProvider(
           ? { requestTimeoutMs: input.requestTimeoutMs }
           : {}),
       });
+    case "hdhaven":
+    case "dian115":
+    case "woniu":
+      if (input.customRunner) {
+        return input.customRunner();
+      }
+      return {
+        status: "skipped",
+        rewardSummary: "",
+        errorMessage: "该渠道尚未注入运行时执行器",
+        details: { channel: input.channel },
+      };
   }
 }
 

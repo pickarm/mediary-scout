@@ -44,6 +44,7 @@ export interface ExecuteChannelCheckinInput {
   quarkEnabled?: boolean;
   quarkParams?: Partial<QuarkCheckinParams> | null;
   quarkFetchFn?: CheckinFetchFn;
+  customRunner?: () => Promise<CheckinProviderResult>;
   requestTimeoutMs?: number;
   nowMs?: () => number;
   leaseMs?: number;
@@ -239,6 +240,7 @@ export async function executeChannelCheckin(
       ...(input.quarkEnabled !== undefined ? { quarkEnabled: input.quarkEnabled } : {}),
       ...(input.quarkParams !== undefined ? { quarkParams: input.quarkParams } : {}),
       ...(input.quarkFetchFn ? { quarkFetchFn: input.quarkFetchFn } : {}),
+      ...(input.customRunner ? { customRunner: input.customRunner } : {}),
       ...(input.requestTimeoutMs !== undefined
         ? { requestTimeoutMs: input.requestTimeoutMs }
         : {}),

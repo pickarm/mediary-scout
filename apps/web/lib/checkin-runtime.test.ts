@@ -145,7 +145,15 @@ describe("saveCheckinSettingsForAccount 与 getCheckinOverviewForAccount", () =>
         enabled: true,
         windowStartHour: 7,
         windowEndHour: 11,
-        channels: { hdhive: true, juying: false, quark: true, pan115: true },
+        channels: {
+          hdhive: true,
+          juying: false,
+          quark: true,
+          hdhaven: false,
+          dian115: false,
+          woniu: false,
+          pan115: true,
+        },
       },
       quarkPasteUrl:
         "https://drive-m.quark.cn/1/clouddrive/capacity/growth/info?pr=ucpro&fr=pc&kps=kps_A%2BB%3D%3D&sign=sign_X%2FY%3D&vcode=vcode_9988",

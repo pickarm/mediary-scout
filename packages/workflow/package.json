@@ -104,6 +104,14 @@
     "./media-server-audit": {
       "types": "./dist/media-server-audit/index.d.ts",
       "default": "./dist/media-server-audit/index.js"
+    },
+    "./cloud-solver-config": {
+      "types": "./dist/cloud-solver/types.d.ts",
+      "default": "./dist/cloud-solver/types.js"
+    },
+    "./cloud-solver": {
+      "types": "./dist/cloud-solver/index.d.ts",
+      "default": "./dist/cloud-solver/index.js"
     }
   },
   "dependencies": {

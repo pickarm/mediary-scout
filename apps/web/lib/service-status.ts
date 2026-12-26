@@ -296,3 +296,46 @@ export function juyingPills(input: {
   }
   return [{ label: "未配置", tone: "off" }];
 }
+
+/** 云端过盾与人机验证服务网关状态胶囊。 */
+export function cloudSolverPills(input: {
+  turnstileEnabled: boolean;
+  turnstileConfigured: boolean;
+  pageSolverEnabled: boolean;
+  pageSolverConfigured: boolean;
+  fromEnv: boolean;
+}): ServicePill[] {
+  const pills: ServicePill[] = [];
+  if (input.turnstileEnabled) {
+    pills.push(
+      input.turnstileConfigured
+        ? { label: "人机验证已启用", tone: "on" }
+        : { label: "人机验证待配地址/令牌", tone: "warn" },
+    );
+  }
+  if (input.pageSolverEnabled) {
+    pills.push(
+      input.pageSolverConfigured
+        ? { label: "云浏览器已启用", tone: "on" }
+        : { label: "云浏览器待配地址", tone: "warn" },
+    );
+  }
+  if (pills.length === 0) {
+    pills.push({ label: "未启用", tone: "off" });
+  }
+  if (input.fromEnv) pills.push(ENV_SOURCE_PILL);
+  return pills;
+}
+
+/** 轻量通用反爬社区站胶囊（SeedHub / 片库 / HDHaven / Dian115 / 蜗牛）。 */
+export function protectedSitePills(input: {
+  enabled: boolean;
+  configured: boolean;
+  tag?: string;
+}): ServicePill[] {
+  if (!input.enabled) return [{ label: "已关闭", tone: "off" }];
+  const status: ServicePill = input.configured
+    ? { label: "已接入", tone: "on" }
+    : { label: "配置不全", tone: "warn" };
+  return input.tag ? [status, { label: input.tag, tone: "neutral" }] : [status];
+}
