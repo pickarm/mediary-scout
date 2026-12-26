@@ -1,7 +1,8 @@
 # 巡影 v2 阶段 1 实测性能对比报告
 
 - **对比基线**：[benchmark-baseline.md](./benchmark-baseline.md)（Node.js `v24.21.0` + PostgreSQL 18.6）
-- **新引擎**：Go `go1.27.5 windows/amd64` + 全内存热状态引擎 + PostgreSQL 18.6（单一 `pgxpool` + 二进制 `COPY`）
+- **新引擎**：Go `go1.27.5 windows/amd64` 实测（生产容器根目录 `Dockerfile` 兼容 Go `1.25+` / `alpine:3.21`）+ 全内存热状态引擎 + PostgreSQL 18.6（单一 `pgxpool` + 二进制 `COPY`）
+- **测试口径说明**：下表均为同机进程内核心引擎 / SQL 微基准实测；端到端 HTTP 吞吐另受网络与反代 RTT 影响。
 - **单二进制体积**：`dist/xunying.exe` = **12.85 MB**（零 Node.js 运行时）
 - **硬件环境**：AMD Ryzen 7 8845H（同机公平对比）
 

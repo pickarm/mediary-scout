@@ -497,3 +497,162 @@ func TestTMDBImageProxyDirectCooldownFallbackAndCache(t *testing.T) {
 		t.Fatalf("磁盘缓存命中失败: code=%d ct=%s", recDisk.Code, recDisk.Header().Get("Content-Type"))
 	}
 }
+
+type tmdbRoundTripFunc func(req *http.Request) (*http.Response, error)
+
+func (f tmdbRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestTMDBClientMovieDetails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/movie/438631" {
+			http.NotFound(w, r)
+			return
+		}
+		cast := make([]map[string]any, 0, 12)
+		for i := 1; i <= 12; i++ {
+			cast = append(cast, map[string]any{"id": i, "name": fmt.Sprintf("主演-%d", i), "character": "角色"})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                   438631,
+			"title":                "沙丘",
+			"original_title":       "Dune",
+			"release_date":         "2021-09-15",
+			"runtime":              155,
+			"overview":             "厄拉科斯星球的史诗。",
+			"poster_path":          "/dune.jpg",
+			"backdrop_path":        "/dune_bg.jpg",
+			"vote_average":         7.8,
+			"genres":               []map[string]any{{"id": 878, "name": "科幻"}},
+			"production_countries": []map[string]any{{"iso_3166_1": "US"}},
+			"credits": map[string]any{
+				"cast": cast,
+				"crew": []map[string]any{
+					{"job": "Director", "name": "丹尼斯·维伦纽瓦"},
+					{"job": "Director", "name": "丹尼斯·维伦纽瓦"},
+					{"job": "Producer", "name": "制片人"},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	client, err := NewTMDBClient(TMDBClientOptions{ReadToken: "v4-token", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("创建客户端失败: %v", err)
+	}
+	if _, err := client.MovieDetails(context.Background(), 0); err == nil {
+		t.Fatal("无效电影 ID 应返回错误")
+	}
+	detail, err := client.MovieDetails(context.Background(), 438631)
+	if err != nil {
+		t.Fatalf("MovieDetails 失败: %v", err)
+	}
+	if detail.ID != 438631 || detail.Name != "沙丘" || detail.OriginalName != "Dune" || detail.FirstAirDate != "2021-09-15" {
+		t.Fatalf("电影基础信息解析异常: %+v", detail)
+	}
+	if detail.Runtime == nil || *detail.Runtime != 155 {
+		t.Fatalf("电影时长解析异常: %v", detail.Runtime)
+	}
+	if len(detail.Cast) != MaxCastMembers || len(detail.Creators) != 1 || detail.Creators[0] != "丹尼斯·维伦纽瓦" {
+		t.Fatalf("电影演职员/导演解析异常: cast=%d creators=%v", len(detail.Cast), detail.Creators)
+	}
+	if len(detail.OriginCountry) != 1 || detail.OriginCountry[0] != "US" {
+		t.Fatalf("电影产地回退 production_countries 失败: %v", detail.OriginCountry)
+	}
+}
+
+func TestTMDBImageProxySingleflightCancelAndPanicRecovery(t *testing.T) {
+	// 1. 等待方请求取消时必须立即返回，不阻塞等待 Singleflight 完成；且首个请求依然正常完成
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(sampleJPEG())
+	}))
+	defer srv.Close()
+
+	proxy := NewTMDBImageProxy(TMDBImageProxyOptions{
+		DirectOrigin:  srv.URL,
+		DirectTimeout: 3 * time.Second,
+	})
+
+	rec1 := httptest.NewRecorder()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		proxy.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/tmdb/image/w342/sf_cancel.jpg", nil))
+	}()
+	<-entered
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	req2 := httptest.NewRequest(http.MethodGet, "/api/tmdb/image/w342/sf_cancel.jpg", nil).WithContext(ctx2)
+	rec2 := httptest.NewRecorder()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		proxy.ServeHTTP(rec2, req2)
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	cancel2()
+	select {
+	case <-done2:
+	case <-time.After(1 * time.Second):
+		t.Fatal("图片代理 Singleflight 等待方未响应 r.Context().Done() 取消")
+	}
+
+	close(release)
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("图片代理主请求未正常完成")
+	}
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("主请求期望 200，实际=%d", rec1.Code)
+	}
+
+	// 2. 后台下载 panic 必须由 defer 清理 flights 并关闭 done，不死锁且后续请求可恢复
+	var shouldPanic atomic.Bool
+	shouldPanic.Store(true)
+	panicProxy := NewTMDBImageProxy(TMDBImageProxyOptions{
+		DirectOrigin: srv.URL,
+		HTTPClient: &http.Client{
+			Transport: tmdbRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if shouldPanic.Load() {
+					panic("simulated image fetch panic")
+				}
+				return http.DefaultTransport.RoundTrip(req)
+			}),
+		},
+	})
+
+	recPanic := httptest.NewRecorder()
+	panicDone := make(chan struct{})
+	go func() {
+		defer close(panicDone)
+		panicProxy.ServeHTTP(recPanic, httptest.NewRequest(http.MethodGet, "/api/tmdb/image/w342/sf_panic.jpg", nil))
+	}()
+	select {
+	case <-panicDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("图片代理 Singleflight 发生 panic 后未关闭 done 导致永久死锁")
+	}
+	if recPanic.Code != http.StatusBadGateway {
+		t.Fatalf("panic 后应返回 502，实际=%d", recPanic.Code)
+	}
+
+	shouldPanic.Store(false)
+	recRetry := httptest.NewRecorder()
+	panicProxy.ServeHTTP(recRetry, httptest.NewRequest(http.MethodGet, "/api/tmdb/image/w342/sf_panic.jpg", nil))
+	if recRetry.Code != http.StatusOK {
+		t.Fatalf("panic 恢复后再次请求应成功，实际=%d", recRetry.Code)
+	}
+}

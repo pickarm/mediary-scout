@@ -1,4 +1,4 @@
-# 巡影 v2 · Go 单二进制多阶段极简镜像（约 22 MB）
+# 巡影 v2 · Go 单二进制多阶段极简镜像（实测约 35.5 MB）
 # 兼容原 docker-compose.fork.yml 全部环境变量、端口 3000、/app/logs、/app/strm 与 healthcheck。
 
 ARG DOCKER_MIRROR
@@ -28,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
  && echo "${GIT_SHA}" > /out/BUILD_COMMIT \
  && echo "${VERSION}" > /out/BUILD_VERSION
 
-# 阶段 3：极简运行时镜像（~22 MB，含 /usr/local/bin/node 多调用兼容垫片）
+# 阶段 3：极简运行时镜像（实测约 35.5 MB，含 /usr/local/bin/node 多调用兼容垫片）
 FROM ${DOCKER_MIRROR:+${DOCKER_MIRROR}/library/}${ALPINE_IMAGE} AS runner
 ARG GIT_SHA=unknown
 ARG VERSION=2.0.0

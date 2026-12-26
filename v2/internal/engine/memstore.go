@@ -231,12 +231,15 @@ type FlushFunc func(ctx context.Context, batch DirtyBatch) error
 // OnChangeFunc 是关键状态变更时的同步回调钩子。
 type OnChangeFunc func(entity, id string)
 
+const defaultMaxDirtyPerKind = 50000
+
 // MemStoreOptions 配置 MemStore 行为。
 type MemStoreOptions struct {
 	FlushFunc          FlushFunc
 	FlushInterval      time.Duration
 	OnChange           OnChangeFunc
 	EventCapPerAccount int
+	MaxDirtyPerKind    int
 }
 
 // AccountDriveKey 是作品与文件的分区键。
@@ -321,6 +324,9 @@ func NewMemStore(opts MemStoreOptions) *MemStore {
 	if opts.EventCapPerAccount <= 0 {
 		opts.EventCapPerAccount = 10000
 	}
+	if opts.MaxDirtyPerKind <= 0 {
+		opts.MaxDirtyPerKind = defaultMaxDirtyPerKind
+	}
 	ms := &MemStore{
 		opts:         opts,
 		accounts:     make(map[string]*Account),
@@ -383,7 +389,7 @@ func (ms *MemStore) FlushNow(ctx context.Context) error {
 
 	if err := ms.opts.FlushFunc(ctx, batch); err != nil {
 		ms.dirtyMu.Lock()
-		ms.dirty = mergeDirtyBatches(batch, ms.dirty)
+		ms.dirty = mergeDirtyBatchesWithCap(batch, ms.dirty, ms.opts.MaxDirtyPerKind)
 		ms.dirtyMu.Unlock()
 		return err
 	}
@@ -411,19 +417,151 @@ func (ms *MemStore) Close(ctx context.Context) error {
 }
 
 func mergeDirtyBatches(older, newer DirtyBatch) DirtyBatch {
-	return DirtyBatch{
-		Accounts:       append(older.Accounts, newer.Accounts...),
-		Drives:         append(older.Drives, newer.Drives...),
-		Works:          append(older.Works, newer.Works...),
-		DeletedWorkIDs: append(older.DeletedWorkIDs, newer.DeletedWorkIDs...),
-		Files:          append(older.Files, newer.Files...),
-		DeletedFileIDs: append(older.DeletedFileIDs, newer.DeletedFileIDs...),
-		Jobs:           append(older.Jobs, newer.Jobs...),
-		Events:         append(older.Events, newer.Events...),
-		Messages:       append(older.Messages, newer.Messages...),
-		KVs:            append(older.KVs, newer.KVs...),
-		DeletedKVKeys:  append(older.DeletedKVKeys, newer.DeletedKVKeys...),
+	return mergeDirtyBatchesWithCap(older, newer, defaultMaxDirtyPerKind)
+}
+
+func mergeDirtyBatchesWithCap(older, newer DirtyBatch, maxPerKind int) DirtyBatch {
+	// 跨批次消解：若 newer 中删除了 older 里曾写入的实体，则从 older 的写入队列剔除；反之亦然。
+	newerDelWorks := make(map[string]struct{}, len(newer.DeletedWorkIDs))
+	for _, id := range newer.DeletedWorkIDs {
+		if id != "" {
+			newerDelWorks[id] = struct{}{}
+		}
 	}
+	newerUpsertWorks := make(map[string]struct{}, len(newer.Works))
+	for _, w := range newer.Works {
+		if w != nil && w.ID != "" {
+			newerUpsertWorks[w.ID] = struct{}{}
+		}
+	}
+	olderWorks := filterSlice(older.Works, func(w *Work) bool {
+		if w == nil || w.ID == "" {
+			return false
+		}
+		_, deleted := newerDelWorks[w.ID]
+		return !deleted
+	})
+	olderDelWorks := filterSlice(older.DeletedWorkIDs, func(id string) bool {
+		if id == "" {
+			return false
+		}
+		_, recreated := newerUpsertWorks[id]
+		return !recreated
+	})
+
+	newerDelFiles := make(map[string]struct{}, len(newer.DeletedFileIDs))
+	for _, id := range newer.DeletedFileIDs {
+		if id != "" {
+			newerDelFiles[id] = struct{}{}
+		}
+	}
+	newerUpsertFiles := make(map[string]struct{}, len(newer.Files))
+	for _, f := range newer.Files {
+		if f != nil && f.ID != "" {
+			newerUpsertFiles[f.ID] = struct{}{}
+		}
+	}
+	olderFiles := filterSlice(older.Files, func(f *FileNode) bool {
+		if f == nil || f.ID == "" {
+			return false
+		}
+		_, deleted := newerDelFiles[f.ID]
+		return !deleted
+	})
+	olderDelFiles := filterSlice(older.DeletedFileIDs, func(id string) bool {
+		if id == "" {
+			return false
+		}
+		_, recreated := newerUpsertFiles[id]
+		return !recreated
+	})
+
+	newerDelKVs := make(map[KVKey]struct{}, len(newer.DeletedKVKeys))
+	for _, k := range newer.DeletedKVKeys {
+		newerDelKVs[k] = struct{}{}
+	}
+	newerUpsertKVs := make(map[KVKey]struct{}, len(newer.KVs))
+	for _, kv := range newer.KVs {
+		if kv != nil {
+			newerUpsertKVs[KVKey{Namespace: kv.Namespace, AccountID: kv.AccountID, Key: kv.Key}] = struct{}{}
+		}
+	}
+	olderKVs := filterSlice(older.KVs, func(kv *KVEntry) bool {
+		if kv == nil {
+			return false
+		}
+		_, deleted := newerDelKVs[KVKey{Namespace: kv.Namespace, AccountID: kv.AccountID, Key: kv.Key}]
+		return !deleted
+	})
+	olderDelKVs := filterSlice(older.DeletedKVKeys, func(k KVKey) bool {
+		_, recreated := newerUpsertKVs[k]
+		return !recreated
+	})
+
+	return DirtyBatch{
+		Accounts:       dedupLatestByKey(older.Accounts, newer.Accounts, func(a *Account) (string, bool) { if a == nil || a.ID == "" { return "", false }; return a.ID, true }, maxPerKind),
+		Drives:         dedupLatestByKey(older.Drives, newer.Drives, func(d *Drive) (string, bool) { if d == nil || d.ID == "" { return "", false }; return d.ID, true }, maxPerKind),
+		Works:          dedupLatestByKey(olderWorks, newer.Works, func(w *Work) (string, bool) { if w == nil || w.ID == "" { return "", false }; return w.ID, true }, maxPerKind),
+		DeletedWorkIDs: dedupLatestByKey(olderDelWorks, newer.DeletedWorkIDs, func(id string) (string, bool) { return id, id != "" }, maxPerKind),
+		Files:          dedupLatestByKey(olderFiles, newer.Files, func(f *FileNode) (string, bool) { if f == nil || f.ID == "" { return "", false }; return f.ID, true }, maxPerKind),
+		DeletedFileIDs: dedupLatestByKey(olderDelFiles, newer.DeletedFileIDs, func(id string) (string, bool) { return id, id != "" }, maxPerKind),
+		Jobs:           dedupLatestByKey(older.Jobs, newer.Jobs, func(j *Job) (string, bool) { if j == nil || j.ID == "" { return "", false }; return j.ID, true }, maxPerKind),
+		Events:         dedupLatestByKey(older.Events, newer.Events, func(e *Event) (string, bool) { if e == nil || e.ID == "" { return "", false }; return e.ID, true }, maxPerKind),
+		Messages:       dedupLatestByKey(older.Messages, newer.Messages, func(m *Message) (string, bool) { if m == nil || m.ID == "" { return "", false }; return m.ID, true }, maxPerKind),
+		KVs:            dedupLatestByKey(olderKVs, newer.KVs, func(kv *KVEntry) (KVKey, bool) { if kv == nil { return KVKey{}, false }; return KVKey{Namespace: kv.Namespace, AccountID: kv.AccountID, Key: kv.Key}, true }, maxPerKind),
+		DeletedKVKeys:  dedupLatestByKey(olderDelKVs, newer.DeletedKVKeys, func(k KVKey) (KVKey, bool) { return k, true }, maxPerKind),
+	}
+}
+
+func filterSlice[T any](in []T, keep func(T) bool) []T {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]T, 0, len(in))
+	for _, v := range in {
+		if keep(v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// dedupLatestByKey 按主键合并 older 与 newer，保留每个主键的最新值并按上限裁剪（防 DB 不可用时 OOM）。
+func dedupLatestByKey[T any, K comparable](older, newer []T, keyFn func(T) (K, bool), maxCap int) []T {
+	total := len(older) + len(newer)
+	if total == 0 {
+		return nil
+	}
+	capHint := total
+	if maxCap > 0 && capHint > maxCap {
+		capHint = maxCap
+	}
+	seen := make(map[K]struct{}, capHint)
+	rev := make([]T, 0, capHint)
+
+	visitReverse := func(src []T) bool {
+		for i := len(src) - 1; i >= 0; i-- {
+			k, ok := keyFn(src[i])
+			if !ok {
+				continue
+			}
+			if _, exists := seen[k]; exists {
+				continue
+			}
+			seen[k] = struct{}{}
+			rev = append(rev, src[i])
+			if maxCap > 0 && len(rev) >= maxCap {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !visitReverse(newer) {
+		visitReverse(older)
+	}
+	slices.Reverse(rev)
+	return rev
 }
 
 func (ms *MemStore) notifyChange(entity, id string) {
@@ -438,6 +576,15 @@ func (ms *MemStore) notifyChange(entity, id string) {
 
 // UpsertAccount 写入或更新账号信息。
 func (ms *MemStore) UpsertAccount(a *Account) {
+	ms.upsertAccount(a, true)
+}
+
+// HydrateAccount 从数据库冷加载/热重载账号，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateAccount(a *Account) {
+	ms.upsertAccount(a, false)
+}
+
+func (ms *MemStore) upsertAccount(a *Account, markDirty bool) {
 	if a == nil || a.ID == "" {
 		return
 	}
@@ -453,12 +600,14 @@ func (ms *MemStore) UpsertAccount(a *Account) {
 	ms.accounts[cp.ID] = cp
 	ms.acctMu.Unlock()
 
-	if ms.opts.FlushFunc != nil {
+	if markDirty && ms.opts.FlushFunc != nil {
 		ms.dirtyMu.Lock()
 		ms.dirty.Accounts = append(ms.dirty.Accounts, cloneAccount(cp))
 		ms.dirtyMu.Unlock()
 	}
-	ms.notifyChange("account", cp.ID)
+	if markDirty {
+		ms.notifyChange("account", cp.ID)
+	}
 }
 
 // GetAccount 按 ID 获取账号副本。
@@ -474,6 +623,15 @@ func (ms *MemStore) GetAccount(id string) (*Account, bool) {
 
 // UpsertDrive 写入或更新网盘连接。
 func (ms *MemStore) UpsertDrive(d *Drive) {
+	ms.upsertDrive(d, true)
+}
+
+// HydrateDrive 从数据库冷加载/热重载网盘连接，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateDrive(d *Drive) {
+	ms.upsertDrive(d, false)
+}
+
+func (ms *MemStore) upsertDrive(d *Drive, markDirty bool) {
 	if d == nil || d.ID == "" {
 		return
 	}
@@ -489,12 +647,14 @@ func (ms *MemStore) UpsertDrive(d *Drive) {
 	ms.drives[cp.ID] = cp
 	ms.acctMu.Unlock()
 
-	if ms.opts.FlushFunc != nil {
+	if markDirty && ms.opts.FlushFunc != nil {
 		ms.dirtyMu.Lock()
 		ms.dirty.Drives = append(ms.dirty.Drives, cloneDrive(cp))
 		ms.dirtyMu.Unlock()
 	}
-	ms.notifyChange("drive", cp.ID)
+	if markDirty {
+		ms.notifyChange("drive", cp.ID)
+	}
 }
 
 // GetDrive 按 ID 获取网盘副本。
@@ -531,6 +691,15 @@ func (ms *MemStore) getOrCreatePartition(key AccountDriveKey) *workPartition {
 
 // UpsertWork 插入或更新作品，自动维护 (accountID, driveID) 分片索引、Trigram 倒排索引与 RCU 失效。
 func (ms *MemStore) UpsertWork(w *Work) {
+	ms.upsertWork(w, true)
+}
+
+// HydrateWork 从数据库冷加载/热重载作品，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateWork(w *Work) {
+	ms.upsertWork(w, false)
+}
+
+func (ms *MemStore) upsertWork(w *Work, markDirty bool) {
 	if w == nil || w.ID == "" {
 		return
 	}
@@ -589,12 +758,14 @@ func (ms *MemStore) UpsertWork(w *Work) {
 
 	ms.globalVer.Add(1)
 
-	if ms.opts.FlushFunc != nil {
+	if markDirty && ms.opts.FlushFunc != nil {
 		ms.dirtyMu.Lock()
 		ms.dirty.Works = append(ms.dirty.Works, cloneWork(cp))
 		ms.dirtyMu.Unlock()
 	}
-	ms.notifyChange("work", cp.ID)
+	if markDirty {
+		ms.notifyChange("work", cp.ID)
+	}
 }
 
 // GetWork 按 ID 获取作品副本。
@@ -838,6 +1009,15 @@ func cmpInt(a, b int) int {
 
 // UpsertFile 写入或更新文件节点。
 func (ms *MemStore) UpsertFile(f *FileNode) {
+	ms.upsertFile(f, true)
+}
+
+// HydrateFile 从数据库冷加载/热重载文件节点，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateFile(f *FileNode) {
+	ms.upsertFile(f, false)
+}
+
+func (ms *MemStore) upsertFile(f *FileNode, markDirty bool) {
 	if f == nil || f.ID == "" {
 		return
 	}
@@ -865,12 +1045,14 @@ func (ms *MemStore) UpsertFile(f *FileNode) {
 	m[cp.ID] = cp
 	ms.fileMu.Unlock()
 
-	if ms.opts.FlushFunc != nil {
+	if markDirty && ms.opts.FlushFunc != nil {
 		ms.dirtyMu.Lock()
 		ms.dirty.Files = append(ms.dirty.Files, cloneFileNode(cp))
 		ms.dirtyMu.Unlock()
 	}
-	ms.notifyChange("file", cp.ID)
+	if markDirty {
+		ms.notifyChange("file", cp.ID)
+	}
 }
 
 // GetFile 按 ID 获取文件节点副本。
@@ -918,6 +1100,15 @@ func isActiveJobStatus(status string) bool {
 
 // UpsertJob 插入或更新任务，并即时维护活跃任务内存索引。
 func (ms *MemStore) UpsertJob(j *Job) {
+	ms.upsertJob(j, true)
+}
+
+// HydrateJob 从数据库冷加载/热重载任务，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateJob(j *Job) {
+	ms.upsertJob(j, false)
+}
+
+func (ms *MemStore) upsertJob(j *Job, markDirty bool) {
 	if j == nil || j.ID == "" {
 		return
 	}
@@ -939,12 +1130,14 @@ func (ms *MemStore) UpsertJob(j *Job) {
 	}
 	ms.jobMu.Unlock()
 
-	if ms.opts.FlushFunc != nil {
+	if markDirty && ms.opts.FlushFunc != nil {
 		ms.dirtyMu.Lock()
 		ms.dirty.Jobs = append(ms.dirty.Jobs, cloneJob(cp))
 		ms.dirtyMu.Unlock()
 	}
-	ms.notifyChange("job", cp.ID)
+	if markDirty {
+		ms.notifyChange("job", cp.ID)
+	}
 }
 
 func (ms *MemStore) addActiveJobLocked(j *Job) {
@@ -1042,6 +1235,15 @@ func (ms *MemStore) ListActiveJobs(accountID, driveID string) []*Job {
 
 // AppendEvent 追加一条事件并维持按时间倒序的账号级事件窗口。
 func (ms *MemStore) AppendEvent(e *Event) {
+	ms.appendEvent(e, true)
+}
+
+// HydrateEvent 从数据库冷加载/热重载事件，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateEvent(e *Event) {
+	ms.appendEvent(e, false)
+}
+
+func (ms *MemStore) appendEvent(e *Event, markDirty bool) {
 	if e == nil || e.ID == "" {
 		return
 	}
@@ -1077,12 +1279,14 @@ func (ms *MemStore) AppendEvent(e *Event) {
 	ms.eventsByAcct[cp.AccountID] = list
 	ms.eventMu.Unlock()
 
-	if ms.opts.FlushFunc != nil {
+	if markDirty && ms.opts.FlushFunc != nil {
 		ms.dirtyMu.Lock()
 		ms.dirty.Events = append(ms.dirty.Events, cloneEvent(cp))
 		ms.dirtyMu.Unlock()
 	}
-	ms.notifyChange("event", cp.ID)
+	if markDirty {
+		ms.notifyChange("event", cp.ID)
+	}
 }
 
 // ListRecentEvents 按账号与可选分类返回最新事件列表。
@@ -1112,6 +1316,15 @@ func (ms *MemStore) ListRecentEvents(accountID, category string, limit int) []*E
 
 // UpsertMessage 写入或更新消息。
 func (ms *MemStore) UpsertMessage(m *Message) {
+	ms.upsertMessage(m, true)
+}
+
+// HydrateMessage 从数据库冷加载/热重载消息，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateMessage(m *Message) {
+	ms.upsertMessage(m, false)
+}
+
+func (ms *MemStore) upsertMessage(m *Message, markDirty bool) {
 	if m == nil || m.ID == "" {
 		return
 	}
@@ -1127,12 +1340,14 @@ func (ms *MemStore) UpsertMessage(m *Message) {
 	ms.messages[cp.ID] = cp
 	ms.msgMu.Unlock()
 
-	if ms.opts.FlushFunc != nil {
+	if markDirty && ms.opts.FlushFunc != nil {
 		ms.dirtyMu.Lock()
 		ms.dirty.Messages = append(ms.dirty.Messages, cloneMessage(cp))
 		ms.dirtyMu.Unlock()
 	}
-	ms.notifyChange("message", cp.ID)
+	if markDirty {
+		ms.notifyChange("message", cp.ID)
+	}
 }
 
 // GetMessage 按 ID 获取消息副本。
@@ -1241,6 +1456,60 @@ func (ms *MemStore) KVCAS(ns, accountID, key string, expectedVer int64, val json
 	return newVer, true
 }
 
+// KVSet 在写锁内原子写入或覆盖一条 KV 记录（永不因 CAS 竞争丢写），并递增版本号。
+func (ms *MemStore) KVSet(ns, accountID, key string, val json.RawMessage, expiresAt *time.Time) int64 {
+	return ms.kvSetInternal(ns, accountID, key, val, expiresAt, 0, time.Time{}, true)
+}
+
+// HydrateKV 从数据库冷加载/热重载一条 KV 记录，绝不入脏队列也不触发 Flush。
+func (ms *MemStore) HydrateKV(kv *KVEntry) {
+	if kv == nil || kv.Namespace == "" || kv.Key == "" {
+		return
+	}
+	ms.kvSetInternal(kv.Namespace, kv.AccountID, kv.Key, kv.Val, kv.ExpiresAt, kv.Version, kv.UpdatedAt, false)
+}
+
+func (ms *MemStore) kvSetInternal(ns, accountID, key string, val json.RawMessage, expiresAt *time.Time, initialVer int64, updatedAt time.Time, markDirty bool) int64 {
+	k := KVKey{Namespace: ns, AccountID: accountID, Key: key}
+	now := time.Now()
+	if updatedAt.IsZero() {
+		updatedAt = now
+	}
+
+	ms.kvMu.Lock()
+	var nextVer int64 = 1
+	if !markDirty && initialVer > 0 {
+		nextVer = initialVer
+	} else if cur, ok := ms.kvs[k]; ok {
+		if cur.ExpiresAt == nil || now.Before(*cur.ExpiresAt) {
+			nextVer = cur.Version + 1
+		}
+	} else if initialVer > 0 {
+		nextVer = initialVer
+	}
+	next := &KVEntry{
+		Namespace: ns,
+		AccountID: accountID,
+		Key:       key,
+		Val:       cloneRawJSON(val),
+		ExpiresAt: cloneTimePtr(expiresAt),
+		Version:   nextVer,
+		UpdatedAt: updatedAt,
+	}
+	ms.kvs[k] = next
+	ms.kvMu.Unlock()
+
+	if markDirty && ms.opts.FlushFunc != nil {
+		ms.dirtyMu.Lock()
+		ms.dirty.KVs = append(ms.dirty.KVs, cloneKV(next))
+		ms.dirtyMu.Unlock()
+	}
+	if markDirty {
+		ms.notifyChange("kv", ns+":"+accountID+":"+key)
+	}
+	return nextVer
+}
+
 // KVDelete 删除指定 KV 条目并加入异步删除队列。
 func (ms *MemStore) KVDelete(ns, accountID, key string) bool {
 	k := KVKey{Namespace: ns, AccountID: accountID, Key: key}
@@ -1260,6 +1529,77 @@ func (ms *MemStore) KVDelete(ns, accountID, key string) bool {
 	}
 	ms.notifyChange("kv_delete", ns+":"+accountID+":"+key)
 	return true
+}
+
+// DeleteKV 删除指定 KV 条目（KVDelete 的语义别名）并同步入脏删除队列。
+func (ms *MemStore) DeleteKV(ns, accountID, key string) bool {
+	return ms.KVDelete(ns, accountID, key)
+}
+
+// DeleteKVByPrefix 按命名空间、账号与键前缀批量删除 KV，并将全部删除主键入脏删除队列。
+func (ms *MemStore) DeleteKVByPrefix(ns, accountID, prefix string) int {
+	ms.kvMu.Lock()
+	var deleted []KVKey
+	for k := range ms.kvs {
+		if k.Namespace == ns && k.AccountID == accountID && strings.HasPrefix(k.Key, prefix) {
+			delete(ms.kvs, k)
+			deleted = append(deleted, k)
+		}
+	}
+	ms.kvMu.Unlock()
+	if len(deleted) == 0 {
+		return 0
+	}
+	if ms.opts.FlushFunc != nil {
+		ms.dirtyMu.Lock()
+		ms.dirty.DeletedKVKeys = append(ms.dirty.DeletedKVKeys, deleted...)
+		ms.dirtyMu.Unlock()
+	}
+	for _, k := range deleted {
+		ms.notifyChange("kv_delete", k.Namespace+":"+k.AccountID+":"+k.Key)
+	}
+	return len(deleted)
+}
+
+// DeleteSessionsByAccount 批量清除指定账号名下的全部会话 KV（同时兼容 account_id="" JSON 内嵌 accountId 与旧键），并入脏删除队列。
+func (ms *MemStore) DeleteSessionsByAccount(accountID string) int {
+	target := strings.TrimSpace(accountID)
+	if target == "" {
+		return 0
+	}
+	ms.kvMu.Lock()
+	var deleted []KVKey
+	for k, entry := range ms.kvs {
+		if k.Namespace != "session" {
+			continue
+		}
+		matched := k.AccountID == target
+		if !matched && entry != nil && len(entry.Val) > 0 {
+			var doc struct {
+				AccountID string `json:"accountId"`
+			}
+			if json.Unmarshal(entry.Val, &doc) == nil && doc.AccountID == target {
+				matched = true
+			}
+		}
+		if matched {
+			delete(ms.kvs, k)
+			deleted = append(deleted, k)
+		}
+	}
+	ms.kvMu.Unlock()
+	if len(deleted) == 0 {
+		return 0
+	}
+	if ms.opts.FlushFunc != nil {
+		ms.dirtyMu.Lock()
+		ms.dirty.DeletedKVKeys = append(ms.dirty.DeletedKVKeys, deleted...)
+		ms.dirtyMu.Unlock()
+	}
+	for _, k := range deleted {
+		ms.notifyChange("kv_delete", k.Namespace+":"+k.AccountID+":"+k.Key)
+	}
+	return len(deleted)
 }
 
 // ---------------------------------------------------------------------------

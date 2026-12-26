@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { apiFetch, mediaTypeLabel } from "../api";
+import { apiFetch, extractSearchItems, mediaTypeLabel } from "../api";
 import { navigate } from "../router";
-import type { NavItem, SearchResultItem, WallResult } from "../types";
+import type { NavItem, WallResult } from "../types";
 import { Icon } from "./Icons";
 
 interface CommandPaletteProps {
@@ -32,45 +32,50 @@ export function CommandPalette({ open, navItems, onClose }: CommandPaletteProps)
       setLoading(false);
       return;
     }
+    let cancelled = false;
     const timer = window.setTimeout(async () => {
       setLoading(true);
       const [searchRes, libRes] = await Promise.all([
-        apiFetch<SearchResultItem[] | { results?: SearchResultItem[]; items?: SearchResultItem[] }>(
-          `/api/search?q=${encodeURIComponent(q)}`,
-        ),
+        apiFetch<unknown>(`/api/search?q=${encodeURIComponent(q)}`),
         apiFetch<WallResult>(`/api/library/media?search=${encodeURIComponent(q)}&pageSize=8`),
       ]);
+      if (cancelled) return;
       const merged: Array<{ id: string; title: string; sub: string; path: string; badge?: string }> = [];
+      const seenKeys = new Set<string>();
       if (libRes.ok && libRes.data?.items) {
         for (const w of libRes.data.items) {
+          seenKeys.add(`${w.mediaType}_${w.tmdbId}`);
+          seenKeys.add(`id_${w.tmdbId}`);
           merged.push({
             id: `lib_${w.id}`,
             title: w.title,
             sub: `${mediaTypeLabel(w.mediaType)} · ${w.year || "未知年份"} · TMDB ${w.tmdbId}`,
-            path: `/show/${w.tmdbId}?type=${w.mediaType}`,
+            path: `/show/${w.tmdbId}?type=${encodeURIComponent(w.mediaType)}`,
             badge: "已在库",
           });
         }
       }
       if (searchRes.ok && searchRes.data) {
-        const list = Array.isArray(searchRes.data)
-          ? searchRes.data
-          : searchRes.data.results || searchRes.data.items || [];
-        for (const s of list.slice(0, 8)) {
-          if (merged.some((m) => m.id === `lib_${s.tmdbId}` || m.path.startsWith(`/show/${s.tmdbId}`))) continue;
+        const list = extractSearchItems(searchRes.data);
+        for (const s of list.slice(0, 10)) {
+          if (seenKeys.has(`${s.mediaType}_${s.tmdbId}`) || seenKeys.has(`id_${s.tmdbId}`)) continue;
+          seenKeys.add(`${s.mediaType}_${s.tmdbId}`);
           merged.push({
             id: `tmdb_${s.mediaType}_${s.tmdbId}`,
             title: s.title,
-            sub: `${mediaTypeLabel(s.mediaType)} · ${s.year || "未知年份"}`,
-            path: `/show/${s.tmdbId}?type=${s.mediaType}`,
-            badge: "全网",
+            sub: `${mediaTypeLabel(s.mediaType)} · ${s.year || "未知年份"}${s.voteAverage ? ` · ★ ${s.voteAverage.toFixed(1)}` : ""}`,
+            path: `/show/${s.tmdbId}?type=${encodeURIComponent(s.mediaType)}`,
+            badge: s.inLibrary ? "已在库" : "全网",
           });
         }
       }
       setItems(merged);
       setLoading(false);
     }, 220);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [open, query]);
 
   if (!open) return null;

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -56,8 +57,8 @@ var (
 	// ErrShowsMissingBlocked 物理拦截 /Shows/Missing 接口错误。
 	ErrShowsMissingBlocked = errors.New("安全拦截：严禁调用 /Shows/Missing（TMDB 抓取器下该接口恒为空）")
 
-	// 大小写不敏感正则，发送请求前物理拦截 /Shows/Missing。
-	reShowsMissingPath = regexp.MustCompile(`(?i)/shows/missing\b`)
+	// 大小写不敏感正则，发送请求前对归一化路径物理拦截 /Shows/Missing。
+	reShowsMissingPath = regexp.MustCompile(`(?i)(?:^|/)shows/missing(?:/|$)`)
 
 	reAuditBearerSecret = regexp.MustCompile(`(?i)((?:^|[?&;\s"'])authorization\s*[=:]\s*bearer\s+)([^&#\s"',;)}\]]+)`)
 	reAuditKVSecret     = regexp.MustCompile(`(?i)((?:^|[?&;\s"'])(?:api_?key|x-emby-token|x-mediabrowser-token|token|authorization)\s*[=:]\s*)([^&#\s"',;)}\]]+)`)
@@ -641,13 +642,42 @@ func (c *AuditClient) client() *http.Client {
 	}
 }
 
+// isShowsMissingBlockedPath 对路径去除查询串与锚点后循环解码（最多 3 轮直至稳定）并归一化，
+// 若解码失败则按 Fail-Closed 拦截，彻底防绕过物理阻断 /Shows/Missing。
+func isShowsMissingBlockedPath(pathWithQuery string) bool {
+	rawPath := pathWithQuery
+	if idx := strings.IndexAny(rawPath, "?#"); idx >= 0 {
+		rawPath = rawPath[:idx]
+	}
+	decoded := strings.ReplaceAll(rawPath, "\\", "/")
+	if reShowsMissingPath.MatchString(path.Clean(decoded)) {
+		return true
+	}
+	for i := 0; i < 3; i++ {
+		unescaped, err := url.PathUnescape(decoded)
+		if err != nil {
+			// 非法百分号编码按 Fail-Closed 直接拦截拒绝。
+			return true
+		}
+		unescaped = strings.ReplaceAll(unescaped, "\\", "/")
+		if reShowsMissingPath.MatchString(path.Clean(unescaped)) {
+			return true
+		}
+		if unescaped == decoded {
+			break
+		}
+		decoded = unescaped
+	}
+	return reShowsMissingPath.MatchString(path.Clean(decoded))
+}
+
 // RequestJSON 发送 GET 请求至 Emby/Jellyfin，物理拦截 /Shows/Missing 与演练模式，并脱敏所有错误。
 func (c *AuditClient) RequestJSON(ctx context.Context, kind MediaServerAuditKind, baseURL string, apiKey string, pathWithQuery string) (any, error) {
 	if c.isRehearsal() {
 		return nil, ErrAuditRehearsalForbidden
 	}
-	// 硬红线：发送前物理拦截 /Shows/Missing（大小写不敏感）。
-	if reShowsMissingPath.MatchString(pathWithQuery) {
+	// 硬红线：发送前先分离 Path、多轮解码并归一化后物理拦截 /Shows/Missing。
+	if isShowsMissingBlockedPath(pathWithQuery) {
 		return nil, ErrShowsMissingBlocked
 	}
 	cleanBase, err := ValidateMediaServerURL(baseURL, false)
@@ -780,6 +810,7 @@ func (c *AuditClient) ScanInventory(ctx context.Context, kind MediaServerAuditKi
 
 	seriesByID := make(map[string]*MediaServerSeriesInventory)
 	moviesByID := make(map[string]MediaServerMovieInventory)
+	seenEpisodes := make(map[string]struct{})
 	episodeCount := 0
 
 	for _, parentID := range scopes {
@@ -842,8 +873,15 @@ func (c *AuditClient) ScanInventory(ctx context.Context, kind MediaServerAuditKi
 			if !okS || !okE || epNum <= 0 {
 				continue
 			}
+			itemID := asTrimmedString(ep["Id"])
+			if itemID != "" {
+				if _, dup := seenEpisodes[itemID]; dup {
+					continue
+				}
+				seenEpisodes[itemID] = struct{}{}
+			}
 			series.Episodes = append(series.Episodes, MediaServerEpisodeEntry{
-				ItemID:        asTrimmedString(ep["Id"]),
+				ItemID:        itemID,
 				SeasonNumber:  seasonNum,
 				EpisodeNumber: epNum,
 				Path:          asTrimmedString(ep["Path"]),
@@ -1285,10 +1323,11 @@ func (c *AuditEnqueueCoordinator) EnqueueUpgrades(
 	unlock := c.lockAccount(acc)
 	defer unlock()
 
-	budget := cfg.MaxEnqueuePerRun
-	if budget <= 0 {
-		budget = defaultAuditMaxEnqueuePerRun
+	maxPerRun := cfg.MaxEnqueuePerRun
+	if maxPerRun <= 0 {
+		maxPerRun = defaultAuditMaxEnqueuePerRun
 	}
+	budget := maxPerRun
 	result := AuditEnqueueResult{
 		Enqueued: []AuditEnqueueItemOutcome{},
 		Skipped:  []AuditEnqueueItemOutcome{},
@@ -1313,7 +1352,7 @@ func (c *AuditEnqueueCoordinator) EnqueueUpgrades(
 				ItemKey: item.ItemKey,
 				Kind:    "upgrade",
 				Title:   item.Title,
-				Reason:  fmt.Sprintf("已达到单轮入队上限（%d）", cfg.MaxEnqueuePerRun),
+				Reason:  fmt.Sprintf("已达到单轮入队上限（%d）", maxPerRun),
 			})
 			continue
 		}

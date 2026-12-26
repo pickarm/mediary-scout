@@ -459,6 +459,150 @@ func TestEvaluateDeleteSafetyAllThreeLayers(t *testing.T) {
 	if d.Action != DeleteActionAllow {
 		t.Fatalf("正常小批量删片应放行：%+v", d)
 	}
+
+	// 50% 精确边界（MissingCount/TotalActive == 0.5）必须触发第三层熔断，绝不直接删掉半个库
+	d = EvaluateDeleteSafety(DeleteSafetyInput{
+		StrmRoot:             root,
+		TotalActive:          10,
+		MissingCount:         5,
+		DeleteBatchFuseCount: 50,
+		AbortThresholdCount:  20,
+		AbortThresholdRatio:  0.5,
+	})
+	if d.Action != DeleteActionFuseAbort || d.TrippedLayer != "mapping_empty_ratio" {
+		t.Fatalf("50%% 缺失边界必须熔断拦截：%+v", d)
+	}
+
+	// 批量阈值精确边界（pendingTotal == DeleteBatchFuseCount）必须挂起待人工确认
+	d = EvaluateDeleteSafety(DeleteSafetyInput{
+		StrmRoot:             root,
+		TotalActive:          100,
+		MissingCount:         5,
+		DeleteBatchFuseCount: 5,
+		AbortThresholdCount:  20,
+		AbortThresholdRatio:  0.5,
+	})
+	if d.Action != DeleteActionSuspendApproval || d.TrippedLayer != "batch_threshold" {
+		t.Fatalf("批量阈值精确边界必须挂起：%+v", d)
+	}
+
+	// 突空数量精确边界（MissingCount == AbortThresholdCount）必须熔断
+	d = EvaluateDeleteSafety(DeleteSafetyInput{
+		StrmRoot:             root,
+		TotalActive:          100,
+		MissingCount:         20,
+		DeleteBatchFuseCount: 50,
+		AbortThresholdCount:  20,
+		AbortThresholdRatio:  0.5,
+	})
+	if d.Action != DeleteActionFuseAbort || d.TrippedLayer != "mapping_empty_ratio" {
+		t.Fatalf("突空数量精确边界必须熔断：%+v", d)
+	}
+}
+
+func TestCrossMappingReplaceCleanupBoundaryAndFallback(t *testing.T) {
+	root := t.TempDir()
+	store := NewMemoryStrmStore()
+	eng := NewSyncEngine(SyncEngineOptions{StrmRoot: root, Store: store})
+	settings := StrmSettings{AccountID: "acc1", OpenListBaseURL: "http://127.0.0.1:5244", URLEncodingMode: URLEncodingSegment}
+
+	m115 := StrmMapping{ID: "m_115", ConnectedStorageID: "s115", StorageLabel: "115", OpenListPath: "/115", LocalSubpath: "movies_115"}
+	mQuark := StrmMapping{ID: "m_quark", ConnectedStorageID: "squark", StorageLabel: "Quark", OpenListPath: "/quark", LocalSubpath: "movies_quark"}
+
+	// 1. 已知旧映射跨映射 replace：应清理旧 .strm 与旧片目空目录 movies_115/Swap，同时保留旧映射根 movies_115
+	if _, err := eng.SyncMediaItem(settings, SyncItemInput{
+		Mapping: m115, OpenListPath: "/115/Old.mkv", RemoteFileID: "old-1", FileName: "Old.mkv",
+		LocalRelPath: "movies_115/Swap/Old.strm", MediaType: "movie", TMDBID: 77701,
+	}); err != nil {
+		t.Fatalf("入库旧映射失败: %v", err)
+	}
+	confRes, err := eng.SyncMediaItem(settings, SyncItemInput{
+		Mapping: mQuark, OpenListPath: "/quark/New.mkv", RemoteFileID: "new-1", FileName: "New.mkv",
+		LocalRelPath: "movies_quark/Swap/New.strm", MediaType: "movie", TMDBID: 77701,
+	})
+	if err != nil || confRes.Outcome != "conflict_suspended" || confRes.Conflict == nil {
+		t.Fatalf("期望触发跨映射冲突挂起: %+v err=%v", confRes, err)
+	}
+	if _, err := eng.ResolveConflict("acc1", confRes.Conflict.ID, ConflictReplace); err != nil {
+		t.Fatal(err)
+	}
+	repRes, err := eng.SyncMediaItem(settings, SyncItemInput{
+		Mapping: mQuark, OpenListPath: "/quark/New.mkv", RemoteFileID: "new-1", FileName: "New.mkv",
+		LocalRelPath: "movies_quark/Swap/New.strm", MediaType: "movie", TMDBID: 77701,
+	})
+	if err != nil || repRes.Outcome != "written" {
+		t.Fatalf("跨映射 replace 失败: %+v err=%v", repRes, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "movies_115", "Swap", "Old.strm")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("跨映射 replace 后旧 .strm 应被删除")
+	}
+	if _, err := os.Stat(filepath.Join(root, "movies_115", "Swap")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("跨映射 replace 后旧映射下的空片目目录应按旧映射边界清理")
+	}
+	if fi, err := os.Stat(filepath.Join(root, "movies_115")); err != nil || !fi.IsDir() {
+		t.Fatalf("旧映射根目录 movies_115 必须保留，不可被误删: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "movies_quark", "Swap", "New.strm")); err != nil {
+		t.Fatalf("新映射目标 .strm 应存在: %v", err)
+	}
+
+	// 2. 未知旧映射跨映射 replace：仅删除目标旧 .strm，绝不向上删除任何目录
+	orphanDir := filepath.Join(root, "legacy_sub", "FilmDir")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orphanStrm := filepath.Join(orphanDir, "Legacy.strm")
+	if err := os.WriteFile(orphanStrm, []byte("http://127.0.0.1:5244/d/legacy.mkv"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orphanStore := NewMemoryStrmStore()
+	orphanStore.UpsertEntry(StrmEntry{
+		AccountID:          "acc1",
+		MappingID:          "m_missing_old",
+		ConnectedStorageID: "s_old",
+		RemoteFileID:       "rf_old",
+		OpenListPath:       "/old/Legacy.mkv",
+		LocalStrmPath:      "legacy_sub/FilmDir/Legacy.strm",
+		MediaType:          "movie",
+		TMDBID:             77702,
+		Status:             "active",
+	})
+	eng2 := NewSyncEngine(SyncEngineOptions{StrmRoot: root, Store: orphanStore})
+	c2, err := eng2.SyncMediaItem(settings, SyncItemInput{
+		Mapping: mQuark, OpenListPath: "/quark/Fresh.mkv", RemoteFileID: "rf_new", FileName: "Fresh.mkv",
+		LocalRelPath: "movies_quark/FilmDir/Fresh.strm", MediaType: "movie", TMDBID: 77702,
+	})
+	if err != nil || c2.Conflict == nil {
+		t.Fatalf("期望冲突挂起: %+v err=%v", c2, err)
+	}
+	if _, err := eng2.ResolveConflict("acc1", c2.Conflict.ID, ConflictReplace); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng2.SyncMediaItem(settings, SyncItemInput{
+		Mapping: mQuark, OpenListPath: "/quark/Fresh.mkv", RemoteFileID: "rf_new", FileName: "Fresh.mkv",
+		LocalRelPath: "movies_quark/FilmDir/Fresh.strm", MediaType: "movie", TMDBID: 77702,
+	}); err != nil {
+		t.Fatalf("未知旧映射 replace 执行失败: %v", err)
+	}
+	if _, err := os.Stat(orphanStrm); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("未知旧映射 replace 后目标旧 .strm 应被删除")
+	}
+	if fi, err := os.Stat(orphanDir); err != nil || !fi.IsDir() {
+		t.Fatalf("找不到旧映射时严禁向上删空目录，legacy_sub/FilmDir 应保留: err=%v", err)
+	}
+}
+
+func TestRedactMultipleBearerTokens(t *testing.T) {
+	raw := `err1 Authorization: Bearer secret_tok_alpha; retry bearer secret_tok_beta, third="BEARER   secret_tok_gamma" token=t1&token=t2`
+	out := RedactOpenListSecrets(raw, nil)
+	for _, leak := range []string{"secret_tok_alpha", "secret_tok_beta", "secret_tok_gamma", "t1", "t2"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("多令牌脱敏不彻底，仍残留 %q，输出: %s", leak, out)
+		}
+	}
+	if strings.Count(out, "[REDACTED]") < 5 {
+		t.Fatalf("期望至少 5 处 [REDACTED]，实际输出: %s", out)
+	}
 }
 
 func TestEmbyWebhookSecretAndRefresh(t *testing.T) {
@@ -660,5 +804,97 @@ func TestScraperRenameGateNFOMultiSourceAndArtworkPlan(t *testing.T) {
 	_ = os.WriteFile(lockedPath, []byte("<movie><lockdata>true</lockdata></movie>"), 0o644)
 	if st, err := WriteNFOIfChanged(root, lockedPath, xmlStr); err != nil || st != "locked_skipped" {
 		t.Fatalf("lockdata 锁定文件未被保护：status=%s err=%v", st, err)
+	}
+}
+
+func TestScraperHardeningNFOTraversalDoubanAnimeAndHTMLArtwork(t *testing.T) {
+	// 1. 电影分支读取既有 .nfo 前必须校验路径位于 StrmRoot 内，严禁 ../ 越权读取
+	parent := t.TempDir()
+	strmRoot := filepath.Join(parent, "strm_root")
+	outsideDir := filepath.Join(parent, "outside")
+	if err := os.MkdirAll(strmRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretNFO := filepath.Join(outsideDir, "秘密 (2024).nfo")
+	if err := os.WriteFile(secretNFO, []byte("<movie><plot>TOP_SECRET_DATA</plot></movie>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &ScraperEngine{Now: time.Now}
+	baseMeta := AggregatedMetadata{MediaType: "movie", Title: "秘密", Year: 2024, TMDBID: 12345}
+	// 绝对路径形式 ../ 穿越
+	if _, err := eng.Scrape(context.Background(), ScrapeRequest{
+		StrmRoot: strmRoot,
+		MediaDir: outsideDir,
+		FilePath: filepath.Join(strmRoot, "..", "outside", "秘密 (2024).strm"),
+		Renamed:  true,
+		Metadata: baseMeta,
+	}); err == nil {
+		t.Fatal("电影分支绝对路径 ../ 越权读取外部 .nfo 必须被拦截")
+	}
+	// 相对路径形式 ../ 穿越
+	if _, err := eng.Scrape(context.Background(), ScrapeRequest{
+		StrmRoot: strmRoot,
+		MediaDir: strmRoot,
+		FilePath: "../outside/秘密 (2024).strm",
+		Renamed:  true,
+		Metadata: baseMeta,
+	}); err == nil {
+		t.Fatal("电影分支相对路径 ../ 越权读取外部 .nfo 必须被拦截")
+	}
+
+	// 2. 豆瓣详情补全将 mediaType == "anime" 映射为 /tv/<id>，不再请求必然 404 的 /anime/<id>
+	var requestedPaths []string
+	doubanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPaths = append(requestedPaths, r.URL.Path)
+		if r.URL.Path == "/tv/35678901" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     "35678901",
+				"title":  "葬送的芙莉莲",
+				"year":   "2023",
+				"intro":  "勇者一行打倒魔王之后的旅程。",
+				"rating": map[string]any{"value": 9.5, "count": 120000},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer doubanSrv.Close()
+
+	dc := &DoubanDetailClient{BaseURL: doubanSrv.URL}
+	dt := dc.FetchDetail(context.Background(), "anime", "35678901", "", "葬送的芙莉莲", 2023)
+	if dt == nil || dt.Title != "葬送的芙莉莲" {
+		t.Fatalf("豆瓣 anime 映射 tv 拉取详情失败: dt=%+v paths=%v", dt, requestedPaths)
+	}
+	if len(requestedPaths) != 1 || requestedPaths[0] != "/tv/35678901" {
+		t.Fatalf("豆瓣 anime 应请求 /tv/35678901，实际请求路径: %v", requestedPaths)
+	}
+
+	// 3. 图片下载 HTML 错误页探测：先 TrimSpace 再小写匹配 <!doctype / <html
+	artSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/doctype.jpg":
+			_, _ = w.Write([]byte("  \r\n<!doctype html><html><body>404</body></html>"))
+		case "/html.jpg":
+			_, _ = w.Write([]byte("\t <HTML><body>502 Bad Gateway</body></html>"))
+		case "/real.jpg":
+			_, _ = w.Write([]byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer artSrv.Close()
+
+	artEng := &ScraperEngine{HTTPClient: artSrv.Client()}
+	done := artEng.DownloadArtwork(context.Background(), strmRoot, []ArtworkTask{
+		{Kind: "poster", TargetPath: filepath.Join(strmRoot, "doctype.jpg"), SourceURL: artSrv.URL + "/doctype.jpg"},
+		{Kind: "fanart", TargetPath: filepath.Join(strmRoot, "html.jpg"), SourceURL: artSrv.URL + "/html.jpg"},
+		{Kind: "thumb", TargetPath: filepath.Join(strmRoot, "real.jpg"), SourceURL: artSrv.URL + "/real.jpg"},
+	})
+	if len(done) != 1 || filepath.Base(done[0]) != "real.jpg" {
+		t.Fatalf("带空白与小写的 HTML 错误页必须被拦截，仅放行真实图片，实际: %v", done)
 	}
 }

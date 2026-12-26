@@ -436,15 +436,21 @@ func (m *migrator) migrateSessions(ctx context.Context) error {
 	}
 	rows.Close()
 
+	// 统一将老库会话写入 kv_cache(ns='session', account_id='', k=<sessionId>)，
+	// 与网关按 sessionID 查会话的 KVGet("session", "", sid) 契约保持 100% 一致。
 	for _, r := range list {
 		var expPtr *time.Time
 		if t, ok := parseTimeFlexible(r.expiresAt); ok {
 			expPtr = &t
 		}
 		val := mustMarshalJSON(map[string]any{
-			"id": r.id, "accountId": r.accountID, "expiresAt": r.expiresAt, "createdAt": r.createdAt,
+			"id":        r.id,
+			"sessionId": r.id,
+			"accountId": r.accountID,
+			"expiresAt": r.expiresAt,
+			"createdAt": r.createdAt,
 		})
-		if err := m.putKV(ctx, "session", r.accountID, r.id, val, expPtr); err != nil {
+		if err := m.putKV(ctx, "session", "", r.id, val, expPtr); err != nil {
 			return err
 		}
 	}
@@ -478,6 +484,8 @@ func (m *migrator) migrateAppSettings(ctx context.Context) error {
 	rows.Close()
 
 	// 逐字节保留原始字符串（特别是 session_secret），绝不经 JSON 二次解释改动字节。
+	// 统一以 {"value": "<原文>"} 结构落入 kv_cache(ns='app_setting', account_id='', k=<key>)，
+	// 保持读取契约清晰规范且与既有查询/测试 100% 向后兼容。
 	for _, r := range list {
 		val := mustMarshalJSON(map[string]string{"value": r.v})
 		if err := m.putKV(ctx, "app_setting", "", r.k, val, nil); err != nil {

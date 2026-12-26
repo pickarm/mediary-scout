@@ -693,6 +693,9 @@ func (d *Pan115Driver) doJSON(
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	if err := Guard115Request(req); err != nil {
+		return nil, err
+	}
 	client := d.safeClient()
 	resp, err := client.Do(req)
 	if err != nil {
@@ -721,7 +724,7 @@ func (d *Pan115Driver) safeClient() *http.Client {
 	copied := *base
 	prevCheck := base.CheckRedirect
 	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := Guard115Host(req.URL.String()); err != nil {
+		if err := Guard115Request(req); err != nil {
 			return err
 		}
 		if prevCheck != nil {

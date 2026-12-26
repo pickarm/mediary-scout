@@ -749,3 +749,283 @@ func (f *countingAncestorFetcher) GetDirectoryAncestors(_ context.Context, direc
 	copy(cp, src)
 	return cp, nil
 }
+
+func TestPan115LifePathTraversalAncestorsAndOpenlistBFS(t *testing.T) {
+	m := Pan115LifeStrmMapping{ID: "m1", ConnectedStorageID: "st_1", Enabled: true, RemoteRootID: "100", RemoteRootPath: "/电影", OpenlistPath: "/115/电影"}
+
+	// 1. ancestors 任一非根段含 .. / . / 斜杠 / 反斜杠 / 空串均必须拦截
+	badAncestors := [][]Pan115LifeDirectoryAncestor{
+		{{CID: "0", Name: "根目录"}, {CID: "100", Name: "电影"}, {CID: "200", Name: ".."}},
+		{{CID: "0", Name: "根目录"}, {CID: "100", Name: "电影"}, {CID: "200", Name: "a/b"}},
+		{{CID: "0", Name: "根目录"}, {CID: "100", Name: "电影"}, {CID: "200", Name: `a\b`}},
+		{{CID: "0", Name: "根目录"}, {CID: "100", Name: "电影"}, {CID: "200", Name: "bad\x00name"}},
+		{{CID: "0", Name: "根目录"}, {CID: "100", Name: ".."}, {CID: "200", Name: "sub"}},
+	}
+	for i, anc := range badAncestors {
+		if got, ok := DeriveOpenlistPathsFor115Event(anc, "good.mkv", m); ok {
+			t.Fatalf("用例 %d: 非法祖先链必须被拦截，实际返回 %+v", i, got)
+		}
+	}
+
+	// 2. BFS 遍历 OpenList 子项含 ../../etc 或 ../evil.mkv 时必须拦截跳过，绝不跳出 mapping.OpenlistPath，且严禁触发清理
+	var listedDirs []string
+	var syncedPaths []string
+	gateCalled := false
+
+	ev := Pan115LifeMatchedEvent{
+		Event: Pan115LifeEventItem{
+			ID: "901", FileID: "dir_x", ParentID: "100", FileName: "新目录",
+			IsDirectory: true, ActionKind: Pan115LifeActionRename, TypeCode: 20,
+		},
+		Ancestors:           []Pan115LifeDirectoryAncestor{{CID: "0", Name: "根目录"}, {CID: "100", Name: "电影"}},
+		MatchedStrmMappings: []Pan115LifeStrmMapping{m},
+	}
+	oldEntry := Pan115LifeStrmEntry{
+		ID: "e1", MappingID: "m1", ConnectedStorageID: "st_1",
+		RemoteFileID: "f_old", RemotePath: "/电影/新目录/old.mkv",
+		OpenlistPath: "/115/电影/新目录/old.mkv", LocalStrmPath: "新目录/old.strm",
+	}
+
+	out, err := FlushLifeSyncBatch(context.Background(), []Pan115LifeMatchedEvent{ev}, Pan115LifeSyncDeps{
+		AccountID:          "acct_1",
+		ConnectedStorageID: "st_1",
+		ListActiveEntries: func(ctx context.Context, accountID string) ([]Pan115LifeStrmEntry, error) {
+			return []Pan115LifeStrmEntry{oldEntry}, nil
+		},
+		ListOpenlistDir: func(ctx context.Context, openlistDir string) (*Pan115LifeDirListing, error) {
+			listedDirs = append(listedDirs, openlistDir)
+			return &Pan115LifeDirListing{
+				Items: []Pan115LifeDirItem{
+					{Name: "../../etc", IsDir: true},
+					{Name: "..", IsDir: true},
+					{Name: "../escape.mkv", IsDir: false, Size: 100},
+					{Name: "safe.mkv", IsDir: false, Size: 200},
+				},
+				Total:    4,
+				HasTotal: true,
+			}, nil
+		},
+		SyncVideoItem: func(ctx context.Context, m Pan115LifeStrmMapping, openlistPath, remotePath, remoteFileID, fileName string, fileSize int64) (Pan115LifeSyncResult, error) {
+			syncedPaths = append(syncedPaths, openlistPath)
+			return Pan115LifeSyncResult{Outcome: "written", LocalStrmPath: "新目录/" + fileName + ".strm"}, nil
+		},
+		CleanupGate: func(ctx context.Context, batch Pan115LifeCleanupBatch) (Pan115LifeCleanupDecision, error) {
+			gateCalled = true
+			return Pan115LifeCleanupDecision{Approved: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("BFS 穿越拦截测试意外报错：%v", err)
+	}
+	for _, d := range listedDirs {
+		if !isWithinLifeBasePath(m.OpenlistPath, d) {
+			t.Fatalf("BFS 访问目录跳出映射前缀：%q", d)
+		}
+	}
+	if len(syncedPaths) != 1 || syncedPaths[0] != "/115/电影/新目录/safe.mkv" {
+		t.Fatalf("仅应同步安全视频，实际同步列表=%v", syncedPaths)
+	}
+	if gateCalled || len(out.IncompleteDirs) == 0 {
+		t.Fatalf("命中非法子项时应标记遍历不完整且禁止触发清理：gate=%v out=%+v", gateCalled, out)
+	}
+}
+
+type flakyNilAncestorFetcher struct {
+	mu    sync.Mutex
+	calls int
+	resp  [][]Pan115LifeDirectoryAncestor
+}
+
+func (f *flakyNilAncestorFetcher) GetDirectoryAncestors(_ context.Context, _ string) ([]Pan115LifeDirectoryAncestor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := f.calls
+	f.calls++
+	if idx >= len(f.resp) {
+		return nil, nil
+	}
+	return f.resp[idx], nil
+}
+
+func TestPan115LifeResolveAncestorsDoesNotCacheTransientNil(t *testing.T) {
+	fetcher := &flakyNilAncestorFetcher{
+		resp: [][]Pan115LifeDirectoryAncestor{
+			nil, // 第 1 次模拟 state:false 瞬时返回 nil, nil
+			{{CID: "0", Name: "根目录"}, {CID: "100", Name: "剧集"}}, // 第 2 次恢复正常
+		},
+	}
+	coord := NewPan115LifeSyncCoordinator(0)
+	anc1, err := coord.resolveAncestors(context.Background(), "100", fetcher)
+	if err != nil || anc1 != nil {
+		t.Fatalf("第 1 次应返回 nil,nil：anc=%+v err=%v", anc1, err)
+	}
+	// 第 2 次必须重新调用 fetcher，绝不能命中永久负缓存
+	anc2, err := coord.resolveAncestors(context.Background(), "100", fetcher)
+	if err != nil || len(anc2) != 2 || anc2[1].Name != "剧集" {
+		t.Fatalf("第 2 次恢复正常应重新查到真实祖先链：anc=%+v err=%v", anc2, err)
+	}
+	if fetcher.calls != 2 {
+		t.Fatalf("预期 fetcher 被调用 2 次，实际=%d", fetcher.calls)
+	}
+	// 第 3 次命中正常缓存，不再调 fetcher；且 setCachedAncestors(nil) 不得覆盖正常缓存
+	coord.setCachedAncestors("100", nil)
+	anc3, err := coord.resolveAncestors(context.Background(), "100", fetcher)
+	if err != nil || len(anc3) != 2 || fetcher.calls != 2 {
+		t.Fatalf("正常缓存不应被 nil 覆盖：anc=%+v calls=%d err=%v", anc3, fetcher.calls, err)
+	}
+}
+
+func TestPan115LifeFlushBucketRollbackMergesDuplicateKey(t *testing.T) {
+	coord := NewPan115LifeSyncCoordinator(0)
+	store := NewInMemoryPan115LifeCursorStore()
+	baseNow := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	_, _ = store.RecordPullSuccess(context.Background(), "acct_1", "st_1", Pan115LifePullSuccessInput{
+		LastEventID: "100", LastEventTime: 1000, AdvanceCursor: true, Now: baseNow,
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	oldLedger := Pan115LifeStrmEntry{ID: "ledger_old", MappingID: "m1", RemoteFileID: "fid_dup", LocalStrmPath: "old.strm"}
+	oldScanRow := &Pan115LifeScanLedgerRow{FileID: "fid_dup", Path: "/剧集/老路径"}
+
+	key := bucketKey("acct_1", "st_1", "default")
+	b1 := &pan115LifeDebounceBucket{
+		key:              key,
+		accountID:        "acct_1",
+		connectedStorage: "st_1",
+		scopeKey:         "default",
+		firstQueuedAt:    baseNow,
+		dueAt:            baseNow.Add(10 * time.Second),
+		orderedKeys:      []string{"file:fid_dup"},
+		eventsByKey: map[string]Pan115LifeMatchedEvent{
+			"file:fid_dup": {
+				Event:                    Pan115LifeEventItem{ID: "101", FileID: "fid_dup", FileName: "old.mkv", ActionKind: Pan115LifeActionMove},
+				MatchedByExistingLedger:  true,
+				MatchedAcquisitionTarget: true,
+				MatchedLedgerEntries:     []Pan115LifeStrmEntry{oldLedger},
+				MatchedScanLedgerRow:     oldScanRow,
+			},
+		},
+		batchHighWater: Pan115LifeHighWater{LastEventID: "101", LastEventTime: 1001},
+		cursorStore:    store,
+		deps: Pan115LifeSyncDeps{
+			AccountID:          "acct_1",
+			ConnectedStorageID: "st_1",
+			ListActiveEntries: func(ctx context.Context, accountID string) ([]Pan115LifeStrmEntry, error) {
+				close(started)
+				<-release
+				return nil, errors.New("模拟冲刷期数据库瞬断")
+			},
+		},
+	}
+	coord.mu.Lock()
+	coord.buckets[key] = b1
+	coord.mu.Unlock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = coord.FlushAll(context.Background(), baseNow.Add(15*time.Second))
+	}()
+
+	<-started
+	// 冲刷在途期间，同 dedupKey 的新事件落入新桶 existing
+	newLedger := Pan115LifeStrmEntry{ID: "ledger_new", MappingID: "m1", RemoteFileID: "fid_dup", LocalStrmPath: "new.strm"}
+	coord.mu.Lock()
+	coord.buckets[key] = &pan115LifeDebounceBucket{
+		key:              key,
+		accountID:        "acct_1",
+		connectedStorage: "st_1",
+		scopeKey:         "default",
+		firstQueuedAt:    baseNow.Add(5 * time.Second),
+		dueAt:            baseNow.Add(15 * time.Second),
+		orderedKeys:      []string{"file:fid_dup"},
+		eventsByKey: map[string]Pan115LifeMatchedEvent{
+			"file:fid_dup": {
+				Event:                Pan115LifeEventItem{ID: "102", FileID: "fid_dup", FileName: "new.mkv", ActionKind: Pan115LifeActionRename},
+				MatchedLedgerEntries: []Pan115LifeStrmEntry{newLedger},
+			},
+		},
+		batchHighWater: Pan115LifeHighWater{LastEventID: "102", LastEventTime: 1002},
+		cursorStore:    store,
+	}
+	coord.mu.Unlock()
+
+	close(release)
+	wg.Wait()
+
+	coord.mu.Lock()
+	mergedBucket := coord.buckets[key]
+	coord.mu.Unlock()
+	if mergedBucket == nil {
+		t.Fatal("回滚后应保留合并后的桶")
+	}
+	mergedEv, ok := mergedBucket.eventsByKey["file:fid_dup"]
+	if !ok {
+		t.Fatal("合并后桶内缺少 file:fid_dup")
+	}
+	if mergedEv.Event.ID != "102" {
+		t.Fatalf("应保留较新的事件本体 ID=102，实际=%s", mergedEv.Event.ID)
+	}
+	if !mergedEv.MatchedByExistingLedger || !mergedEv.MatchedAcquisitionTarget {
+		t.Fatalf("合并回滚后丢失旧事件布尔元数据：%+v", mergedEv)
+	}
+	if mergedEv.MatchedScanLedgerRow == nil || mergedEv.MatchedScanLedgerRow.Path != "/剧集/老路径" {
+		t.Fatalf("合并回滚后丢失旧事件扫描行路径：%+v", mergedEv.MatchedScanLedgerRow)
+	}
+	if len(mergedEv.MatchedLedgerEntries) != 2 {
+		t.Fatalf("合并回滚后应保留新旧 2 条账本记录，实际=%+v", mergedEv.MatchedLedgerEntries)
+	}
+}
+
+func TestPan115LifeDeleteDirNormalizesAndGuardsRootScanPath(t *testing.T) {
+	allEntries := []Pan115LifeStrmEntry{
+		{ID: "e_keep", MappingID: "m1", ConnectedStorageID: "st_1", RemotePath: "/电影/保留.mkv", OpenlistPath: "/115/电影/保留.mkv", LocalStrmPath: "保留.strm"},
+		{ID: "e_del", MappingID: "m1", ConnectedStorageID: "st_1", RemotePath: "/剧集/老剧/E01.mkv", OpenlistPath: "/115/剧集/老剧/E01.mkv", LocalStrmPath: "老剧/E01.strm"},
+	}
+
+	// 1. 扫描行路径为 "/" 或 "///" 时必须拒绝进入清理候选，严防全库误删
+	for _, rootPath := range []string{"/", "///", "  /  ", `\` } {
+		ev := Pan115LifeMatchedEvent{
+			Event: Pan115LifeEventItem{
+				ID: "d1", FileID: "dir_root", FileName: "root", IsDirectory: true, ActionKind: Pan115LifeActionDelete,
+			},
+			MatchedScanLedgerRow: &Pan115LifeScanLedgerRow{FileID: "dir_root", Path: rootPath},
+		}
+		out, err := FlushLifeSyncBatch(context.Background(), []Pan115LifeMatchedEvent{ev}, Pan115LifeSyncDeps{
+			AccountID:          "acct_1",
+			ConnectedStorageID: "st_1",
+			ListActiveEntries: func(ctx context.Context, accountID string) ([]Pan115LifeStrmEntry, error) {
+				return allEntries, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("根目录删除守卫报错：%v", err)
+		}
+		if len(out.PendingCleanups) != 0 {
+			t.Fatalf("scanPath=%q 规范化为根路径时严禁生成批量清理候选，实际=%+v", rootPath, out.PendingCleanups)
+		}
+	}
+
+	// 2. 含尾斜杠/反斜杠的非根路径规范化后应精准命中该目录下条目，不伤及 /电影/保留.mkv
+	evNormal := Pan115LifeMatchedEvent{
+		Event: Pan115LifeEventItem{
+			ID: "d2", FileID: "dir_show", FileName: "老剧", IsDirectory: true, ActionKind: Pan115LifeActionDelete,
+		},
+		MatchedScanLedgerRow: &Pan115LifeScanLedgerRow{FileID: "dir_show", Path: `\剧集\老剧\`},
+	}
+	out, err := FlushLifeSyncBatch(context.Background(), []Pan115LifeMatchedEvent{evNormal}, Pan115LifeSyncDeps{
+		AccountID:          "acct_1",
+		ConnectedStorageID: "st_1",
+		ListActiveEntries: func(ctx context.Context, accountID string) ([]Pan115LifeStrmEntry, error) {
+			return allEntries, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("正常目录删除报错：%v", err)
+	}
+	if len(out.PendingCleanups) != 1 || out.PendingCleanups[0].Entry.ID != "e_del" {
+		t.Fatalf("规范化 scanPath 后应仅精准命中 e_del，实际=%+v", out.PendingCleanups)
+	}
+}

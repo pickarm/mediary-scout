@@ -1,7 +1,16 @@
-import { useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { apiFetch, formatTime, stopGlobalSSE } from "../api";
 import { navigate } from "../router";
-import type { ConfigFieldSchema, DriveBrandMeta, PluginMeta, UpdateStatus } from "../types";
+import type {
+  BoundDriveInfo,
+  ConfigFieldSchema,
+  DriveBrandMeta,
+  PluginMeta,
+  QRPollResponse,
+  QRSessionResponse,
+  SettingsValuesResponse,
+  UpdateStatus,
+} from "../types";
 import { Icon } from "../components/Icons";
 
 interface AutoFormProps {
@@ -11,12 +20,78 @@ interface AutoFormProps {
 }
 
 const DEFAULT_SIX_DRIVES: DriveBrandMeta[] = [
-  { provider: "pan115", label: "115 网盘", authKind: "cookie", provisionRootId: "0", writeScope: "parents", supportsMagnet: true, supportsQrConfirm: true, assumeChineseSubsFromTitle: false, resourceProviderKinds: ["share", "magnet"], requiredCredentialKeys: ["cookie"] },
-  { provider: "quark", label: "夸克网盘", authKind: "cookie", provisionRootId: "0", writeScope: "parents", supportsMagnet: false, supportsQrConfirm: true, assumeChineseSubsFromTitle: false, resourceProviderKinds: ["share"], requiredCredentialKeys: ["cookie"] },
-  { provider: "uc", label: "UC 网盘", authKind: "cookie", provisionRootId: "0", writeScope: "parents", supportsMagnet: false, supportsQrConfirm: true, assumeChineseSubsFromTitle: false, resourceProviderKinds: ["share"], requiredCredentialKeys: ["cookie"] },
-  { provider: "guangya", label: "光鸭云盘", authKind: "token", provisionRootId: "0", writeScope: "listed", supportsMagnet: true, supportsQrConfirm: true, assumeChineseSubsFromTitle: false, resourceProviderKinds: ["share", "magnet"], requiredCredentialKeys: ["token"] },
-  { provider: "tianyi", label: "天翼云盘", authKind: "cookie", provisionRootId: "-11", writeScope: "listed", supportsMagnet: false, supportsQrConfirm: true, assumeChineseSubsFromTitle: false, resourceProviderKinds: ["share"], requiredCredentialKeys: ["cookie"] },
-  { provider: "pan123", label: "123 云盘", authKind: "token", provisionRootId: "0", writeScope: "listed", supportsMagnet: true, supportsQrConfirm: false, assumeChineseSubsFromTitle: false, resourceProviderKinds: ["share", "magnet"], requiredCredentialKeys: ["accessToken"] },
+  {
+    provider: "pan115",
+    label: "115 网盘",
+    authKind: "cookie",
+    provisionRootId: "0",
+    writeScope: "parents",
+    supportsMagnet: true,
+    supportsQrConfirm: true,
+    assumeChineseSubsFromTitle: false,
+    resourceProviderKinds: ["share", "magnet"],
+    requiredCredentialKeys: ["cookie"],
+  },
+  {
+    provider: "quark",
+    label: "夸克网盘",
+    authKind: "cookie",
+    provisionRootId: "0",
+    writeScope: "parents",
+    supportsMagnet: false,
+    supportsQrConfirm: true,
+    assumeChineseSubsFromTitle: false,
+    resourceProviderKinds: ["share"],
+    requiredCredentialKeys: ["cookie"],
+  },
+  {
+    provider: "uc",
+    label: "UC 网盘",
+    authKind: "cookie",
+    provisionRootId: "0",
+    writeScope: "parents",
+    supportsMagnet: false,
+    supportsQrConfirm: true,
+    assumeChineseSubsFromTitle: false,
+    resourceProviderKinds: ["share"],
+    requiredCredentialKeys: ["cookie"],
+  },
+  {
+    provider: "guangya",
+    label: "光鸭云盘",
+    authKind: "token",
+    provisionRootId: "0",
+    writeScope: "listed",
+    supportsMagnet: true,
+    supportsQrConfirm: false,
+    assumeChineseSubsFromTitle: false,
+    resourceProviderKinds: ["share", "magnet"],
+    requiredCredentialKeys: ["token"],
+  },
+  {
+    provider: "tianyi",
+    label: "天翼云盘",
+    authKind: "token",
+    provisionRootId: "-11",
+    writeScope: "listed",
+    supportsMagnet: false,
+    supportsQrConfirm: true,
+    assumeChineseSubsFromTitle: false,
+    resourceProviderKinds: ["share"],
+    requiredCredentialKeys: ["token"],
+  },
+  {
+    provider: "pan123",
+    label: "123 网盘",
+    authKind: "token",
+    provisionRootId: "0",
+    writeScope: "listed",
+    supportsMagnet: true,
+    supportsQrConfirm: true,
+    assumeChineseSubsFromTitle: false,
+    resourceProviderKinds: ["share", "magnet"],
+    requiredCredentialKeys: ["accessToken"],
+  },
 ];
 
 const KIND_LABELS: Record<string, string> = {
@@ -30,9 +105,76 @@ const KIND_LABELS: Record<string, string> = {
   solver: "验证解算器",
 };
 
+function isRedactedMask(val: unknown): boolean {
+  if (typeof val !== "string") return false;
+  const s = val.trim();
+  return s === "********" || s.startsWith("••••") || s === "[REDACTED]" || s === "***";
+}
+
+function asObj(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function normalizeBoundDrives(raw: SettingsValuesResponse["drives"]): Record<string, BoundDriveInfo> {
+  const map: Record<string, BoundDriveInfo> = {};
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const provider = String(item.provider || "").trim().toLowerCase();
+      if (provider) map[provider] = item;
+    }
+  } else if (raw && typeof raw === "object") {
+    for (const [k, item] of Object.entries(raw)) {
+      if (!item || typeof item !== "object") continue;
+      const provider = String(item.provider || k).trim().toLowerCase();
+      if (provider) map[provider] = { ...item, provider };
+    }
+  }
+  return map;
+}
+
+function isDriveBound(info?: BoundDriveInfo): boolean {
+  if (!info) return false;
+  if (info.bound === false || info.status === "unbound") return false;
+  return Boolean(
+    info.bound === true ||
+      info.hasCredential === true ||
+      info.uid ||
+      info.status === "active" ||
+      info.status === "bound" ||
+      info.status === "ok" ||
+      info.status === "expired" ||
+      info.status === "error",
+  );
+}
+
+function driveStatusMeta(info?: BoundDriveInfo): { text: string; cls: string } {
+  if (!info || !isDriveBound(info)) {
+    return { text: "未绑定", cls: "" };
+  }
+  if (info.status === "expired") {
+    return { text: "凭证已失效", cls: "tag-warn" };
+  }
+  if (info.status === "error" || info.status === "frozen") {
+    return { text: "状态异常", cls: "tag-err" };
+  }
+  const suffix = info.label && info.label !== info.provider ? ` · ${info.label}` : info.uid ? ` · ${info.uid}` : "";
+  return { text: `已绑定${suffix}`, cls: "tag-ok" };
+}
+
+function updateStatusTag(status?: string, hasUpdate?: boolean): { text: string; cls: string } {
+  if (status === "available" || hasUpdate) return { text: "发现新版本", cls: "tag-warn" };
+  if (status === "latest") return { text: "已是最新版本", cls: "tag-ok" };
+  if (status === "disabled") return { text: "未启用检测", cls: "" };
+  if (status === "unreachable" || status === "offline") return { text: "远端暂不可达", cls: "tag-err" };
+  return { text: "状态待确认", cls: "tag-cyan" };
+}
+
 export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) {
   const [section, setSection] = useState<"drives" | "plugins" | "update" | "account">("drives");
-  const [values, setValues] = useState<Record<string, Record<string, unknown>>>({});
+  const [serverValues, setServerValues] = useState<Record<string, unknown>>({});
+  const [boundDrives, setBoundDrives] = useState<Record<string, BoundDriveInfo>>({});
+  const [edits, setEdits] = useState<Record<string, Record<string, unknown>>>({});
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
   const [qrDrive, setQrDrive] = useState<DriveBrandMeta | null>(null);
@@ -48,53 +190,124 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
 
   const activeDrives = drives.length > 0 ? drives : DEFAULT_SIX_DRIVES;
 
-  const checkUpdate = async () => {
+  const loadSettingsValues = useCallback(async () => {
+    const res = await apiFetch<SettingsValuesResponse>("/api/settings/values");
+    if (res.ok && res.data) {
+      setServerValues(asObj(res.data.values) || {});
+      setBoundDrives(normalizeBoundDrives(res.data.drives));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettingsValues();
+  }, [loadSettingsValues]);
+
+  const checkUpdate = useCallback(async (force = false) => {
     setCheckingUpdate(true);
-    const res = await apiFetch<UpdateStatus>("/api/update/status");
+    const url = force ? "/api/update/status?force=1" : "/api/update/status";
+    const res = await apiFetch<UpdateStatus>(url);
     setCheckingUpdate(false);
     if (res.ok && res.data) {
       setUpdateInfo(res.data);
     } else {
       setUpdateInfo({
-        message: res.notReady
-          ? "镜像更新检测接口将在后续阶段接入"
-          : res.error || "暂时无法获取更新状态",
+        status: "unreachable",
+        message: res.error || "暂时无法获取更新状态",
       });
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (section === "update" && !updateInfo) {
-      void checkUpdate();
+      void checkUpdate(false);
     }
-  }, [section, updateInfo]);
+  }, [section, updateInfo, checkUpdate]);
 
   const setFieldValue = (scope: string, key: string, val: unknown) => {
-    setValues((prev) => ({
+    setEdits((prev) => ({
       ...prev,
       [scope]: { ...(prev[scope] || {}), [key]: val },
     }));
   };
 
-  const getFieldValue = (scope: string, field: ConfigFieldSchema): unknown => {
-    const bucket = values[scope];
-    if (bucket && field.key in bucket) return bucket[field.key];
-    return field.default ?? (field.type === "bool" ? false : "");
+  const lookupSavedRaw = (scope: string, itemId: string, key: string): { found: boolean; value: unknown } => {
+    const byScope = asObj(serverValues[scope]);
+    if (byScope && key in byScope) return { found: true, value: byScope[key] };
+    const byId = asObj(serverValues[itemId]);
+    if (byId && key in byId) return { found: true, value: byId[key] };
+    if (key in serverValues) return { found: true, value: serverValues[key] };
+    return { found: false, value: undefined };
   };
 
-  const saveConfig = async (scope: string, endpoint: string, label: string) => {
+  const getFieldState = (
+    scope: string,
+    itemId: string,
+    field: ConfigFieldSchema,
+  ): { value: unknown; configuredSecret: boolean } => {
+    const isSecret = Boolean(field.secret || field.type === "secret");
+    const bucket = edits[scope];
+    const saved = lookupSavedRaw(scope, itemId, field.key);
+    const savedHasSecret =
+      isSecret && saved.found && (isRedactedMask(saved.value) || (typeof saved.value === "string" && saved.value.trim().length > 0));
+
+    if (bucket && field.key in bucket) {
+      return { value: bucket[field.key], configuredSecret: savedHasSecret };
+    }
+    if (saved.found) {
+      if (isSecret) {
+        // 脱敏字段不把掩码塞进输入框，防止误覆盖
+        return { value: "", configuredSecret: savedHasSecret };
+      }
+      return { value: saved.value, configuredSecret: false };
+    }
+    return {
+      value: field.default ?? (field.type === "bool" ? false : ""),
+      configuredSecret: false,
+    };
+  };
+
+  const saveConfig = async (
+    scope: string,
+    itemId: string,
+    endpoint: string,
+    label: string,
+    fields: ConfigFieldSchema[],
+  ) => {
     setSavingKey(scope);
     setFeedback(null);
-    const res = await apiFetch(endpoint, {
+
+    const payload: Record<string, unknown> = {};
+    const edited = edits[scope] || {};
+    for (const f of fields) {
+      const isSecret = Boolean(f.secret || f.type === "secret");
+      if (f.key in edited) {
+        const val = edited[f.key];
+        if (isSecret && (val === "" || isRedactedMask(val))) continue;
+        payload[f.key] = val;
+      } else if (!isSecret) {
+        const saved = lookupSavedRaw(scope, itemId, f.key);
+        if (saved.found) {
+          payload[f.key] = saved.value;
+        } else if (f.default !== undefined) {
+          payload[f.key] = f.default;
+        }
+      }
+    }
+
+    const res = await apiFetch<{ ok?: boolean; message?: string }>(endpoint, {
       method: "POST",
-      json: values[scope] || {},
+      json: payload,
     });
     setSavingKey(null);
     if (res.ok) {
-      setFeedback({ kind: "ok", text: `已保存「${label}」配置` });
+      setEdits((prev) => {
+        const next = { ...prev };
+        delete next[scope];
+        return next;
+      });
+      setFeedback({ kind: "ok", text: res.data?.message || `已保存「${label}」配置` });
+      await loadSettingsValues();
       onRefreshRegistry();
-    } else if (res.notReady) {
-      setFeedback({ kind: "warn", text: `「${label}」配置保存接口将在后续阶段接入，表单结构已按注册表自动生成。` });
     } else {
       setFeedback({ kind: "err", text: res.error || `保存「${label}」失败` });
     }
@@ -103,8 +316,8 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
   const handlePasswordChange = async (e: Event) => {
     e.preventDefault();
     setFeedback(null);
-    if (newPassword.length < 6) {
-      setFeedback({ kind: "err", text: "新密码长度至少需要 6 位" });
+    if (newPassword.length < 8) {
+      setFeedback({ kind: "err", text: "新密码长度至少需要 8 位" });
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -141,6 +354,13 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
     groupedPlugins.set(k, list);
   }
 
+  const updateStatusCode = updateInfo?.status || updateInfo?.state;
+  const hasUpdate = updateStatusCode === "available" || Boolean(updateInfo?.hasUpdate);
+  const remoteVersion = updateInfo?.remoteVersion || updateInfo?.latestVersion || updateInfo?.remote?.version || "—";
+  const remoteDigest = updateInfo?.remoteDigest || updateInfo?.manifestDigest || updateInfo?.remote?.manifestDigest;
+  const updateCheckedAt = updateInfo?.checkedAt || updateInfo?.remote?.checkedAt;
+  const updateTag = updateStatusTag(updateStatusCode, hasUpdate);
+
   return (
     <div class="col" style={{ gap: "18px" }}>
       <div class="panel-head" style={{ marginBottom: 0 }}>
@@ -173,24 +393,31 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
         <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))" }}>
           {activeDrives.map((drv) => {
             const scope = `drive:${drv.provider}`;
+            const boundInfo = boundDrives[drv.provider.toLowerCase()];
+            const statusBadge = driveStatusMeta(boundInfo);
             const fields: ConfigFieldSchema[] =
               drv.configSchema && drv.configSchema.length > 0
                 ? drv.configSchema
-                : (drv.requiredCredentialKeys || ["cookie"]).map((k) => ({
+                : (drv.requiredCredentialKeys || [drv.authKind === "token" ? "token" : "cookie"]).map((k) => ({
                     key: k,
-                    label: k === "cookie" ? "访问凭证 Cookie" : k === "token" ? "访问令牌 Token" : k,
+                    label: k === "cookie" ? "访问凭证 Cookie" : k === "token" || k === "accessToken" ? "访问令牌 Token" : k,
                     type: "secret",
                     group: "凭证",
                     secret: true,
-                    description: "已脱敏保护，留空表示保持现有凭证不变",
+                    description: "已加密脱敏保护，留空表示保持现有凭证不变",
                   }));
 
             return (
               <section class="card col" key={drv.provider}>
-                <div class="row" style={{ justifyContent: "space-between" }}>
+                <div class="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
                   <div>
-                    <div class="h2">{drv.label}</div>
-                    <div class="dim mono" style={{ fontSize: "11.5px" }}>{drv.provider} · 写范围 {drv.writeScope}</div>
+                    <div class="row" style={{ gap: "8px" }}>
+                      <div class="h2">{drv.label}</div>
+                      <span class={`tag ${statusBadge.cls}`}>{statusBadge.text}</span>
+                    </div>
+                    <div class="dim mono" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+                      {drv.provider} · 写范围 {drv.writeScope}
+                    </div>
                   </div>
                   <div class="row" style={{ gap: "6px" }}>
                     {drv.supportsMagnet && <span class="tag tag-cyan">磁力离线</span>}
@@ -199,27 +426,29 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
                 </div>
 
                 <div class="col" style={{ gap: "10px" }}>
-                  {fields.map((f) => (
-                    <SchemaField
-                      key={f.key}
-                      field={f}
-                      value={getFieldValue(scope, f)}
-                      onChange={(v) => setFieldValue(scope, f.key, v)}
-                    />
-                  ))}
+                  {fields.map((f) => {
+                    const st = getFieldState(scope, drv.provider, f);
+                    return (
+                      <SchemaField
+                        key={f.key}
+                        field={f}
+                        value={st.value}
+                        configuredSecret={st.configuredSecret || Boolean(boundInfo?.hasCredential || isDriveBound(boundInfo))}
+                        onChange={(v) => setFieldValue(scope, f.key, v)}
+                      />
+                    );
+                  })}
                 </div>
 
                 <div class="row" style={{ justifyContent: "flex-end", marginTop: "4px" }}>
-                  {drv.supportsQrConfirm && (
-                    <button type="button" class="btn btn-sm" onClick={() => setQrDrive(drv)}>
-                      扫码绑定
-                    </button>
-                  )}
+                  <button type="button" class="btn btn-sm" onClick={() => setQrDrive(drv)}>
+                    扫码绑定
+                  </button>
                   <button
                     type="button"
                     class="btn btn-primary btn-sm"
                     disabled={savingKey === scope}
-                    onClick={() => void saveConfig(scope, `/api/settings/drive/${drv.provider}`, drv.label)}
+                    onClick={() => void saveConfig(scope, drv.provider, `/api/settings/drive/${drv.provider}`, drv.label, fields)}
                   >
                     {savingKey === scope ? "保存中..." : "保存配置"}
                   </button>
@@ -233,9 +462,9 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
       {section === "plugins" && (
         plugins.length === 0 ? (
           <div class="empty">
-            <div class="empty-title">当前注册表尚未下发扩展插件</div>
+            <div class="empty-title">当前未加载扩展插件</div>
             <div class="empty-desc">
-              资源源、社区源、刮削器、签到渠道、推送机器人及媒体服务器适配器将在后续阶段自注册至 /api/meta/registry，此页会自动生成对应配置面板。
+              请检查后端服务状态或点击刷新后重试，已注册的插件将按注册表自动生成配置项。
             </div>
           </div>
         ) : (
@@ -259,21 +488,25 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
                         {fields.length === 0 ? (
                           <div class="muted" style={{ fontSize: "12.5px" }}>该插件暂无额外可配置字段。</div>
                         ) : (
-                          fields.map((f) => (
-                            <SchemaField
-                              key={f.key}
-                              field={f}
-                              value={getFieldValue(scope, f)}
-                              onChange={(v) => setFieldValue(scope, f.key, v)}
-                            />
-                          ))
+                          fields.map((f) => {
+                            const st = getFieldState(scope, p.id, f);
+                            return (
+                              <SchemaField
+                                key={f.key}
+                                field={f}
+                                value={st.value}
+                                configuredSecret={st.configuredSecret}
+                                onChange={(v) => setFieldValue(scope, f.key, v)}
+                              />
+                            );
+                          })
                         )}
                         <div class="row" style={{ justifyContent: "flex-end" }}>
                           <button
                             type="button"
                             class="btn btn-primary btn-sm"
                             disabled={savingKey === scope}
-                            onClick={() => void saveConfig(scope, `/api/settings/plugin/${p.id}`, p.label)}
+                            onClick={() => void saveConfig(scope, p.id, `/api/settings/plugin/${p.id}`, p.label, fields)}
                           >
                             {savingKey === scope ? "保存中..." : "保存设置"}
                           </button>
@@ -289,10 +522,13 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
       )}
 
       {section === "update" && (
-        <section class="card col" style={{ maxWidth: "680px" }}>
+        <section class="card col" style={{ maxWidth: "720px" }}>
           <div class="row" style={{ justifyContent: "space-between" }}>
-            <h2 class="h2">镜像与版本更新检测</h2>
-            <button type="button" class="btn btn-sm" disabled={checkingUpdate} onClick={() => void checkUpdate()}>
+            <div class="row">
+              <h2 class="h2">镜像与版本更新检测</h2>
+              {updateInfo && <span class={`tag ${updateTag.cls}`}>{updateTag.text}</span>}
+            </div>
+            <button type="button" class="btn btn-sm" disabled={checkingUpdate} onClick={() => void checkUpdate(true)}>
               <Icon name="refresh" size={14} /> {checkingUpdate ? "检查中..." : "立即检查"}
             </button>
           </div>
@@ -300,19 +536,36 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
             <div class="stat-card">
               <div class="stat-label">当前版本</div>
               <div class="stat-value mono" style={{ fontSize: "16px" }}>{updateInfo?.currentVersion || "v2"}</div>
-              <div class="stat-sub mono">{updateInfo?.currentCommit || "—"}</div>
+              <div class="stat-sub mono">
+                {updateInfo?.currentCommit ? updateInfo.currentCommit.slice(0, 12) : "—"}
+              </div>
             </div>
             <div class="stat-card">
               <div class="stat-label">远端最新</div>
-              <div class="stat-value mono" style={{ fontSize: "16px" }}>{updateInfo?.latestVersion || "—"}</div>
-              <div class="stat-sub">{updateInfo?.checkedAt ? `检查于 ${formatTime(updateInfo.checkedAt)}` : "尚未同步"}</div>
+              <div class="stat-value mono" style={{ fontSize: "16px" }}>{remoteVersion}</div>
+              <div class="stat-sub">
+                {updateCheckedAt ? `检查于 ${formatTime(updateCheckedAt)}` : "尚未同步"}
+              </div>
             </div>
           </div>
-          {updateInfo?.message && (
-            <div class={`alert ${updateInfo.hasUpdate ? "alert-warn" : ""}`}>{updateInfo.message}</div>
+          {remoteDigest && (
+            <div class="dim mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
+              远端镜像摘要：{remoteDigest}
+            </div>
           )}
-          {updateInfo?.hasUpdate && (
-            <pre class="log-pre">docker compose -f docker-compose.fork.yml pull web && docker compose -f docker-compose.fork.yml up -d --force-recreate web</pre>
+          {updateInfo?.message && (
+            <div class={`alert ${hasUpdate ? "alert-warn" : updateStatusCode === "latest" ? "alert-ok" : ""}`}>
+              {updateInfo.message}
+            </div>
+          )}
+          {(hasUpdate || updateInfo?.updateCommand) && (
+            <div class="col" style={{ gap: "6px" }}>
+              <div class="field-label">更新命令</div>
+              <pre class="log-pre" style={{ marginTop: 0 }}>
+                {updateInfo?.updateCommand ||
+                  "docker compose -f docker-compose.fork.yml pull web && docker compose -f docker-compose.fork.yml up -d --force-recreate web"}
+              </pre>
+            </div>
           )}
         </section>
       )}
@@ -331,10 +584,11 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
               />
             </div>
             <div class="field">
-              <label class="field-label">新密码（至少 6 位）</label>
+              <label class="field-label">新密码（至少 8 位）</label>
               <input
                 class="input"
                 type="password"
+                placeholder="至少 8 位字符"
                 value={newPassword}
                 onInput={(e) => setNewPassword((e.target as HTMLInputElement).value)}
               />
@@ -344,6 +598,7 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
               <input
                 class="input"
                 type="password"
+                placeholder="请再次输入新密码"
                 value={confirmPassword}
                 onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
               />
@@ -372,26 +627,332 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
       )}
 
       {qrDrive && (
-        <div class="modal-backdrop" onClick={() => setQrDrive(null)}>
-          <div class="modal-box" style={{ maxWidth: "380px", padding: "20px" }} onClick={(e) => e.stopPropagation()}>
-            <div class="row" style={{ justifyContent: "space-between" }}>
-              <h3 class="h2">{qrDrive.label} · 扫码登录</h3>
-              <button type="button" class="btn btn-ghost btn-icon btn-sm" onClick={() => setQrDrive(null)}>
-                <Icon name="close" size={16} />
+        <QRLoginModal
+          drive={qrDrive}
+          onClose={() => setQrDrive(null)}
+          onBoundSuccess={() => {
+            setFeedback({ kind: "ok", text: `${qrDrive.label} 绑定成功并已加密落库` });
+            void loadSettingsValues();
+            onRefreshRegistry();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+interface QRLoginModalProps {
+  drive: DriveBrandMeta;
+  onClose: () => void;
+  onBoundSuccess: () => void;
+}
+
+function isRenderableImgSrc(raw?: string): boolean {
+  if (!raw) return false;
+  const s = raw.trim();
+  return s.startsWith("data:image/") || s.startsWith("http://") || s.startsWith("https://") || s.startsWith("/");
+}
+
+function QRLoginModal({ drive, onClose, onBoundSuccess }: QRLoginModalProps) {
+  const [attempt, setAttempt] = useState(0);
+  const [phase, setPhase] = useState<"loading" | "waiting" | "scanned" | "confirmed" | "expired" | "error">("loading");
+  const [sessionId, setSessionId] = useState("");
+  const [imgSrc, setImgSrc] = useState("");
+  const [imgBroken, setImgBroken] = useState(false);
+  const [qrContent, setQrContent] = useState("");
+  const [userCode, setUserCode] = useState("");
+  const [statusText, setStatusText] = useState("正在向网盘申请登录二维码...");
+  const [confirmCode, setConfirmCode] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const pollTimerRef = useRef<number | null>(null);
+  const boundNotifiedRef = useRef(false);
+
+  const clearPollTimer = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    boundNotifiedRef.current = false;
+    clearPollTimer();
+
+    setPhase("loading");
+    setSessionId("");
+    setImgSrc("");
+    setImgBroken(false);
+    setQrContent("");
+    setUserCode("");
+    setConfirmCode("");
+    setStatusText(`正在申请 ${drive.label} 登录二维码...`);
+
+    const schedulePoll = (sid: string) => {
+      clearPollTimer();
+      pollTimerRef.current = window.setTimeout(async () => {
+        if (cancelled) return;
+        const pollRes = await apiFetch<QRPollResponse>(
+          `/api/drives/${encodeURIComponent(drive.provider)}/qrcode/status?sessionId=${encodeURIComponent(sid)}`,
+        );
+        if (cancelled) return;
+
+        if (!pollRes.ok || !pollRes.data) {
+          if (pollRes.status === 404) {
+            setPhase("expired");
+            setStatusText(pollRes.error || "二维码会话已过期，请重新获取");
+          } else {
+            setPhase("error");
+            setStatusText(pollRes.error || "查询扫码状态失败，请重试");
+          }
+          clearPollTimer();
+          return;
+        }
+
+        const st = pollRes.data;
+        if (st.status === "confirmed" || st.bound === true) {
+          clearPollTimer();
+          setPhase("confirmed");
+          setStatusText(st.message || "网盘绑定成功并已加密落库");
+          if (!boundNotifiedRef.current) {
+            boundNotifiedRef.current = true;
+            onBoundSuccess();
+          }
+          return;
+        }
+        if (st.status === "scanned") {
+          setPhase("scanned");
+          setStatusText(st.message || "已扫码，请在手机端确认");
+          schedulePoll(sid);
+          return;
+        }
+        if (st.status === "expired") {
+          clearPollTimer();
+          setPhase("expired");
+          setStatusText(st.message || "二维码已过期，请重新获取");
+          return;
+        }
+        if (st.status === "error") {
+          clearPollTimer();
+          setPhase("error");
+          setStatusText(st.message || st.error || "扫码登录失败，请重新获取二维码");
+          return;
+        }
+
+        setPhase("waiting");
+        setStatusText(st.message || `请使用 ${drive.label} 手机客户端扫码登录`);
+        schedulePoll(sid);
+      }, 2000);
+    };
+
+    const start = async () => {
+      const res = await apiFetch<QRSessionResponse>(
+        `/api/drives/${encodeURIComponent(drive.provider)}/qrcode`,
+        { method: "POST" },
+      );
+      if (cancelled) return;
+      if (!res.ok || !res.data) {
+        setPhase("error");
+        setStatusText(res.error || `申请 ${drive.label} 二维码失败`);
+        return;
+      }
+
+      const data = res.data;
+      const sid = data.sessionId || data.uid || "";
+      const candidateImg = isRenderableImgSrc(data.imageData)
+        ? data.imageData!.trim()
+        : isRenderableImgSrc(data.imageUrl)
+          ? data.imageUrl!.trim()
+          : "";
+      const fallbackText =
+        data.qrContent ||
+        data.verificationUrl ||
+        (!candidateImg && data.imageData ? data.imageData : "");
+
+      setSessionId(sid);
+      setImgSrc(candidateImg);
+      setQrContent(fallbackText || "");
+      setUserCode(data.userCode || "");
+      setPhase("waiting");
+      setStatusText(data.message || `请使用 ${drive.label} 手机客户端扫码登录`);
+
+      if (sid) {
+        schedulePoll(sid);
+      }
+    };
+
+    void start();
+
+    return () => {
+      cancelled = true;
+      clearPollTimer();
+    };
+  }, [drive.provider, drive.label, attempt]);
+
+  const handleCopy = async (text: string, key: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard?.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+    } catch {
+      // 浏览器禁用剪贴板时静默忽略
+    }
+  };
+
+  const handleManualConfirm = async (e: Event) => {
+    e.preventDefault();
+    if (!sessionId || confirming) return;
+    setConfirming(true);
+    const res = await apiFetch<{ ok?: boolean; bound?: boolean; message?: string }>(
+      `/api/drives/${encodeURIComponent(drive.provider)}/qrcode/confirm`,
+      {
+        method: "POST",
+        json: {
+          sessionId,
+          code: confirmCode.trim() || undefined,
+        },
+      },
+    );
+    setConfirming(false);
+    if (res.ok && res.data?.bound === true) {
+      clearPollTimer();
+      setPhase("confirmed");
+      setStatusText(res.data?.message || "网盘绑定成功并已加密落库");
+      if (!boundNotifiedRef.current) {
+        boundNotifiedRef.current = true;
+        onBoundSuccess();
+      }
+    } else if (res.ok) {
+      setStatusText(res.data?.message || "已提交确认，正在等待手机端完成授权...");
+    } else {
+      setStatusText(res.error || "提交确认失败，请核对后重试");
+    }
+  };
+
+  const showImg = Boolean(imgSrc && !imgBroken);
+
+  return (
+    <div class="modal-backdrop" onClick={onClose}>
+      <div class="modal-box" style={{ maxWidth: "430px", padding: "20px" }} onClick={(e) => e.stopPropagation()}>
+        <div class="row" style={{ justifyContent: "space-between", marginBottom: "8px" }}>
+          <h3 class="h2">{drive.label} · 扫码登录</h3>
+          <button type="button" class="btn btn-ghost btn-icon btn-sm" onClick={onClose}>
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+
+        <div class="qr-box">
+          {phase === "loading" ? (
+            <div class="muted">正在生成二维码...</div>
+          ) : phase === "confirmed" ? (
+            <div class="col" style={{ alignItems: "center", gap: "6px" }}>
+              <span class="tag tag-ok">绑定成功</span>
+              <div style={{ fontSize: "13px", color: "var(--text)" }}>凭证已加密安全落库</div>
+            </div>
+          ) : showImg ? (
+            <img
+              src={imgSrc}
+              alt={`${drive.label}登录二维码`}
+              style={{
+                width: "100%",
+                height: "100%",
+                objectFit: "contain",
+                borderRadius: "8px",
+                background: "#ffffff",
+                padding: "6px",
+              }}
+              onError={() => setImgBroken(true)}
+            />
+          ) : qrContent ? (
+            <div class="col" style={{ gap: "8px", width: "100%", alignItems: "center" }}>
+              <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>请在手机端打开或扫码以下授权内容</div>
+              <div
+                class="mono"
+                style={{
+                  fontSize: "11px",
+                  wordBreak: "break-all",
+                  maxHeight: "92px",
+                  overflowY: "auto",
+                  color: "var(--text)",
+                  padding: "6px 8px",
+                  borderRadius: "6px",
+                  background: "rgba(0,0,0,0.35)",
+                  width: "100%",
+                }}
+              >
+                {qrContent}
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm"
+                onClick={() => void handleCopy(qrContent, "qr")}
+              >
+                {copiedKey === "qr" ? "已复制链接" : "复制授权链接"}
               </button>
             </div>
-            <div class="qr-box">
-              <div>
-                <div style={{ fontWeight: 600, color: "var(--text)", marginBottom: "6px" }}>扫码弹窗已就绪</div>
-                <div>{qrDrive.label}实时二维码签发接口将在后续阶段接入，当前可先手动粘贴凭证保存。</div>
+          ) : (
+            <div class="muted">{phase === "expired" || phase === "error" ? "二维码暂不可用" : "等待二维码数据..."}</div>
+          )}
+        </div>
+
+        {userCode && phase !== "confirmed" && (
+          <div class="switch-row mb-2">
+            <div>
+              <div class="dim" style={{ fontSize: "11.5px" }}>设备提示码</div>
+              <div class="mono" style={{ fontSize: "16px", fontWeight: 700, letterSpacing: "0.08em", color: "var(--accent)" }}>
+                {userCode}
               </div>
             </div>
-            <div class="row" style={{ justifyContent: "center" }}>
-              <button type="button" class="btn" onClick={() => setQrDrive(null)}>关闭</button>
-            </div>
+            <button type="button" class="btn btn-sm" onClick={() => void handleCopy(userCode, "code")}>
+              {copiedKey === "code" ? "已复制" : "复制"}
+            </button>
           </div>
+        )}
+
+        <div
+          class={`alert ${
+            phase === "confirmed"
+              ? "alert-ok"
+              : phase === "scanned"
+                ? "alert-warn"
+                : phase === "error" || phase === "expired"
+                  ? "alert-err"
+                  : ""
+          }`}
+          style={{ fontSize: "12.5px", marginBottom: "12px", textAlign: "center" }}
+        >
+          {statusText}
         </div>
-      )}
+
+        {drive.supportsQrConfirm && (phase === "waiting" || phase === "scanned") && sessionId && (
+          <form class="row mb-2" style={{ gap: "8px" }} onSubmit={handleManualConfirm}>
+            <input
+              class="input"
+              style={{ flex: 1, height: "32px", fontSize: "12.5px" }}
+              placeholder="如需人工确认码可填写（否则可直接点击确认）"
+              value={confirmCode}
+              onInput={(e) => setConfirmCode((e.target as HTMLInputElement).value)}
+            />
+            <button type="submit" class="btn btn-sm btn-primary" disabled={confirming}>
+              {confirming ? "确认中..." : "提交确认"}
+            </button>
+          </form>
+        )}
+
+        <div class="row" style={{ justifyContent: "center", gap: "10px" }}>
+          {(phase === "expired" || phase === "error") && (
+            <button type="button" class="btn btn-primary btn-sm" onClick={() => setAttempt((a) => a + 1)}>
+              重新获取二维码
+            </button>
+          )}
+          <button type="button" class="btn btn-sm" onClick={onClose}>
+            {phase === "confirmed" ? "完成" : "关闭"}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -399,10 +960,11 @@ export function AutoForm({ drives, plugins, onRefreshRegistry }: AutoFormProps) 
 interface SchemaFieldProps {
   field: ConfigFieldSchema;
   value: unknown;
+  configuredSecret?: boolean;
   onChange: (val: unknown) => void;
 }
 
-function SchemaField({ field, value, onChange }: SchemaFieldProps) {
+function SchemaField({ field, value, configuredSecret, onChange }: SchemaFieldProps) {
   const isSecret = field.secret || field.type === "secret";
 
   if (field.type === "bool") {
@@ -413,7 +975,13 @@ function SchemaField({ field, value, onChange }: SchemaFieldProps) {
           <div class="field-label">{field.label}</div>
           {field.description && <div class="field-desc">{field.description}</div>}
         </div>
-        <button type="button" role="switch" aria-checked={checked} class={`switch ${checked ? "on" : ""}`} onClick={() => onChange(!checked)} />
+        <button
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          class={`switch ${checked ? "on" : ""}`}
+          onClick={() => onChange(!checked)}
+        />
       </div>
     );
   }
@@ -441,7 +1009,13 @@ function SchemaField({ field, value, onChange }: SchemaFieldProps) {
         <input
           class="input"
           type={isSecret ? "password" : field.type === "number" ? "number" : "text"}
-          placeholder={isSecret ? "••••••••（已脱敏，留空保持不变）" : field.description || `请输入${field.label}`}
+          placeholder={
+            isSecret
+              ? configuredSecret
+                ? "••••••••（已配置，留空保持不变）"
+                : field.description || `请输入${field.label}`
+              : field.description || `请输入${field.label}`
+          }
           value={typeof value === "number" ? String(value) : String(value ?? "")}
           onInput={(e) => {
             const raw = (e.target as HTMLInputElement).value;

@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -232,6 +233,69 @@ func TestScanPlannerSkipsUnchangedDirectories(t *testing.T) {
 	}
 	if cp3.SkippedUnchanged != 1 || len(g3.Files) != 1 {
 		t.Fatalf("变更目录应重扫且根未变目录继续跳过: skipped=%d files=%d", cp3.SkippedUnchanged, len(g3.Files))
+	}
+}
+
+type cancelAfterDirLister struct {
+	dirs        map[string][]FileFact
+	cancelAfter map[string]bool
+	cancelFn    context.CancelFunc
+}
+
+func (l *cancelAfterDirLister) ListDir(_ context.Context, dirID string) ([]FileFact, error) {
+	items := slices.Clone(l.dirs[dirID])
+	if l.cancelAfter[dirID] && l.cancelFn != nil {
+		l.cancelAfter[dirID] = false
+		l.cancelFn()
+	}
+	return items, nil
+}
+
+func TestScanPlannerCheckpointResumePreservesDirPaths(t *testing.T) {
+	scope := Scope{AccountID: "acct_resume", DriveID: "drv_resume"}
+	planner := NewScanPlanner(engine.NewFingerprintCache(128, time.Hour))
+	tree := map[string][]FileFact{
+		"root": {{FileID: "d1", ParentID: "root", Name: "Movies", IsDir: true}},
+		"d1":   {{FileID: "d2", ParentID: "d1", Name: "SciFi", IsDir: true}},
+		"d2":   {{FileID: "f1", ParentID: "d2", Name: "Arrival.2016.2160p.mkv", SizeBytes: 2048, ModTime: 300}},
+	}
+	cfg := ScanConfig{
+		Scope:       scope,
+		TaskID:      "resume_task",
+		SourceRoots: []string{"root"},
+		Templates:   DefaultNamingTemplates(),
+	}
+
+	// 第 1 次执行：扫完 root 后立刻触发取消，校验断点持久化了 d1 的祖先路径
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	l1 := &cancelAfterDirLister{dirs: tree, cancelAfter: map[string]bool{"root": true}, cancelFn: cancel1}
+	_, cp1, err := planner.Execute(ctx1, cfg, l1)
+	if !errors.Is(err, context.Canceled) || cp1.Status != "paused" {
+		t.Fatalf("期望在 root 后暂停，实际 err=%v status=%s", err, cp1.Status)
+	}
+	if cp1.DirPaths["d1"] != "Movies" {
+		t.Fatalf("断点未保存子目录祖先路径: %+v", cp1.DirPaths)
+	}
+	rawCP, err := json.Marshal(cp1)
+	if err != nil || !strings.Contains(string(rawCP), `"dirPaths"`) {
+		t.Fatalf("断点 JSON 应包含 dirPaths 字段: %s err=%v", string(rawCP), err)
+	}
+
+	// 第 2 次执行：续扫 d1 后再次取消，校验断点延续了多级路径 Movies/SciFi
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	l2 := &cancelAfterDirLister{dirs: tree, cancelAfter: map[string]bool{"d1": true}, cancelFn: cancel2}
+	_, cp2, err := planner.Execute(ctx2, cfg, l2)
+	if !errors.Is(err, context.Canceled) || cp2.DirPaths["d2"] != "Movies/SciFi" {
+		t.Fatalf("二次暂停断点未延续多级祖先路径: err=%v dirPaths=%+v", err, cp2.DirPaths)
+	}
+
+	// 第 3 次执行：续扫完成，发现的文件路径必须保留完整父路径
+	g3, cp3, err := planner.Execute(context.Background(), cfg, fakeLister{dirs: tree})
+	if err != nil || cp3.Status != "completed" {
+		t.Fatalf("断点续扫完成失败: err=%v cp=%+v", err, cp3)
+	}
+	if len(g3.Files) != 1 || g3.Files[0].Path != "Movies/SciFi/Arrival.2016.2160p.mkv" {
+		t.Fatalf("断点续扫丢失父路径，期望 Movies/SciFi/Arrival.2016.2160p.mkv，实际: %+v", g3.Files)
 	}
 }
 
@@ -639,10 +703,11 @@ func TestMissingEpisodesAndQualityDuplicateDetection(t *testing.T) {
 		{Scope: scope, FileID: "tv3", ParentID: "d_tv", Name: "Show.S01E03.1080p.mkv", WorkID: "wk_tv", MediaType: MediaTV, TMDBID: 1, SeasonNumber: 1, EpisodeCodes: []string{"S01E03"}, SizeBytes: 100},
 		// 多集打包不参与自动画质去重
 		{Scope: scope, FileID: "tv_pack", ParentID: "d_tv", Name: "Show.S01E01-E02.720p.mkv", WorkID: "wk_tv", MediaType: MediaTV, TMDBID: 1, SeasonNumber: 1, EpisodeCodes: []string{"S01E01", "S01E02"}, SizeBytes: 50},
-		// 电影画质重复：2160p 保留，1080p PT 官组受保护，720p 特效字幕受保护，未知分辨率忽略
+		// 电影画质重复：2160p 保留，1080p PT 官组受保护，720p 特效字幕受保护，480p 普通低清可删，未知分辨率忽略
 		{Scope: scope, FileID: "m_4k", ParentID: "d_mv", Name: "Dune.2024.2160p.REMUX.mkv", WorkID: "wk_mv", MediaType: MediaMovie, TMDBID: 2, SizeBytes: 4000},
 		{Scope: scope, FileID: "m_1080_pt", ParentID: "d_mv", Name: "Dune.2024.1080p.BluRay-CMCT.mkv", WorkID: "wk_mv", MediaType: MediaMovie, TMDBID: 2, SizeBytes: 2000},
 		{Scope: scope, FileID: "m_720_ass", ParentID: "d_mv", Name: "Dune.2024.720p.mkv", WorkID: "wk_mv", MediaType: MediaMovie, TMDBID: 2, SizeBytes: 800},
+		{Scope: scope, FileID: "m_480_plain", ParentID: "d_mv", Name: "Dune.2024.480p.WEB-DL.mkv", WorkID: "wk_mv", MediaType: MediaMovie, TMDBID: 2, SizeBytes: 600},
 		{Scope: scope, FileID: "m_unknown", ParentID: "d_mv", Name: "Dune.2024.mkv", WorkID: "wk_mv", MediaType: MediaMovie, TMDBID: 2, SizeBytes: 300},
 	}
 
@@ -654,18 +719,38 @@ func TestMissingEpisodesAndQualityDuplicateDetection(t *testing.T) {
 	subs := map[string][]FileFact{
 		"d_mv": {
 			{FileID: "sub_ass", ParentID: "d_mv", Name: "Dune.2024.720p.chs.ass", SizeBytes: 10},
+			{FileID: "sub_srt", ParentID: "d_mv", Name: "Dune.2024.480p.WEB-DL.chs.srt", SizeBytes: 8},
 		},
 	}
 	report := DetectQualityDuplicates(bindings, subs)
-	if len(report.Groups) != 1 || report.RedundantFileCount != 2 || report.ProtectedFileCount != 2 {
+	if len(report.Groups) != 1 || report.RedundantFileCount != 3 || report.ProtectedFileCount != 2 {
 		t.Fatalf("画质重复检测结果不符: %+v", report)
 	}
 	if report.Groups[0].BestFiles[0].FileID != "m_4k" {
 		t.Fatalf("最高画质保留文件应为 m_4k，实际=%s", report.Groups[0].BestFiles[0].FileID)
 	}
 
-	plan := PlanSafeDuplicateDeletion(report, []string{"m_4k", "m_unknown", "m_720_ass"}, true)
-	if len(plan.Rejected) != 2 || len(plan.Videos) != 1 || plan.Videos[0].FileID != "m_720_ass" || len(plan.Subtitles) != 1 {
+	// 默认计划严禁删除受保护的 PT 官组（m_1080_pt）与 ASS 特效字幕文件（m_720_ass），仅允许删除普通冗余文件 m_480_plain
+	plan := PlanSafeDuplicateDeletion(report, []string{"m_4k", "m_unknown", "m_1080_pt", "m_720_ass", "m_480_plain"}, true)
+	if len(plan.Rejected) != 4 || len(plan.Videos) != 1 || plan.Videos[0].FileID != "m_480_plain" || len(plan.Subtitles) != 1 || plan.Subtitles[0].FileID != "sub_srt" {
 		t.Fatalf("白名单安全删除计划校验不符: %+v", plan)
+	}
+	var rejectedPT, rejectedASS bool
+	for _, r := range plan.Rejected {
+		if r.FileID == "m_1080_pt" && strings.Contains(r.Reason, "protected_release_or_subtitle") {
+			rejectedPT = true
+		}
+		if r.FileID == "m_720_ass" && strings.Contains(r.Reason, "protected_release_or_subtitle") {
+			rejectedASS = true
+		}
+	}
+	if !rejectedPT || !rejectedASS {
+		t.Fatalf("受保护的 PT 官组与特效字幕文件必须被拒绝并标注原因: %+v", plan.Rejected)
+	}
+
+	// 人工显式允许强删受保护项时可通过 PlanSafeDuplicateDeletionWithOptions 放行
+	forcePlan := PlanSafeDuplicateDeletionWithOptions(report, []string{"m_720_ass"}, true, true)
+	if len(forcePlan.Videos) != 1 || forcePlan.Videos[0].FileID != "m_720_ass" || len(forcePlan.Subtitles) != 1 {
+		t.Fatalf("显式允许强删受保护项失败: %+v", forcePlan)
 	}
 }

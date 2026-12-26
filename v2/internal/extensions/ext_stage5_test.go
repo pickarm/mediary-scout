@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -332,7 +333,18 @@ func TestAuditShowsMissingBlockAndRehearsalAndSanitize(t *testing.T) {
 		}),
 	}, false)
 
-	for _, bad := range []string{"/Shows/Missing", "/shows/missing?UserId=1", "/emby/SHOWS/MISSING/"} {
+	for _, bad := range []string{
+		"/Shows/Missing",
+		"/shows/missing?UserId=1",
+		"/emby/SHOWS/MISSING/",
+		"/Shows/%4dissing",
+		"/%53hows/Missing",
+		"/Shows//Missing",
+		"/Shows/%254dissing",
+		"/Shows/foo/../Missing",
+		"/Shows/%ZZissing",
+		"/Shows/Missing?a=1#frag",
+	} {
 		_, err := client.RequestJSON(context.Background(), AuditServerEmby, "http://127.0.0.1:8096", "super-secret-api-key", bad)
 		if !errors.Is(err, ErrShowsMissingBlocked) {
 			t.Fatalf("路径 %s 必须物理拦截并返回 ErrShowsMissingBlocked，实际: %v", bad, err)
@@ -593,5 +605,119 @@ func TestAuditScanVirtualFilterAndMultiSourceQualityAndProtection(t *testing.T) 
 	var auditErr *AuditError
 	if !errors.As(err, &auditErr) || auditErr.Status != http.StatusForbidden {
 		t.Fatalf("演练模式入队协调器应返回 403，实际: %v", err)
+	}
+}
+
+func TestAuditOverlapLibraryEpisodeDedupAndNormalizedBudgetMessage(t *testing.T) {
+	// 多个 libraryIDs 返回同一 Series/Episode/Movie，必须全部按 ItemID 去重。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		itemType := r.URL.Query().Get("IncludeItemTypes")
+		w.Header().Set("Content-Type", "application/json")
+		switch itemType {
+		case "Series":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 1,
+				"Items": []any{
+					map[string]any{"Id": "s1", "Name": "重叠剧集", "ProviderIds": map[string]any{"Tmdb": "777"}},
+				},
+			})
+		case "Episode":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 1,
+				"Items": []any{
+					map[string]any{
+						"Id":                "ep_dup_1",
+						"SeriesId":          "s1",
+						"ParentIndexNumber": 1,
+						"IndexNumber":       1,
+						"LocationType":      "FileSystem",
+						"IsMissing":         false,
+						"Path":              "/tv/Overlap.S01E01.1080p.mkv",
+					},
+				},
+			})
+		case "Movie":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"TotalRecordCount": 1,
+				"Items": []any{
+					map[string]any{
+						"Id":           "mv_dup_1",
+						"Name":         "重叠电影",
+						"ProviderIds":  map[string]any{"tmdb": "888"},
+						"LocationType": "FileSystem",
+						"Path":         "/movies/Overlap.1080p.mkv",
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	client := NewAuditClient(srv.Client(), false)
+	snap, err := client.ScanInventory(context.Background(), AuditServerEmby, srv.URL, "k", []string{"lib_a", "lib_b"})
+	if err != nil {
+		t.Fatalf("多库扫描失败: %v", err)
+	}
+	if snap.EpisodeCount != 1 || len(snap.Series) != 1 || len(snap.Series[0].Episodes) != 1 || snap.MovieCount != 1 {
+		t.Fatalf("重叠媒体库未按 ItemID 去重: epCount=%d seriesEps=%d mvCount=%d",
+			snap.EpisodeCount, len(snap.Series[0].Episodes), snap.MovieCount)
+	}
+
+	// 验证 MaxEnqueuePerRun<=0 时上限跳过文案显示归一化后的默认上限（10）而非 0。
+	coord := NewAuditEnqueueCoordinator(false)
+	cfg := DefaultMediaServerAuditConfig()
+	cfg.MaxEnqueuePerRun = 0
+	var findings []QualityUpgradeFinding
+	for i := 1; i <= defaultAuditMaxEnqueuePerRun+1; i++ {
+		findings = append(findings, QualityUpgradeFinding{
+			ItemKey:            fmt.Sprintf("mv:%d", i),
+			Signature:          fmt.Sprintf("sig:%d", i),
+			Title:              fmt.Sprintf("电影-%d", i),
+			AllowAutoDeleteOld: true,
+		})
+	}
+	res, err := coord.EnqueueUpgrades(context.Background(), "acct_budget", cfg, findings, AuditUpgradeHooks{
+		QueueReplace: func(ctx context.Context, accountID string, item QualityUpgradeFinding) (bool, string, string, error) {
+			return true, "run_" + item.ItemKey, "", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("入队测试失败: %v", err)
+	}
+	if len(res.Enqueued) != defaultAuditMaxEnqueuePerRun || len(res.Skipped) != 1 {
+		t.Fatalf("期望入队 %d 跳过 1，实际 enqueued=%d skipped=%d", defaultAuditMaxEnqueuePerRun, len(res.Enqueued), len(res.Skipped))
+	}
+	wantSub := fmt.Sprintf("（%d）", defaultAuditMaxEnqueuePerRun)
+	if !strings.Contains(res.Skipped[0].Reason, wantSub) {
+		t.Fatalf("上限跳过文案应显示归一化预算 %s，实际: %q", wantSub, res.Skipped[0].Reason)
+	}
+}
+
+func TestDoubanFetchWishListBlocksCookieRedirectLeak(t *testing.T) {
+	var evilHits atomic.Int32
+	var leakedCookie atomic.Value
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		leakedCookie.Store(r.Header.Get("Cookie"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	doubanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer doubanSrv.Close()
+
+	svc := NewDoubanSyncService(doubanSrv.Client(), time.Now)
+	_, err := svc.FetchWishList(context.Background(), DoubanWishFetchOptions{
+		AuthMode: DoubanAuthCookie,
+		BaseURL:  doubanSrv.URL,
+		Cookie:   `dbcl2="123456:secret_token_xyz"; ck=abcd`,
+	})
+	if err == nil {
+		t.Fatal("带 Cookie 请求遇到 302 重定向必须拦截报错")
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("禁止跟随重定向以防 dbcl2 泄露，但第三方服务器竟收到 %d 次请求（Cookie=%v）", evilHits.Load(), leakedCookie.Load())
 	}
 }

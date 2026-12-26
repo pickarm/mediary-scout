@@ -3,7 +3,9 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -144,9 +146,9 @@ func LoadFromEnv() *Config {
 		LogRetentionDays:  envIntOr("MEDIA_TRACK_LOG_RETENTION_DAYS", 14, 1, 90),
 		LogMaxFileMB:      envIntOr("MEDIA_TRACK_LOG_MAX_FILE_MB", 10, 1, 100),
 		LogMaxTotalMB:     envIntOr("MEDIA_TRACK_LOG_MAX_TOTAL_MB", 50, 5, 500),
-		HTTPProxy:         envTrim("HTTP_PROXY"),
-		HTTPSProxy:        envTrim("HTTPS_PROXY"),
-		NoProxy:           envTrim("NO_PROXY"),
+		HTTPProxy:         firstNonEmpty(envTrim("HTTP_PROXY"), envTrim("http_proxy")),
+		HTTPSProxy:        firstNonEmpty(envTrim("HTTPS_PROXY"), envTrim("https_proxy")),
+		NoProxy:           firstNonEmpty(envTrim("NO_PROXY"), envTrim("no_proxy")),
 		CPUBackpressurePc: envIntOr("MEDIA_TRACK_CPU_BACKPRESSURE_PERCENT", 90, 50, 99),
 		MaxDBConns:        int32(envIntOr("MEDIA_TRACK_PG_MAX_CONNS", 16, 2, 128)),
 	}
@@ -183,19 +185,159 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// ConfigureHTTPTransport 若配置了 HTTP_PROXY / HTTPS_PROXY，则返回兼容代理与 NO_PROXY 的 Transport。
+// ConfigureHTTPTransport 若配置了 HTTPProxy / HTTPSProxy / NoProxy，则返回显式代理选择函数，
+// 避免标准库 http.ProxyFromEnvironment 的 sync.Once 环境变量缓存限制；未显式配置时回退标准环境代理。
 func (c *Config) ConfigureHTTPTransport() *http.Transport {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConns = 128
 	tr.MaxIdleConnsPerHost = 32
-	if c.HTTPProxy != "" || c.HTTPSProxy != "" {
+	if c == nil {
 		tr.Proxy = http.ProxyFromEnvironment
-		if _, err := url.Parse(firstNonEmpty(c.HTTPSProxy, c.HTTPProxy)); err == nil {
-			// 标准库 ProxyFromEnvironment 自动读取 HTTP_PROXY/HTTPS_PROXY/NO_PROXY
-			tr.Proxy = http.ProxyFromEnvironment
+		return tr
+	}
+	httpProxy := strings.TrimSpace(c.HTTPProxy)
+	httpsProxy := strings.TrimSpace(c.HTTPSProxy)
+	noProxy := strings.TrimSpace(c.NoProxy)
+	if httpProxy == "" && httpsProxy == "" && noProxy == "" {
+		tr.Proxy = http.ProxyFromEnvironment
+		return tr
+	}
+	tr.Proxy = buildProxyFunc(httpProxy, httpsProxy, noProxy)
+	return tr
+}
+
+type noProxyRule struct {
+	all    bool
+	cidr   netip.Prefix
+	hasCIDR bool
+	ip     netip.Addr
+	hasIP  bool
+	host   string
+	port   string
+}
+
+func parseProxyURL(raw string) (*url.URL, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	if !strings.Contains(s, "://") {
+		s = "http://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("解析代理地址 %q 失败: %w", raw, err)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("代理地址 %q 缺少主机名", raw)
+	}
+	return u, nil
+}
+
+func parseNoProxyRules(raw string) []noProxyRule {
+	parts := splitCSV(raw)
+	rules := make([]noProxyRule, 0, len(parts))
+	for _, p := range parts {
+		token := strings.ToLower(strings.TrimSpace(p))
+		if token == "" {
+			continue
+		}
+		if token == "*" {
+			rules = append(rules, noProxyRule{all: true})
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(token); err == nil {
+			rules = append(rules, noProxyRule{cidr: pfx, hasCIDR: true})
+			continue
+		}
+		host, port := token, ""
+		if h, pt, err := net.SplitHostPort(token); err == nil {
+			host, port = h, pt
+		} else {
+			host = strings.Trim(token, "[]")
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			rules = append(rules, noProxyRule{ip: ip.Unmap(), hasIP: true, port: port})
+			continue
+		}
+		host = strings.TrimPrefix(host, ".")
+		if host != "" {
+			rules = append(rules, noProxyRule{host: host, port: port})
 		}
 	}
-	return tr
+	return rules
+}
+
+func shouldBypassProxy(u *url.URL, rules []noProxyRule) bool {
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" {
+		return true
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	parsedIP, ipErr := netip.ParseAddr(host)
+	if ipErr == nil {
+		parsedIP = parsedIP.Unmap()
+		if parsedIP.IsLoopback() {
+			return true
+		}
+	}
+	for _, r := range rules {
+		if r.all {
+			return true
+		}
+		if r.port != "" && r.port != port {
+			continue
+		}
+		if r.hasCIDR && ipErr == nil && r.cidr.Contains(parsedIP) {
+			return true
+		}
+		if r.hasIP && ipErr == nil && r.ip == parsedIP {
+			return true
+		}
+		if r.host != "" {
+			if host == r.host || strings.HasSuffix(host, "."+r.host) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildProxyFunc(httpProxy, httpsProxy, noProxy string) func(*http.Request) (*url.URL, error) {
+	httpURL, httpErr := parseProxyURL(httpProxy)
+	httpsURL, httpsErr := parseProxyURL(httpsProxy)
+	rules := parseNoProxyRules(noProxy)
+
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
+		if shouldBypassProxy(req.URL, rules) {
+			return nil, nil
+		}
+		switch strings.ToLower(req.URL.Scheme) {
+		case "https":
+			if httpsErr != nil {
+				return nil, httpsErr
+			}
+			return httpsURL, nil
+		case "http":
+			if httpErr != nil {
+				return nil, httpErr
+			}
+			return httpURL, nil
+		default:
+			return nil, nil
+		}
+	}
 }
 
 // LegacyEnvSnapshot 提取供老库迁移向导展示的脱敏旧环境摘要（绝不返回任何密钥原文）。

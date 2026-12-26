@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -265,6 +266,110 @@ func TestCloudSolverClientAndRedaction(t *testing.T) {
 	t.Setenv("MEDIA_TRACK_REHEARSAL", "1")
 	if _, err := gw.SolveTurnstile(context.Background(), "https://example.com", "k", ""); err == nil || !strings.Contains(err.Error(), "演练模式") {
 		t.Fatalf("演练模式应拦截 Turnstile 请求，实际 %v", err)
+	}
+}
+
+func TestCloudSolverBlocksRedirectAndSSRFMetadataHosts(t *testing.T) {
+	// 1. 302 跳转必须拦截，严禁向跳转目标发送 Authorization / X-API-Key
+	var evilHits atomic.Int32
+	var leakedAuth, leakedKey atomic.Value
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits.Add(1)
+		leakedAuth.Store(r.Header.Get("Authorization"))
+		leakedKey.Store(r.Header.Get("X-API-Key"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL+"/metadata", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	gw := NewCloudSolverClient(CloudSolverConfig{
+		TurnstileEnabled:  true,
+		TurnstileMode:     TurnstileModeSyncGateway,
+		TurnstileEndpoint: redirSrv.URL,
+		TurnstileAPIKey:   "super-secret-solver-key",
+		TimeoutSeconds:    10,
+	}, redirSrv.Client())
+	if _, err := gw.SolveTurnstile(context.Background(), "https://example.com", "site-key", ""); err == nil {
+		t.Fatal("CloudSolverClient.doJSON 遇到 302 重定向必须拒绝")
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("302 重定向目标竟收到 %d 次请求（auth=%v key=%v）", evilHits.Load(), leakedAuth.Load(), leakedKey.Load())
+	}
+
+	// 2. 云元数据域名与私网/链路本地/未指定/IPv4-mapped IPv6 全部拦截
+	blockedURLs := []string{
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"https://metadata.google.internal",
+		"http://metadata.goog",
+		"http://metadata",
+		"http://instance-data",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://[::ffff:a9fe:a9fe]/latest/meta-data/",
+		"http://[fe80::1]/",
+		"http://0.0.0.0:8191",
+		"http://[::]:8191",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://[::ffff:127.0.0.1]:8191",
+	}
+	for _, raw := range blockedURLs {
+		if _, err := validateServiceURL(raw, urlValidateOptions{
+			label:            "测试服务地址",
+			allowNonLoopback: true,
+			allowQuery:       true,
+		}); err == nil {
+			t.Errorf("危险 SSRF 地址 %q 未被拦截", raw)
+		}
+	}
+	// 公网模式下仍严禁 RFC1918 私网
+	for _, priv := range []string{"10.0.0.1", "172.16.0.5", "192.168.1.10", "fc00::1"} {
+		if !isForbiddenSSRFHostWithOptions(priv, SSRFCheckOptions{AllowLoopback: false, AllowPrivate: false}) {
+			t.Errorf("公网模式（AllowPrivate=false）必须拦截私网地址 %q", priv)
+		}
+	}
+
+	// 校验默认 isForbiddenSSRFHost 拦截 127.0.0.1，但 AllowLoopback 显式开启时放行 127.0.0.1 且仍拦截元数据域名
+	if !isForbiddenSSRFHost("127.0.0.1") {
+		t.Fatal("默认 isForbiddenSSRFHost 应拦截 127.0.0.1")
+	}
+	if isForbiddenSSRFHostWithOptions("127.0.0.1", SSRFCheckOptions{AllowLoopback: true}) {
+		t.Fatal("AllowLoopback=true 时应放行显式 127.0.0.1")
+	}
+	if !isForbiddenSSRFHostWithOptions("metadata.google.internal", SSRFCheckOptions{AllowLoopback: true}) {
+		t.Fatal("即使 AllowLoopback=true 也必须拦截 metadata.google.internal")
+	}
+
+	// 3. 非字面 IP 域名 DNS 解析结果落入私网/回环/元数据即拦截，公网 IP 放行
+	origLookup := ssrfLookupIP
+	defer func() { ssrfLookupIP = origLookup }()
+	ssrfLookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		switch host {
+		case "rebind-private.example.test":
+			return []net.IP{net.ParseIP("10.0.0.8")}, nil
+		case "rebind-loopback.example.test":
+			return []net.IP{net.ParseIP("127.0.0.1")}, nil
+		case "rebind-meta.example.test":
+			return []net.IP{net.ParseIP("169.254.169.254")}, nil
+		case "public-solver.example.test":
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		default:
+			return nil, fmt.Errorf("nxdomain: %s", host)
+		}
+	}
+	for _, badHost := range []string{"rebind-private.example.test", "rebind-meta.example.test"} {
+		if _, err := validateServiceURL("https://"+badHost, urlValidateOptions{label: "DNS测试"}); err == nil {
+			t.Errorf("解析到受限 IP 的域名 %q 未被拦截", badHost)
+		}
+	}
+	if _, err := validateServiceURL("https://rebind-loopback.example.test", urlValidateOptions{label: "DNS测试", disallowLoopback: true}); err == nil {
+		t.Errorf("显式禁止回环时解析到 127.0.0.1 的域名未被拦截")
+	}
+	if _, err := validateServiceURL("https://public-solver.example.test", urlValidateOptions{label: "DNS测试"}); err != nil {
+		t.Fatalf("解析到公网 IP 的域名应放行，实际报错: %v", err)
 	}
 }
 
@@ -849,5 +954,49 @@ func TestExtendedFiveCommunitySourcesAndIsolation(t *testing.T) {
 	}
 	if agg.Health[0].Status != providers.SourceHealthUnreachable {
 		t.Fatalf("故障源健康状态应为 unreachable，实际 %+v", agg.Health[0])
+	}
+}
+
+func TestCloudSolverSSRFAllowsPrivateDockerAndBlocksMetadata(t *testing.T) {
+	origLookup := ssrfLookupIP
+	defer func() { ssrfLookupIP = origLookup }()
+	ssrfLookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		switch host {
+		case "flaresolverr", "byparr":
+			return []net.IP{net.ParseIP("172.18.0.3")}, nil
+		case "evil-meta.example":
+			return []net.IP{net.ParseIP("169.254.169.254")}, nil
+		case "evil-aliyun.example":
+			return []net.IP{net.ParseIP("100.100.100.200")}, nil
+		default:
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		}
+	}
+
+	opts := urlValidateOptions{label: "过盾网关", allowNonLoopback: true}
+	allowed := []string{
+		"http://192.168.1.10:8191",
+		"http://172.17.0.5:8191",
+		"http://flaresolverr:8191",
+		"http://byparr:8191",
+	}
+	for _, u := range allowed {
+		if _, err := validateServiceURL(u, opts); err != nil {
+			t.Fatalf("自建过盾私网/容器地址 %s 应放行，实际报错: %v", u, err)
+		}
+	}
+
+	blocked := []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"http://[::ffff:169.254.169.254]/",
+		"http://evil-meta.example/",
+		"http://evil-aliyun.example/",
+	}
+	for _, u := range blocked {
+		if _, err := validateServiceURL(u, opts); err == nil {
+			t.Fatalf("云元数据地址 %s 必须始终被拦截", u)
+		}
 	}
 }

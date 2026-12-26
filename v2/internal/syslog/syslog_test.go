@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -216,5 +218,143 @@ func TestSSEBrokerPubSubAndIsolation(t *testing.T) {
 	}
 	if broker.ClientCount() != 0 {
 		t.Fatalf("HTTP 断线后存在订阅者泄漏: %d", broker.ClientCount())
+	}
+}
+
+func TestHubConcurrentRecordFlushCloseNoPanic(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		dir := t.TempDir()
+		hub, err := NewHub(Config{LogDir: dir})
+		if err != nil {
+			t.Fatalf("round %d 创建 Hub 失败: %v", round, err)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < 12; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 80; i++ {
+					hub.Record(Entry{
+						Level:    "info",
+						Category: "system",
+						Source:   "stress",
+						Action:   "并发写盘测试",
+						Message:  "并发记录不会在关闭时 panic",
+					})
+					if i%20 == 0 {
+						_ = hub.Flush()
+					}
+				}
+			}(g)
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			time.Sleep(2 * time.Millisecond)
+			_ = hub.Close()
+			_ = hub.Close()
+		}()
+
+		close(start)
+		wg.Wait()
+		_ = hub.Close()
+	}
+
+	// 验证写盘通道满时非阻塞丢弃且计数递增，绝不卡死业务协程
+	hub := &Hub{
+		logDir:       t.TempDir(),
+		nowFn:        time.Now,
+		operations:   make([]Entry, 0, maxMemoryOperations),
+		errorsBuf:    make([]Entry, 0, maxMemoryErrors),
+		todayDateKey: FormatBeijingDateKey(time.Now()),
+		writeCh:      make(chan writeTask, 2),
+	}
+	for i := 0; i < 10; i++ {
+		hub.Record(Entry{Level: "info", Category: "system", Action: "饱和非阻塞测试", Message: "msg"})
+	}
+	if got := hub.DroppedWrites(); got != 8 {
+		t.Fatalf("写盘队列饱和时预期非阻塞丢弃 8 条，实际 %d", got)
+	}
+	if err := hub.Flush(); err == nil {
+		t.Fatal("写盘队列已满时非阻塞 Flush 应返回错误而非永久阻塞")
+	}
+}
+
+func TestHubSSEAndOnRecordHook(t *testing.T) {
+	hub, err := NewHub(Config{})
+	if err != nil {
+		t.Fatalf("创建内存 Hub 失败: %v", err)
+	}
+	defer hub.Close()
+
+	broker := NewSSEBroker(WithSSEBufferSize(8))
+	defer broker.Close()
+	hub.SetSSEBroker(broker)
+
+	var hookCalls atomic.Int32
+	hub.SetOnRecord(func(e Entry) {
+		if strings.Contains(e.Message, "super_secret_token") {
+			t.Errorf("OnRecord 收到未脱敏日志: %s", e.Message)
+		}
+		hookCalls.Add(1)
+	})
+
+	chA, unsubA := broker.Subscribe("acct_a")
+	defer unsubA()
+	chB, unsubB := broker.Subscribe("acct_b")
+	defer unsubB()
+
+	// 1. 账号专属日志只推送给对应账号的 SSE 订阅者
+	hub.Record(Entry{
+		Level:     "error",
+		Category:  "drive",
+		AccountID: "acct_a",
+		Action:    "拉取目录失败",
+		Message:   "token=super_secret_token 鉴权失败",
+	})
+
+	select {
+	case evt := <-chA:
+		if evt.Type != "log" || evt.AccountID != "acct_a" {
+			t.Fatalf("acct_a 收到异常 SSE 事件: %+v", evt)
+		}
+		entry, ok := evt.Payload.(Entry)
+		if !ok || strings.Contains(entry.Message, "super_secret_token") {
+			t.Fatalf("SSE 日志负载未正确脱敏或类型不符: %#v", evt.Payload)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("acct_a 未收到实时 SSE log 事件")
+	}
+	select {
+	case evt := <-chB:
+		t.Fatalf("acct_b 不应收到 acct_a 的专属日志事件: %+v", evt)
+	default:
+	}
+
+	// 2. 全局系统日志广播给所有在线订阅者
+	hub.Record(Entry{
+		Level:    "info",
+		Category: "system",
+		Action:   "服务启动",
+		Message:  "全局广播日志",
+	})
+	for name, ch := range map[string]<-chan Event{"acct_a": chA, "acct_b": chB} {
+		select {
+		case evt := <-ch:
+			if evt.Type != "log" {
+				t.Fatalf("%s 收到错误事件类型: %s", name, evt.Type)
+			}
+		case <-time.After(200 * time.Millisecond):
+			t.Fatalf("%s 未收到全局 SSE log 广播", name)
+		}
+	}
+
+	if got := hookCalls.Load(); got != 2 {
+		t.Fatalf("OnRecord 预期触发 2 次，实际 %d 次", got)
 	}
 }

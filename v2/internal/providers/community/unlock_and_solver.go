@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -195,38 +196,156 @@ type urlValidateOptions struct {
 	requireOrigin    bool
 	allowQuery       bool
 	allowNonLoopback bool // 允许内网/容器 HTTP（如 FlareSolverr / 自建 Turnstile 网关）
+	disallowLoopback bool // 显式禁止回环地址（默认 false 以保留本地代理与 httptest 兼容）
 	officialHTTPS    map[string]bool
 }
 
+// SSRFCheckOptions 控制 SSRF 主机校验的可选策略。
+type SSRFCheckOptions struct {
+	AllowLoopback bool
+	AllowPrivate  bool // 允许 RFC1918 私网与 Tailscale/CGNAT（仅限自建 Docker/局域网过盾网关，仍严禁云元数据）
+}
+
+var (
+	ssrfMetadataHosts = map[string]struct{}{
+		"metadata":                  {},
+		"metadata.google.internal":  {},
+		"metadata.goog":             {},
+		"instance-data":             {},
+		"instance-data.ec2.internal": {},
+		"metadata.azure.com":        {},
+		"metadata.nic.internal":     {},
+		"metadata.tencentyun.com":   {},
+		"metadata.aliyun.com":       {},
+		"metadata.packet.net":       {},
+	}
+	ssrfCGNATPrefix      = netip.MustParsePrefix("100.64.0.0/10")      // 含阿里云元数据 100.100.100.200
+	ssrfAliyunMetaPrefix = netip.MustParsePrefix("100.100.100.200/32") // 阿里云实例元数据精确地址（无论 AllowPrivate 均严禁）
+	ssrfLookupIP         = defaultSSRFLookupIP
+)
+
+func defaultSSRFLookupIP(ctx context.Context, host string) ([]net.IP, error) {
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP != nil {
+			ips = append(ips, a.IP)
+		}
+	}
+	return ips, nil
+}
+
 func isLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.Trim(host, "[]"))
+	h := strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
 	if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0:0:0:0:0:0:0:1" {
 		return true
 	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return !addr.Is4In6() && addr.IsLoopback()
+	}
+	return false
+}
+
+func isMetadataDomain(host string) bool {
+	if _, blocked := ssrfMetadataHosts[host]; blocked {
+		return true
+	}
+	if strings.HasSuffix(host, ".metadata.google.internal") ||
+		strings.HasSuffix(host, ".metadata.goog") {
+		return true
+	}
+	return false
+}
+
+func isForbiddenSSRFAddr(addr netip.Addr, opts SSRFCheckOptions) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	// 严禁任何 IPv4-mapped IPv6（::ffff:*）绕过校验。
+	if addr.Is4In6() {
+		return true
+	}
+	unmapped := addr.Unmap()
+	if unmapped.IsUnspecified() ||
+		unmapped.IsLinkLocalUnicast() ||
+		unmapped.IsLinkLocalMulticast() ||
+		unmapped.IsMulticast() {
+		return true
+	}
+	if unmapped.Is4() && ssrfAliyunMetaPrefix.Contains(unmapped) {
+		return true
+	}
+	if unmapped.IsLoopback() {
+		return !opts.AllowLoopback
+	}
+	if unmapped.IsPrivate() {
+		return !opts.AllowPrivate
+	}
+	if unmapped.Is4() && ssrfCGNATPrefix.Contains(unmapped) {
+		return !opts.AllowPrivate
+	}
+	return false
+}
+
+func isForbiddenSSRFIP(ip net.IP, opts SSRFCheckOptions) bool {
+	if ip == nil {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		addr, ok := netip.AddrFromSlice(ip4)
+		if !ok {
+			return true
+		}
+		return isForbiddenSSRFAddr(addr, opts)
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isForbiddenSSRFAddr(addr, opts)
 }
 
 func isForbiddenSSRFHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	return isForbiddenSSRFHostWithOptions(host, SSRFCheckOptions{AllowLoopback: false})
+}
+
+func isForbiddenSSRFHostWithOptions(host string, opts SSRFCheckOptions) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(strings.Trim(host, "[]")), "."))
 	if h == "" {
 		return true
 	}
-	if h == "0.0.0.0" || h == "::" || h == "::0" || h == "0:0:0:0:0:0:0:0" {
+	if zoneIdx := strings.IndexByte(h, '%'); zoneIdx >= 0 {
+		h = h[:zoneIdx]
+		if h == "" {
+			return true
+		}
+	}
+	if isMetadataDomain(h) {
 		return true
 	}
-	if strings.HasPrefix(h, "::ffff:") {
-		mapped := strings.TrimPrefix(h, "::ffff:")
-		if mapped == "0.0.0.0" || mapped == "0:0" || strings.HasPrefix(mapped, "169.254.") || strings.HasPrefix(mapped, "a9fe:") {
-			return true
-		}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return isForbiddenSSRFAddr(addr, opts)
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			return true
-		}
-		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 169 && ip4[1] == 254 {
-			return true
+		return isForbiddenSSRFIP(ip, opts)
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return !(opts.AllowLoopback && h == "localhost")
+	}
+	// 非字面 IP 域名执行 DNS 解析校验：透传完整策略 opts，始终严禁云元数据/链路本地/IPv4-mapped IPv6/未指定地址。
+	if ssrfLookupIP != nil {
+		lookupCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		ips, err := ssrfLookupIP(lookupCtx, h)
+		cancel()
+		if err == nil {
+			for _, ip := range ips {
+				if isForbiddenSSRFIP(ip, opts) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -262,8 +381,11 @@ func validateServiceURL(raw string, opts urlValidateOptions) (string, error) {
 		return "", fmt.Errorf("%s不允许携带查询参数", label)
 	}
 	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
-	if isForbiddenSSRFHost(host) {
-		return "", fmt.Errorf("%s指向受限通配或云元数据地址，已被安全策略拦截", label)
+	if isForbiddenSSRFHostWithOptions(host, SSRFCheckOptions{
+		AllowLoopback: !opts.disallowLoopback,
+		AllowPrivate:  opts.allowNonLoopback,
+	}) {
+		return "", fmt.Errorf("%s指向受限私网、通配或云元数据地址，已被安全策略拦截", label)
 	}
 	if opts.requireOrigin && parsed.Path != "" && parsed.Path != "/" {
 		return "", fmt.Errorf("%s仅允许填写根源地址，不能包含子路径", label)
@@ -1013,11 +1135,23 @@ func (g *CloudSolverClient) doJSON(ctx context.Context, method, targetURL string
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := g.HTTPClient.Do(req)
+	baseClient := g.HTTPClient
+	if baseClient == nil {
+		baseClient = &http.Client{}
+	}
+	// 浅拷贝客户端并严禁自动重定向，防止 302 跳转到内网/云元数据并泄露 Authorization / X-API-Key。
+	noRedirectClient := *baseClient
+	noRedirectClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := noRedirectClient.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("请求云端过盾服务失败: %s", g.sanitize(err.Error()))
 	}
 	defer resp.Body.Close()
+	if isRedirectStatus(resp.StatusCode) {
+		return resp.StatusCode, nil, fmt.Errorf("云端过盾服务拒绝跟随重定向（HTTP %d）", resp.StatusCode)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, DefaultMaxResponseBytes))
 	if err != nil {
 		return resp.StatusCode, nil, fmt.Errorf("读取云端过盾响应失败: %s", g.sanitize(err.Error()))

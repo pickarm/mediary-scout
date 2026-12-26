@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -78,6 +79,7 @@ type ScanCheckpoint struct {
 	TaskID, Status, TemplateFP        string
 	LastCursorDirID                   string
 	PendingDirIDs, DoneDirIDs, Errors []string
+	DirPaths                          map[string]string `json:"dirPaths,omitempty"`
 	SkippedUnchanged, DiscoveredFiles int
 	UpdatedAt                         time.Time
 }
@@ -135,6 +137,7 @@ func (p *ScanPlanner) SaveCheckpoint(cp ScanCheckpoint) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	cp.PendingDirIDs, cp.DoneDirIDs, cp.Errors = slices.Clone(cp.PendingDirIDs), slices.Clone(cp.DoneDirIDs), slices.Clone(cp.Errors)
+	cp.DirPaths = maps.Clone(cp.DirPaths)
 	cp.UpdatedAt = time.Now().UTC()
 	p.checkpoints[cp.Scope.key()+"\x00"+cp.TaskID] = cp
 }
@@ -148,6 +151,7 @@ func (p *ScanPlanner) LoadCheckpoint(scope Scope, taskID string) (ScanCheckpoint
 		return ScanCheckpoint{}, false
 	}
 	cp.PendingDirIDs, cp.DoneDirIDs, cp.Errors = slices.Clone(cp.PendingDirIDs), slices.Clone(cp.DoneDirIDs), slices.Clone(cp.Errors)
+	cp.DirPaths = maps.Clone(cp.DirPaths)
 	return cp, true
 }
 
@@ -159,17 +163,32 @@ func (p *ScanPlanner) Execute(ctx context.Context, cfg ScanConfig, lister Direct
 	tplFP := TemplateFingerprint(cfg.Templates)
 	cp, exists := p.LoadCheckpoint(cfg.Scope, cfg.TaskID)
 	if !exists || cp.TemplateFP != tplFP {
-		cp = ScanCheckpoint{Scope: cfg.Scope, TaskID: cfg.TaskID, PendingDirIDs: slices.Clone(cfg.SourceRoots), TemplateFP: tplFP}
+		cp = ScanCheckpoint{
+			Scope:         cfg.Scope,
+			TaskID:        cfg.TaskID,
+			PendingDirIDs: slices.Clone(cfg.SourceRoots),
+			DirPaths:      make(map[string]string, len(cfg.SourceRoots)),
+			TemplateFP:    tplFP,
+		}
 	}
 	cp.Status = "running"
 
 	graph := StorageGraph{}
 	seenDirs := make(map[string]struct{}, len(cp.DoneDirIDs))
-	dirPaths := make(map[string]string, len(cfg.SourceRoots))
+	for _, doneID := range cp.DoneDirIDs {
+		seenDirs[doneID] = struct{}{}
+	}
+	dirPaths := make(map[string]string, len(cp.DirPaths)+len(cfg.SourceRoots))
+	for dirID, relPath := range cp.DirPaths {
+		dirPaths[dirID] = relPath
+	}
 	for _, rootID := range cfg.SourceRoots {
 		graph.Dirs = append(graph.Dirs, DirFact{DirID: rootID, Name: rootID})
-		dirPaths[rootID] = ""
+		if _, ok := dirPaths[rootID]; !ok {
+			dirPaths[rootID] = ""
+		}
 	}
+	cp.DirPaths = dirPaths
 	if cfg.MovieTargetRootID != "" {
 		graph.AuthorizedTargetRootIDs = append(graph.AuthorizedTargetRootIDs, cfg.MovieTargetRootID)
 	}
@@ -210,6 +229,7 @@ func (p *ScanPlanner) Execute(ctx context.Context, cfg ScanConfig, lister Direct
 			if child.IsDir {
 				if _, v := seenDirs[child.FileID]; !v {
 					dirPaths[child.FileID] = childPath
+					cp.DirPaths = dirPaths
 					graph.Dirs = append(graph.Dirs, DirFact{DirID: child.FileID, ParentID: dirID, Name: child.Name})
 					cp.PendingDirIDs = append(cp.PendingDirIDs, child.FileID)
 				}
@@ -1488,8 +1508,13 @@ func DetectQualityDuplicates(bindings []FileBindingRecord, companionSubsByDir ma
 	return report
 }
 
-// PlanSafeDuplicateDeletion 对清理请求做白名单校验：严禁删除最高画质保留文件或未上榜文件。
+// PlanSafeDuplicateDeletion 对清理请求做白名单校验：严禁删除最高画质保留文件、未上榜文件及受保护（PT官组/特效字幕）文件。
 func PlanSafeDuplicateDeletion(report QualityDuplicateReport, requestedIDs []string, includeSubs bool) SafeDuplicateDeletePlan {
+	return PlanSafeDuplicateDeletionWithOptions(report, requestedIDs, includeSubs, false)
+}
+
+// PlanSafeDuplicateDeletionWithOptions 支持人工显式指定 allowProtected（默认 false）以保留安全边界并兼顾强删需求。
+func PlanSafeDuplicateDeletionWithOptions(report QualityDuplicateReport, requestedIDs []string, includeSubs bool, allowProtected bool) SafeDuplicateDeletePlan {
 	type entry struct {
 		g QualityDuplicateGroup
 		i QualityDuplicateItem
@@ -1522,6 +1547,14 @@ func PlanSafeDuplicateDeletion(report QualityDuplicateReport, requestedIDs []str
 		ent, ok := redMap[fid]
 		if !ok || len(ent.g.BestFiles) < 1 {
 			plan.Rejected = append(plan.Rejected, SkippedItem{FileID: fid, Reason: "文件不在低分辨率冗余清单中"})
+			continue
+		}
+		if ent.i.Protected && !allowProtected {
+			reason := "protected_release_or_subtitle"
+			if len(ent.i.ProtectionReasons) > 0 {
+				reason += "：" + strings.Join(ent.i.ProtectionReasons, "；")
+			}
+			plan.Rejected = append(plan.Rejected, SkippedItem{FileID: fid, Reason: reason})
 			continue
 		}
 		plan.Videos = append(plan.Videos, FileFact{FileID: ent.i.FileID, ParentID: ent.i.ParentID, Name: ent.i.Name, SizeBytes: ent.i.SizeBytes})

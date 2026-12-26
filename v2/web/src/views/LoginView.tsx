@@ -14,8 +14,10 @@ export function LoginView({ onAuthed }: LoginViewProps) {
   const [migResult, setMigResult] = useState<MigrateResult | null>(null);
   const [migSkipped, setMigSkipped] = useState(false);
 
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [migUser, setMigUser] = useState("");
   const [migPass, setMigPass] = useState("");
   const [migNewPass, setMigNewPass] = useState("");
@@ -41,6 +43,7 @@ export function LoginView({ onAuthed }: LoginViewProps) {
   }, []);
 
   const showLegacyCard = Boolean(migStatus?.detected && !migStatus.alreadyMigrated && !migSkipped);
+  const canRegister = Boolean(bootstrap?.allowRegistration && !bootstrap?.needsBootstrap);
 
   const handlePreview = async () => {
     setError(null);
@@ -63,10 +66,19 @@ export function LoginView({ onAuthed }: LoginViewProps) {
   const handleExecuteMigrate = async () => {
     setError(null);
     setNotice(null);
+    if (!migStatus?.hasOwnerPassword && migNewPass.length > 0 && migNewPass.length < 8) {
+      setError("新站主密码长度至少需要 8 位");
+      return;
+    }
     setBusy(true);
     const res = await apiFetch<MigrateResult>("/api/migrate/v1/execute", {
       method: "POST",
-      json: { username: migUser.trim(), password: migPass, newPassword: migNewPass },
+      json: {
+        username: migUser.trim(),
+        password: migPass,
+        newPassword: migNewPass,
+        confirmWithoutPassword: !migStatus?.hasOwnerPassword,
+      },
       skipAuthRedirect: true,
     });
     setBusy(false);
@@ -100,24 +112,38 @@ export function LoginView({ onAuthed }: LoginViewProps) {
     setError(null);
     setNotice(null);
     const isBoot = Boolean(bootstrap?.needsBootstrap);
+    const isReg = !isBoot && canRegister && authMode === "register";
     const user = username.trim();
     if (!user || !password) {
       setError("请输入用户名与密码");
       return;
     }
-    if (isBoot && password.length < 8) {
-      setError("首次设置站主密码至少需要 8 位字符");
+    if ((isBoot || isReg) && user.length < 2) {
+      setError("用户名至少需要 2 个字符");
+      return;
+    }
+    if ((isBoot || isReg) && password.length < 8) {
+      setError(isBoot ? "首次设置站主密码至少需要 8 位字符" : "注册密码至少需要 8 位字符");
+      return;
+    }
+    if (isReg && password !== confirmPassword) {
+      setError("两次输入的密码不一致");
       return;
     }
     setBusy(true);
-    const res = await apiFetch<{ ok: boolean }>(isBoot ? "/api/auth/bootstrap" : "/api/auth/login", {
+    const endpoint = isBoot
+      ? "/api/auth/bootstrap"
+      : isReg
+        ? "/api/auth/register"
+        : "/api/auth/login";
+    const res = await apiFetch<{ ok: boolean }>(endpoint, {
       method: "POST",
       json: { username: user, password },
       skipAuthRedirect: true,
     });
     setBusy(false);
     if (!res.ok) {
-      setError(res.error || (isBoot ? "创建站主账号失败" : "登录失败"));
+      setError(res.error || (isBoot ? "创建站主账号失败" : isReg ? "注册新账号失败" : "登录失败"));
       return;
     }
     startGlobalSSE();
@@ -128,6 +154,8 @@ export function LoginView({ onAuthed }: LoginViewProps) {
   const tableEntries = preview
     ? Object.entries(preview.tableCounts || {}).sort((a, b) => b[1] - a[1])
     : [];
+
+  const isRegisterMode = canRegister && authMode === "register";
 
   return (
     <div class="login-shell">
@@ -217,11 +245,11 @@ export function LoginView({ onAuthed }: LoginViewProps) {
                         </div>
                         {!migStatus?.hasOwnerPassword && (
                           <div class="field mt-2">
-                            <label class="field-label">可选：迁移后设置新站主密码（留空则沿用原状态）</label>
+                            <label class="field-label">可选：迁移后设置新站主密码（留空则沿用原状态，填写则至少 8 位）</label>
                             <input
                               class="input"
                               type="password"
-                              placeholder="至少 6 位"
+                              placeholder="至少 8 位"
                               value={migNewPass}
                               onInput={(e) => setMigNewPass((e.target as HTMLInputElement).value)}
                             />
@@ -251,8 +279,40 @@ export function LoginView({ onAuthed }: LoginViewProps) {
 
             <form class="col" onSubmit={handleAuthSubmit}>
               <div class="row" style={{ justifyContent: "space-between" }}>
-                <h1 class="h2">{bootstrap?.needsBootstrap ? "首次初始化站主账号" : "账号登录"}</h1>
-                {bootstrap?.multiUser && <span class="tag">多用户模式</span>}
+                <h1 class="h2">
+                  {bootstrap?.needsBootstrap
+                    ? "首次初始化站主账号"
+                    : isRegisterMode
+                      ? "注册新账号"
+                      : "账号登录"}
+                </h1>
+                <div class="row" style={{ gap: "6px" }}>
+                  {bootstrap?.multiUser && <span class="tag">多用户模式</span>}
+                  {canRegister && (
+                    <div class="tabs">
+                      <button
+                        type="button"
+                        class={`tab ${authMode === "login" ? "active" : ""}`}
+                        onClick={() => {
+                          setAuthMode("login");
+                          setError(null);
+                        }}
+                      >
+                        登录
+                      </button>
+                      <button
+                        type="button"
+                        class={`tab ${authMode === "register" ? "active" : ""}`}
+                        onClick={() => {
+                          setAuthMode("register");
+                          setError(null);
+                        }}
+                      >
+                        注册新账号
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {bootstrap?.needsBootstrap && (
@@ -266,7 +326,7 @@ export function LoginView({ onAuthed }: LoginViewProps) {
                 <input
                   class="input"
                   autocomplete="username"
-                  placeholder="请输入用户名"
+                  placeholder={bootstrap?.needsBootstrap || isRegisterMode ? "2～40 位用户名" : "请输入用户名"}
                   value={username}
                   onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
                 />
@@ -277,15 +337,35 @@ export function LoginView({ onAuthed }: LoginViewProps) {
                 <input
                   class="input"
                   type="password"
-                  autocomplete={bootstrap?.needsBootstrap ? "new-password" : "current-password"}
-                  placeholder={bootstrap?.needsBootstrap ? "请设置至少 8 位密码" : "请输入密码"}
+                  autocomplete={bootstrap?.needsBootstrap || isRegisterMode ? "new-password" : "current-password"}
+                  placeholder={bootstrap?.needsBootstrap || isRegisterMode ? "请设置至少 8 位密码" : "请输入密码"}
                   value={password}
                   onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
                 />
               </div>
 
+              {isRegisterMode && (
+                <div class="field">
+                  <label class="field-label">确认密码</label>
+                  <input
+                    class="input"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="请再次输入密码"
+                    value={confirmPassword}
+                    onInput={(e) => setConfirmPassword((e.target as HTMLInputElement).value)}
+                  />
+                </div>
+              )}
+
               <button type="submit" class="btn btn-primary" style={{ height: "40px", marginTop: "4px" }} disabled={busy}>
-                {busy ? "提交中..." : bootstrap?.needsBootstrap ? "认领站主并进入主页" : "登录"}
+                {busy
+                  ? "提交中..."
+                  : bootstrap?.needsBootstrap
+                    ? "认领站主并进入主页"
+                    : isRegisterMode
+                      ? "注册并进入主页"
+                      : "登录"}
               </button>
             </form>
           </>

@@ -548,6 +548,14 @@ func (d *DoubanDetailClient) FetchDetail(ctx context.Context, mediaType, doubanI
 	}
 	d.mu.Unlock()
 
+	doubanType := strings.ToLower(strings.TrimSpace(mediaType))
+	if doubanType == "anime" {
+		doubanType = "tv"
+	}
+	if doubanType != "movie" && doubanType != "tv" {
+		doubanType = "movie"
+	}
+
 	targetID := strings.TrimSpace(doubanID)
 	if targetID == "" {
 		query := strings.TrimSpace(imdbID)
@@ -577,7 +585,7 @@ func (d *DoubanDetailClient) FetchDetail(ctx context.Context, mediaType, doubanI
 			return nil
 		}
 		for _, it := range sr.Items {
-			if strings.EqualFold(it.Target.Type, mediaType) {
+			if strings.EqualFold(it.Target.Type, doubanType) {
 				targetID = strings.TrimSpace(fmt.Sprint(it.Target.ID))
 				break
 			}
@@ -586,7 +594,7 @@ func (d *DoubanDetailClient) FetchDetail(ctx context.Context, mediaType, doubanI
 	if targetID == "" {
 		return nil
 	}
-	rawDetail := d.getJSON(ctx, "/"+strings.ToLower(mediaType)+"/"+url.PathEscape(targetID), nil)
+	rawDetail := d.getJSON(ctx, "/"+doubanType+"/"+url.PathEscape(targetID), nil)
 	if rawDetail == nil {
 		return nil
 	}
@@ -1265,6 +1273,27 @@ func (e *ScraperEngine) Scrape(ctx context.Context, req ScrapeRequest) (*ScrapeR
 	if strings.ToLower(merged.MediaType) == "movie" {
 		stem := strings.TrimSuffix(req.FilePath, filepath.Ext(req.FilePath))
 		nfoPath = stem + ".nfo"
+		if req.StrmRoot != "" {
+			var safeNFO string
+			var rErr error
+			if filepath.IsAbs(nfoPath) {
+				rootAbs, aErr := filepath.Abs(req.StrmRoot)
+				if aErr != nil {
+					return nil, aErr
+				}
+				rel, relErr := filepath.Rel(rootAbs, nfoPath)
+				if relErr != nil {
+					return nil, relErr
+				}
+				safeNFO, rErr = ResolveSafeStrmPath(rootAbs, rel)
+			} else {
+				safeNFO, rErr = ResolveSafeStrmPath(req.StrmRoot, nfoPath)
+			}
+			if rErr != nil {
+				return nil, rErr
+			}
+			nfoPath = safeNFO
+		}
 		existing := ""
 		if b, err := os.ReadFile(nfoPath); err == nil {
 			existing = string(b)
@@ -1329,7 +1358,8 @@ func (e *ScraperEngine) DownloadArtwork(ctx context.Context, strmRoot string, pl
 		if rErr != nil || len(data) == 0 || len(data) > maxArtworkSize {
 			continue
 		}
-		if bytes.HasPrefix(data, []byte("<!DOCTYPE")) {
+		trimmedLower := bytes.ToLower(bytes.TrimSpace(data))
+		if bytes.HasPrefix(trimmedLower, []byte("<!doctype")) || bytes.HasPrefix(trimmedLower, []byte("<html")) {
 			continue
 		}
 		if WriteFileAtomic(target, data) == nil {

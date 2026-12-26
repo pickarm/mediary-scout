@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"encoding/json"
 	"strings"
 	"time"
 )
@@ -30,35 +29,36 @@ func (m *MemStore) FindAccountByUsername(username string) (*Account, bool) {
 	return nil, false
 }
 
-// MarkAllEventsRead 将指定账号/分类下未读事件批量标为已读并返回更新条数。
+// MarkAllEventsRead 将指定账号/分类下未读事件批量标为已读，同步加入脏落盘队列并返回更新条数。
 func (m *MemStore) MarkAllEventsRead(accountID, category string) int {
 	m.eventMu.Lock()
-	defer m.eventMu.Unlock()
-	updated := 0
+	var dirtyEvents []*Event
 	for _, e := range m.eventsByAcct[accountID] {
 		if (category == "" || e.Category == category) && !e.Read {
 			e.Read = true
-			updated++
+			dirtyEvents = append(dirtyEvents, cloneEvent(e))
 		}
 	}
-	return updated
+	m.eventMu.Unlock()
+
+	if len(dirtyEvents) == 0 {
+		return 0
+	}
+	if m.opts.FlushFunc != nil {
+		m.dirtyMu.Lock()
+		m.dirty.Events = append(m.dirty.Events, dirtyEvents...)
+		m.dirtyMu.Unlock()
+	}
+	m.notifyChange("event_read", accountID)
+	return len(dirtyEvents)
 }
 
-// PutKV 快捷写入或覆盖一条 KV 记录（无版本号冲突约束）。
+// PutKV 快捷写入或覆盖一条 KV 记录（锁内原子设置，永不静默丢写）。
 func (m *MemStore) PutKV(entry *KVEntry) {
 	if entry == nil {
 		return
 	}
-	for attempt := 0; attempt < 5; attempt++ {
-		var expect int64
-		if cur, ok := m.KVGet(entry.Namespace, entry.AccountID, entry.Key); ok {
-			expect = cur.Version
-		}
-		var val json.RawMessage = entry.Val
-		if _, ok := m.KVCAS(entry.Namespace, entry.AccountID, entry.Key, expect, val, entry.ExpiresAt); ok {
-			return
-		}
-	}
+	m.kvSetInternal(entry.Namespace, entry.AccountID, entry.Key, entry.Val, entry.ExpiresAt, entry.Version, entry.UpdatedAt, true)
 }
 
 // Stats 返回内存引擎当前热数据体量统计。

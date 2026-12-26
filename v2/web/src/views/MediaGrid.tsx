@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
-import { apiFetch, mediaTypeLabel, posterUrl, useSSE, workStatusLabel } from "../api";
+import { apiFetch, extractSearchItems, mediaTypeLabel, posterUrl, useSSE, workStatusLabel } from "../api";
 import { navigate } from "../router";
 import type { SearchResultItem, WallResult, WorkItem } from "../types";
 
@@ -9,17 +9,28 @@ interface MediaGridProps {
   initialTab?: string;
 }
 
+type TrendingKind = "movie" | "tv" | "anime";
+
+const TRENDING_TABS: Array<{ kind: TrendingKind; label: string }> = [
+  { kind: "movie", label: "热门电影" },
+  { kind: "tv", label: "热门剧集" },
+  { kind: "anime", label: "热门动漫" },
+];
+
 export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
   const [tab, setTab] = useState<"discover" | "library">(
     mode === "workspace" || mode === "demo" || initialTab === "library" ? "library" : "discover",
   );
 
-  // 搜索发现状态
+  // 搜索发现与热门榜单状态
   const [searchText, setSearchText] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResultItem[] | null>(null);
   const [searchHint, setSearchHint] = useState<string | null>(null);
+  const [trendingKind, setTrendingKind] = useState<TrendingKind>("movie");
   const [trending, setTrending] = useState<SearchResultItem[]>([]);
+  const [trendingLoading, setTrendingLoading] = useState(false);
+  const [trendingHint, setTrendingHint] = useState<string | null>(null);
 
   // 媒体库海报墙状态
   const [mediaType, setMediaType] = useState("");
@@ -42,14 +53,24 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
   }, [mode, initialTab]);
 
   const loadTrending = useCallback(async () => {
-    const res = await apiFetch<SearchResultItem[] | { items?: SearchResultItem[]; results?: SearchResultItem[] }>(
-      "/api/search?trending=1",
-    );
-    if (res.ok && res.data) {
-      const list = Array.isArray(res.data) ? res.data : res.data.items || res.data.results || [];
-      setTrending(list.slice(0, 18));
+    setTrendingLoading(true);
+    setTrendingHint(null);
+    const res = await apiFetch<unknown>(`/api/trending?kind=${encodeURIComponent(trendingKind)}`);
+    setTrendingLoading(false);
+    if (!res.ok) {
+      setTrending([]);
+      setTrendingHint(res.error || "暂时无法加载热门榜单");
+      return;
     }
-  }, []);
+    const list = extractSearchItems(res.data);
+    setTrending(list.slice(0, 18));
+    if (list.length === 0 && res.data && typeof res.data === "object" && "error" in res.data) {
+      const errText = (res.data as Record<string, unknown>).error;
+      if (typeof errText === "string" && errText.trim()) {
+        setTrendingHint(errText.trim());
+      }
+    }
+  }, [trendingKind]);
 
   const loadWall = useCallback(async () => {
     setWallLoading(true);
@@ -98,20 +119,26 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
     }
     setSearching(true);
     setSearchHint(null);
-    const res = await apiFetch<SearchResultItem[] | { items?: SearchResultItem[]; results?: SearchResultItem[] }>(
-      `/api/search?q=${encodeURIComponent(q)}`,
-    );
+    const res = await apiFetch<unknown>(`/api/search?q=${encodeURIComponent(q)}`);
     setSearching(false);
     if (!res.ok) {
       setSearchResults([]);
-      setSearchHint(res.notReady ? "全网搜索接口将在后续阶段接入，当前可先切换「媒体库」浏览已入库作品。" : res.error);
+      setSearchHint(res.error || "检索失败，请稍后重试");
       return;
     }
-    const list = Array.isArray(res.data)
-      ? res.data
-      : res.data?.items || res.data?.results || [];
+    const list = extractSearchItems(res.data);
     setSearchResults(list);
-    if (list.length === 0) setSearchHint("未检索到匹配作品，换个关键词或年份试试。");
+    if (list.length === 0) {
+      const providerErr =
+        res.data && typeof res.data === "object" && "providerError" in res.data
+          ? String((res.data as Record<string, unknown>).providerError || "").trim()
+          : "";
+      setSearchHint(
+        providerErr
+          ? `TMDB 检索暂不可用：${providerErr}`
+          : "未检索到匹配作品，换个关键词或英文原名试试。",
+      );
+    }
   };
 
   const totalPages = wall ? Math.max(1, Math.ceil(wall.total / (wall.pageSize || 48))) : 1;
@@ -186,7 +213,7 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
                       badge={item.inLibrary ? "已在库" : item.voteAverage ? item.voteAverage.toFixed(1) : undefined}
                       accentBadge={!item.inLibrary && Boolean(item.voteAverage)}
                       subText={`TMDB ${item.tmdbId}`}
-                      onClick={() => navigate(`/show/${item.tmdbId}?type=${item.mediaType}`)}
+                      onClick={() => navigate(`/show/${item.tmdbId}?type=${encodeURIComponent(item.mediaType)}`)}
                     />
                   ))}
                 </div>
@@ -195,16 +222,37 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
           ) : (
             <section class="col">
               <div class="row" style={{ justifyContent: "space-between" }}>
-                <h2 class="h2">热门榜单</h2>
+                <div class="row">
+                  <h2 class="h2">热门榜单</h2>
+                  <div class="tabs">
+                    {TRENDING_TABS.map((t) => (
+                      <button
+                        key={t.kind}
+                        type="button"
+                        class={`tab ${trendingKind === t.kind ? "active" : ""}`}
+                        onClick={() => setTrendingKind(t.kind)}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <button type="button" class="btn btn-ghost btn-sm" onClick={() => setTab("library")}>
                   前往媒体库 →
                 </button>
               </div>
-              {trending.length === 0 ? (
+
+              {trendingHint && <div class="alert alert-warn">{trendingHint}</div>}
+
+              {trendingLoading && trending.length === 0 ? (
+                <div class="empty">
+                  <div class="empty-title">正在拉取热门榜单...</div>
+                </div>
+              ) : trending.length === 0 ? (
                 <div class="empty">
                   <div class="empty-title">暂无热门榜单数据</div>
                   <div class="empty-desc">
-                    TMDB 热门榜单接口将在后续阶段接入。你现在可以先切换到「媒体库海报墙」查看已入库影视，或在上方输入片名试搜。
+                    当前未能拉取到该分类的热门榜单。你可以在上方输入片名检索，或切换到「媒体库海报墙」查看已入库影视。
                   </div>
                 </div>
               ) : (
@@ -214,12 +262,16 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
                       key={`${item.mediaType}_${item.tmdbId}`}
                       title={item.title}
                       year={item.year}
-                      mediaType={item.mediaType}
+                      mediaType={trendingKind === "anime" ? "anime" : item.mediaType}
                       posterPath={item.posterPath}
-                      badge={item.voteAverage ? item.voteAverage.toFixed(1) : undefined}
-                      accentBadge
-                      subText={mediaTypeLabel(item.mediaType)}
-                      onClick={() => navigate(`/show/${item.tmdbId}?type=${item.mediaType}`)}
+                      badge={item.inLibrary ? "已在库" : item.voteAverage ? item.voteAverage.toFixed(1) : undefined}
+                      accentBadge={!item.inLibrary && Boolean(item.voteAverage)}
+                      subText={mediaTypeLabel(trendingKind === "anime" ? "anime" : item.mediaType)}
+                      onClick={() =>
+                        navigate(
+                          `/show/${item.tmdbId}?type=${encodeURIComponent(trendingKind === "anime" ? "anime" : item.mediaType)}`,
+                        )
+                      }
                     />
                   ))}
                 </div>
@@ -315,7 +367,7 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
                     badge={workStatusLabel(w.status)}
                     accentBadge={w.status === "tracking"}
                     subText={w.autoAcquire ? "自动追更" : mediaTypeLabel(w.mediaType)}
-                    onClick={() => navigate(`/show/${w.tmdbId}?type=${w.mediaType}&workId=${encodeURIComponent(w.id)}`)}
+                    onClick={() => navigate(`/show/${w.tmdbId}?type=${encodeURIComponent(w.mediaType)}&workId=${encodeURIComponent(w.id)}`)}
                   />
                 ))}
               </div>

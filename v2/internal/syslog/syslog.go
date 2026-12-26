@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -69,6 +70,9 @@ type Entry struct {
 	Context     map[string]any `json:"context,omitempty"`
 }
 
+// LogEntry 是 Entry 的别名，便于外部日志订阅钩子按统一类型引用。
+type LogEntry = Entry
+
 // Config 日志中心配置。LogDir 为空时仅保留内存环形缓冲，不写磁盘。
 type Config struct {
 	LogDir        string
@@ -77,6 +81,8 @@ type Config struct {
 	MaxTotalBytes int64
 	ExtraSecrets  []string
 	NowFn         func() time.Time
+	SSEBroker     *SSEBroker
+	OnRecord      func(Entry)
 }
 
 // QueryOptions 日志检索参数。
@@ -145,10 +151,17 @@ type Hub struct {
 	lastWriteError        string
 	lastCleanupDateKey    string
 	bytesSinceBudgetCheck int64
-	closed                bool
 
-	writeCh chan writeTask
-	wg      sync.WaitGroup
+	chMu          sync.RWMutex
+	closed        bool
+	writeCh       chan writeTask
+	droppedWrites atomic.Uint64
+
+	hookMu    sync.RWMutex
+	sseBroker *SSEBroker
+	onRecord  func(Entry)
+
+	wg sync.WaitGroup
 }
 
 // NewHub 创建日志中心实例；若 LogDir 非空则立即确保目录可写并启动后台落盘协程。
@@ -200,6 +213,8 @@ func NewHub(cfg Config) (*Hub, error) {
 		operations:    make([]Entry, 0, maxMemoryOperations),
 		errorsBuf:     make([]Entry, 0, maxMemoryErrors),
 		todayDateKey:  FormatBeijingDateKey(nowFn()),
+		sseBroker:     cfg.SSEBroker,
+		onRecord:      cfg.OnRecord,
 	}
 
 	if h.logDir != "" {
@@ -498,14 +513,63 @@ func (h *Hub) Record(entry Entry) Entry {
 	if isErrorLike(sanitized.Level) {
 		h.errorsBuf = pushBounded(h.errorsBuf, sanitized, maxMemoryErrors)
 	}
-	closed := h.closed
-	ch := h.writeCh
 	h.mu.Unlock()
 
-	if !closed && ch != nil {
-		ch <- writeTask{entry: sanitized}
+	h.chMu.RLock()
+	if !h.closed && h.writeCh != nil {
+		select {
+		case h.writeCh <- writeTask{entry: sanitized}:
+		default:
+			h.droppedWrites.Add(1)
+		}
+	}
+	h.chMu.RUnlock()
+
+	h.hookMu.RLock()
+	broker := h.sseBroker
+	onRec := h.onRecord
+	h.hookMu.RUnlock()
+	if broker != nil {
+		broker.Publish(Event{
+			ID:        sanitized.ID,
+			Type:      "log",
+			AccountID: sanitized.AccountID,
+			Payload:   sanitized,
+			Timestamp: sanitized.Timestamp,
+		})
+	}
+	if onRec != nil {
+		onRec(sanitized)
 	}
 	return sanitized
+}
+
+// SetSSEBroker 并发安全地绑定或解绑实时日志 SSE 推送总线。
+func (h *Hub) SetSSEBroker(b *SSEBroker) {
+	if h == nil {
+		return
+	}
+	h.hookMu.Lock()
+	h.sseBroker = b
+	h.hookMu.Unlock()
+}
+
+// SetOnRecord 并发安全地注册单条日志记录后的同步回调钩子。
+func (h *Hub) SetOnRecord(fn func(Entry)) {
+	if h == nil {
+		return
+	}
+	h.hookMu.Lock()
+	h.onRecord = fn
+	h.hookMu.Unlock()
+}
+
+// DroppedWrites 返回因异步写盘队列满而被非阻塞丢弃的日志条数。
+func (h *Hub) DroppedWrites() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.droppedWrites.Load()
 }
 
 func maxInt64(a, b int64) int64 {
@@ -515,33 +579,43 @@ func maxInt64(a, b int64) int64 {
 	return b
 }
 
-// Flush 等待当前队列中所有已入队的日志完成落盘。
+// Flush 等待当前队列中所有已入队的日志完成落盘（非阻塞入队，避免在队列拥堵或关闭竞态下阻塞/panic）。
 func (h *Hub) Flush() error {
-	h.mu.RLock()
-	closed := h.closed
-	ch := h.writeCh
-	h.mu.RUnlock()
-	if closed || ch == nil {
+	done := make(chan struct{})
+	h.chMu.RLock()
+	if h.closed || h.writeCh == nil {
+		h.chMu.RUnlock()
 		return nil
 	}
-	done := make(chan struct{})
-	ch <- writeTask{flush: done}
+	enqueued := false
+	select {
+	case h.writeCh <- writeTask{flush: done}:
+		enqueued = true
+	default:
+		h.droppedWrites.Add(1)
+	}
+	h.chMu.RUnlock()
+	if !enqueued {
+		return errors.New("日志写盘队列已满，跳过本次同步刷新")
+	}
 	<-done
 	return nil
 }
 
 // Close 停止接受新落盘任务并等待后台写盘协程完整退出。
 func (h *Hub) Close() error {
-	h.mu.Lock()
+	h.chMu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.chMu.Unlock()
 		return nil
 	}
 	h.closed = true
 	ch := h.writeCh
-	h.mu.Unlock()
 	if ch != nil {
 		close(ch)
+	}
+	h.chMu.Unlock()
+	if ch != nil {
 		h.wg.Wait()
 	}
 	return nil

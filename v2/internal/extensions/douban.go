@@ -768,11 +768,24 @@ func (s *DoubanSyncService) FetchWishList(ctx context.Context, opts DoubanWishFe
 	req.Header.Set("Referer", fmt.Sprintf("https://m.douban.com/people/%s/", url.PathEscape(uid)))
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := s.httpClient.Do(req)
+	baseClient := s.httpClient
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 15 * time.Second}
+	}
+	// 附带登录 Cookie（含 dbcl2）时禁止自动跟随重定向，防止凭据泄露给跳转目标。
+	noRedirectClient := *baseClient
+	noRedirectClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := noRedirectClient.Do(req)
 	if err != nil {
 		return DoubanWishPage{}, errors.New(RedactDoubanSecrets("拉取豆瓣想看列表失败：" + err.Error()))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return DoubanWishPage{}, fmt.Errorf("豆瓣想看接口拒绝跟随重定向（HTTP %d）", resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == 418 {
 		return DoubanWishPage{}, &DoubanBlockedError{
 			StatusCode: resp.StatusCode,

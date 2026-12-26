@@ -231,32 +231,45 @@ func RankCandidates(
 	return out, true
 }
 
-// DriveMutex 保证同一网盘账号同一时刻仅执行一个写任务（非网盘准备任务可自由并发）。
+// DriveMutex 保证同一网盘账号同一时刻仅执行一个写任务（非网盘准备任务可自由并发），并支持等待期间响应上下文取消。
 type DriveMutex struct {
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]chan struct{}
 }
 
 func NewDriveMutex() *DriveMutex {
-	return &DriveMutex{locks: make(map[string]*sync.Mutex)}
+	return &DriveMutex{locks: make(map[string]chan struct{})}
 }
 
 func (dm *DriveMutex) WithLock(ctx context.Context, driveID string, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dm.mu.Lock()
-	l, ok := dm.locks[driveID]
+	ch, ok := dm.locks[driveID]
 	if !ok {
-		l = &sync.Mutex{}
-		dm.locks[driveID] = l
+		ch = make(chan struct{}, 1)
+		dm.locks[driveID] = ch
 	}
 	dm.mu.Unlock()
 
-	l.Lock()
-	defer l.Unlock()
+	select {
+	case ch <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-ch }()
+
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return fn()
 }
+
+var specialSubFormatRe = regexp.MustCompile(`(?i)\b(?:ass|ssa)\b`)
 
 // ShouldProtectOldVersion 洗版时严格保护 PT 官组、ASS/SSA 与特效字幕旧文件，绝不自动删除。
 func ShouldProtectOldVersion(fileName string, subtitleTitles []string) (protected bool, reason string) {
@@ -272,8 +285,7 @@ func ShouldProtectOldVersion(fileName string, subtitleTitles []string) (protecte
 		return true, "包含 ASS/SSA 或特效字幕，禁止自动删旧"
 	}
 	for _, st := range subtitleTitles {
-		lst := strings.ToLower(st)
-		if strings.Contains(lst, "ass") || strings.Contains(lst, "ssa") || strings.Contains(st, "特效") {
+		if specialSubFormatRe.MatchString(st) || strings.Contains(st, "特效") {
 			return true, "媒体流含特效/ASS/SSA 字幕，禁止自动删旧"
 		}
 	}

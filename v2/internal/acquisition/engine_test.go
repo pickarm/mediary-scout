@@ -2,6 +2,7 @@ package acquisition
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -81,5 +82,72 @@ func TestDriveMutexSerializesSameDrive(t *testing.T) {
 	<-done
 	if maxInFlight != 1 {
 		t.Fatalf("同一网盘并发写数量必须为 1，实际 %d", maxInFlight)
+	}
+}
+
+func TestDriveMutexRespectsContextCancel(t *testing.T) {
+	dm := NewDriveMutex()
+	acquired := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan struct{})
+
+	go func() {
+		defer close(holderDone)
+		_ = dm.WithLock(context.Background(), "drv_busy", func() error {
+			close(acquired)
+			<-release
+			return nil
+		})
+	}()
+
+	<-acquired
+	waitCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := dm.WithLock(waitCtx, "drv_busy", func() error {
+		t.Error("等待超时后绝不应执行回调函数")
+		return nil
+	})
+	elapsed := time.Since(start)
+	close(release)
+	<-holderDone
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("等待锁期间超时必须返回 context.DeadlineExceeded，实际 err=%v", err)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("等待锁取消响应过慢：%v", elapsed)
+	}
+}
+
+func TestShouldProtectOldVersionSubtitleWordBoundary(t *testing.T) {
+	// 普通含 ass/ssa 子串的英文单词绝不能被误判为特效字幕保护
+	falsePositives := [][]string{
+		{"Classic English SRT"},
+		{"Master Track"},
+		{"Bass Boosted Commentary"},
+		{"Ambassador Forced"},
+		{"Assassin Sub"},
+	}
+	for _, subs := range falsePositives {
+		if prot, reason := ShouldProtectOldVersion("Movie.2024.720p.mkv", subs); prot {
+			t.Fatalf("普通字幕名 %v 不应误触发 ASS/SSA 保护，实际 reason=%s", subs, reason)
+		}
+	}
+
+	// 真实 ASS/SSA/特效字幕必须准确命中
+	truePositives := [][]string{
+		{"zh.ass"},
+		{"双语特效.ssa"},
+		{"Chinese ASS"},
+		{"SSA"},
+		{"双语ASS"},
+		{"简繁特效"},
+	}
+	for _, subs := range truePositives {
+		if prot, _ := ShouldProtectOldVersion("Movie.2024.720p.mkv", subs); !prot {
+			t.Fatalf("特效/ASS/SSA 字幕 %v 必须触发保护禁止自动删旧", subs)
+		}
 	}
 }

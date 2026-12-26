@@ -8,7 +8,8 @@
 ## 二、目录结构与职责边界
 - `v2/cmd/xunying/main.go`：多调用入口（`/usr/local/bin/node` 垫片 + `serve | reset-password | migrate | bench | version`）。
 - `v2/sql/schema_v2.sql`：9 张强结构核心表（`accounts`、`drives`、`works`、`files`、`jobs`、`events`、`messages`、`kv_cache`、`xiaoya_index`）。
-- `v2/internal/`：`config`、`db`、`registry`、`engine`（RCU/Trigram/Lexer/Fingerprint/MemStore）、`auth`（比特级兼容老库 `scrypt`/`HMAC`/`AES-256-GCM`）、`syslog`（JSONL 轮转脱敏 + SSE 总线）、`scheduler`、`migratev1`（59 表探测与一键无损迁移）、`drives`（6 盘活插件 + `pan115_life`）、`providers`（TMDB/基础源/社区源/Cloud Solver）、`acquisition`、`library`、`strm`（含 TMM 刮削）、`extensions`（GHCR/媒体刷新/签到/豆瓣/Emby 审计）、`assistant`（26 工具 + 永久软归档）、`messaging`（微信/飞书/TG）、`server`（96 旧路由兼容 + 活插件注册）、`webui`（`//go:embed all:dist`）。
+- `v2/internal/`：`config`、`db`、`registry`、`engine`（RCU/Trigram/Lexer/Fingerprint/MemStore）、`auth`（比特级兼容老库 `scrypt`/`HMAC`/`AES-256-GCM`）、`syslog`（JSONL 轮转脱敏 + SSE 总线）、`scheduler`、`migratev1`（59 表探测与一键无损迁移）、`drives`（6 盘活插件 + `pan115_life`）、`providers`（TMDB/基础源/社区源/Cloud Solver）、`acquisition`、`library`、`strm`（含 TMM 刮削）、`extensions`（GHCR/媒体刷新/签到/豆瓣/Emby 审计）、`assistant`（26 工具 + 永久软归档）、`messaging`（微信/飞书/TG）、`server`（兼容全部 96 个老路由并扩展 v2 统一动态路由与活插件注册）、`webui`（`//go:embed all:dist`）。
+- 根目录 `Dockerfile`：多阶段构建静态单二进制与 `/usr/local/bin/node` 软链垫片。
 - `v2/web/`：极简 Preact + Vite 前端源码（5 大万能视图引擎承载全部 13 个页面路由）。
 - `workers/tmdb-proxy/`：独立 Cloudflare Worker 代理，原样保留。
 

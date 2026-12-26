@@ -1,6 +1,7 @@
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE SCHEMA IF NOT EXISTS xunying_v2;
 
+-- 1. 账号与个人设置（含 80+ 设置键完整保真）
 CREATE TABLE IF NOT EXISTS xunying_v2.accounts (
   id            text PRIMARY KEY,
   username      text UNIQUE NOT NULL,
@@ -13,6 +14,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.accounts (
   updated_at    timestamptz NOT NULL DEFAULT now()
 );
 
+-- 2. 多网盘连接、凭据密文、容量、115 生活流游标与光鸭状态
 CREATE TABLE IF NOT EXISTS xunying_v2.drives (
   id              text PRIMARY KEY,
   account_id      text NOT NULL REFERENCES xunying_v2.accounts(id) ON DELETE CASCADE,
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.drives (
 );
 CREATE INDEX IF NOT EXISTS idx_v2_drives_account ON xunying_v2.drives (account_id, sort_order);
 
+-- 3. 媒体作品、分季集、跨盘副本与来源
 CREATE TABLE IF NOT EXISTS xunying_v2.works (
   id             text PRIMARY KEY,
   account_id     text NOT NULL,
@@ -61,6 +64,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.works (
 );
 CREATE INDEX IF NOT EXISTS idx_v2_works_wall ON xunying_v2.works (account_id, drive_id, media_type, status, updated_at DESC);
 
+-- 4. 云盘扫描文件 + 整理索引 + STRM 虚拟条目 + 刮削状态 + 绑定 五合一
 CREATE TABLE IF NOT EXISTS xunying_v2.files (
   id              text PRIMARY KEY,
   account_id      text NOT NULL,
@@ -89,6 +93,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.files (
 CREATE INDEX IF NOT EXISTS idx_v2_files_parent ON xunying_v2.files (account_id, drive_id, parent_id);
 CREATE INDEX IF NOT EXISTS idx_v2_files_work ON xunying_v2.files (work_id) WHERE work_id IS NOT NULL;
 
+-- 5. 全系统统一异步任务表
 CREATE TABLE IF NOT EXISTS xunying_v2.jobs (
   id               text PRIMARY KEY,
   account_id       text NOT NULL,
@@ -112,6 +117,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.jobs (
 CREATE INDEX IF NOT EXISTS idx_v2_jobs_active ON xunying_v2.jobs (kind, priority DESC, started_at ASC) WHERE status IN ('queued', 'running');
 CREATE INDEX IF NOT EXISTS idx_v2_jobs_account ON xunying_v2.jobs (account_id, started_at DESC);
 
+-- 6. 统一事件账本（通知/签到打卡/115 生活事件/删片熔断/重要审计）
 CREATE TABLE IF NOT EXISTS xunying_v2.events (
   id         text PRIMARY KEY,
   account_id text NOT NULL,
@@ -129,6 +135,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.events (
 );
 CREATE INDEX IF NOT EXISTS idx_v2_events_feed ON xunying_v2.events (account_id, category, created_at DESC);
 
+-- 7. 统一消息表（AI 管家永久软归档对话/换源留言/机器人上下文）
 CREATE TABLE IF NOT EXISTS xunying_v2.messages (
   id              text PRIMARY KEY,
   account_id      text NOT NULL,
@@ -148,6 +155,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.messages (
 CREATE INDEX IF NOT EXISTS idx_v2_messages_conv ON xunying_v2.messages (account_id, channel, conversation_id, archived, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_v2_messages_pending ON xunying_v2.messages (status, urgent) WHERE status IN ('pending', 'processing');
 
+-- 8. 原子 CAS 通用 KV 命名空间（会话/设置/死链/解锁预算/冲突/目录索引/豆瓣映射/审计状态/AI 记忆/迁移标记）
 CREATE TABLE IF NOT EXISTS xunying_v2.kv_cache (
   ns         text NOT NULL,
   account_id text NOT NULL DEFAULT '',
@@ -160,6 +168,7 @@ CREATE TABLE IF NOT EXISTS xunying_v2.kv_cache (
 );
 CREATE INDEX IF NOT EXISTS idx_v2_kv_exp ON xunying_v2.kv_cache (expires_at) WHERE expires_at IS NOT NULL;
 
+-- 9. 小雅数十万级全文离线索引
 CREATE TABLE IF NOT EXISTS xunying_v2.xiaoya_index (
   entry_key        text PRIMARY KEY,
   raw_title        text NOT NULL,

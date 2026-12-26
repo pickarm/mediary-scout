@@ -700,6 +700,22 @@ func (c *TMDBClient) TVDetails(ctx context.Context, tmdbID int) (*TMDBShowDetail
 	return parseShowDetail(raw), nil
 }
 
+// MovieDetails 拉取单部电影详情（含 credits，演职员上限 10 人），返回与 TMDBShowDetail 对齐的统一结构。
+func (c *TMDBClient) MovieDetails(ctx context.Context, tmdbID int) (*TMDBShowDetail, error) {
+	if tmdbID <= 0 {
+		return nil, fmt.Errorf("无效的 TMDB 电影 ID: %d", tmdbID)
+	}
+	query := url.Values{
+		"language":           {c.language},
+		"append_to_response": {"credits"},
+	}
+	raw, err := c.getJSON(ctx, fmt.Sprintf("movie/%d", tmdbID), query)
+	if err != nil {
+		return nil, err
+	}
+	return parseMovieDetail(raw), nil
+}
+
 // TVDetailsBatch 按并发上限 6 批量拉取剧集详情；单部失败不影响其他剧集返回。
 func (c *TMDBClient) TVDetailsBatch(ctx context.Context, tmdbIDs []int) (map[int]*TMDBShowDetail, error) {
 	result := make(map[int]*TMDBShowDetail, len(tmdbIDs))
@@ -982,6 +998,112 @@ func parseShowDetail(raw map[string]any) *TMDBShowDetail {
 	detail.Cast = parseCast(raw["credits"])
 	detail.Creators = parseCreators(raw["created_by"])
 	return detail
+}
+
+func parseMovieDetail(raw map[string]any) *TMDBShowDetail {
+	name := strings.TrimSpace(asString(raw["title"]))
+	if name == "" {
+		name = strings.TrimSpace(asString(raw["name"]))
+	}
+	origName := strings.TrimSpace(asString(raw["original_title"]))
+	if origName == "" {
+		origName = strings.TrimSpace(asString(raw["original_name"]))
+	}
+	releaseDate := asString(raw["release_date"])
+	if releaseDate == "" {
+		releaseDate = asString(raw["first_air_date"])
+	}
+	detail := &TMDBShowDetail{
+		ID:            asInt(raw["id"]),
+		Name:          name,
+		OriginalName:  origName,
+		FirstAirDate:  releaseDate,
+		Overview:      asString(raw["overview"]),
+		PosterPath:    asString(raw["poster_path"]),
+		BackdropPath:  asString(raw["backdrop_path"]),
+		VoteAverage:   asOptFloat(raw["vote_average"]),
+		Seasons:       []TMDBDetailSeason{},
+		Genres:        []int{},
+		GenreNames:    []string{},
+		OriginCountry: []string{},
+		Cast:          []TMDBCastMember{},
+		Creators:      []string{},
+	}
+
+	if genres, ok := raw["genres"].([]any); ok {
+		for _, item := range genres {
+			rec, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if id := asInt(rec["id"]); id > 0 {
+				detail.Genres = append(detail.Genres, id)
+			}
+			if gName := strings.TrimSpace(asString(rec["name"])); gName != "" {
+				detail.GenreNames = append(detail.GenreNames, gName)
+			}
+		}
+	}
+
+	if countries, ok := raw["origin_country"].([]any); ok {
+		for _, c := range countries {
+			if s, ok := c.(string); ok && s != "" {
+				detail.OriginCountry = append(detail.OriginCountry, s)
+			}
+		}
+	}
+	if len(detail.OriginCountry) == 0 {
+		if prodCountries, ok := raw["production_countries"].([]any); ok {
+			for _, item := range prodCountries {
+				rec, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if code := strings.TrimSpace(asString(rec["iso_3166_1"])); code != "" {
+					detail.OriginCountry = append(detail.OriginCountry, code)
+				}
+			}
+		}
+	}
+
+	if rt := asOptInt(raw["runtime"]); rt != nil && *rt > 0 {
+		detail.Runtime = rt
+	}
+	detail.Cast = parseCast(raw["credits"])
+	detail.Creators = parseDirectors(raw["credits"])
+	return detail
+}
+
+func parseDirectors(credits any) []string {
+	rec, ok := credits.(map[string]any)
+	if !ok {
+		return []string{}
+	}
+	crew, ok := rec["crew"].([]any)
+	if !ok {
+		return []string{}
+	}
+	out := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, item := range crew {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(asString(m["job"])), "Director") {
+			continue
+		}
+		name := strings.TrimSpace(asString(m["name"]))
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
 }
 
 func parseTVRuntime(raw map[string]any) *int {
@@ -1310,33 +1432,40 @@ func (p *TMDBImageProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.flightMu.Lock()
-	if f, exists := p.flights[cacheKey]; exists {
-		p.flightMu.Unlock()
-		<-f.done
+	f, exists := p.flights[cacheKey]
+	if !exists {
+		f = &imageFlight{done: make(chan struct{})}
+		p.flights[cacheKey] = f
+		bgCtx := context.WithoutCancel(r.Context())
+		go func() {
+			res := imageFetchResult{status: http.StatusBadGateway}
+			defer func() {
+				if rec := recover(); rec != nil {
+					res = imageFetchResult{status: http.StatusBadGateway}
+				}
+				f.res = res
+				p.flightMu.Lock()
+				if cur, ok := p.flights[cacheKey]; ok && cur == f {
+					delete(p.flights, cacheKey)
+				}
+				p.flightMu.Unlock()
+				close(f.done)
+			}()
+			res = p.loadImage(bgCtx, size, filename, cacheKey)
+		}()
+	}
+	p.flightMu.Unlock()
+
+	select {
+	case <-f.done:
 		if f.res.status != http.StatusOK {
 			writeImageError(w, f.res.status, imageStatusText(f.res.status))
 			return
 		}
 		writeImageOK(w, r, f.res.image)
+	case <-r.Context().Done():
 		return
 	}
-	f := &imageFlight{done: make(chan struct{})}
-	p.flights[cacheKey] = f
-	p.flightMu.Unlock()
-
-	res := p.loadImage(r.Context(), size, filename, cacheKey)
-	f.res = res
-	close(f.done)
-
-	p.flightMu.Lock()
-	delete(p.flights, cacheKey)
-	p.flightMu.Unlock()
-
-	if res.status != http.StatusOK {
-		writeImageError(w, res.status, imageStatusText(res.status))
-		return
-	}
-	writeImageOK(w, r, res.image)
 }
 
 func parseTMDBImageRoute(r *http.Request) (size, filename string, ok bool) {

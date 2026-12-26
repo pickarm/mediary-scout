@@ -97,12 +97,79 @@ type WeixinUpdatesResult struct {
 	NeedRelogin bool                 `json:"-"`
 }
 
+const (
+	defaultDedupCapacity = 2048
+	defaultFeishuMaxSkew = 5 * time.Minute
+)
+
+// boundedDedup 线程安全的有界环形幂等去重集，防网络重试导致重复执行且内存严格有界。
+type boundedDedup struct {
+	mu    sync.Mutex
+	cap   int
+	ring  []string
+	head  int
+	count int
+	seen  map[string]struct{}
+}
+
+func (d *boundedDedup) seenOrAdd(key string, capHint int) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.seen == nil {
+		c := capHint
+		if c <= 0 {
+			c = defaultDedupCapacity
+		}
+		d.cap = c
+		d.ring = make([]string, c)
+		d.seen = make(map[string]struct{}, c)
+	}
+	if _, exists := d.seen[key]; exists {
+		return true
+	}
+	if d.count < d.cap {
+		idx := (d.head + d.count) % d.cap
+		d.ring[idx] = key
+		d.count++
+	} else {
+		evicted := d.ring[d.head]
+		delete(d.seen, evicted)
+		d.ring[d.head] = key
+		d.head = (d.head + 1) % d.cap
+	}
+	d.seen[key] = struct{}{}
+	return false
+}
+
+func (d *boundedDedup) len() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.seen)
+}
+
 // WeixinILinkAdapter 微信 iLink 极简传输适配器。
 type WeixinILinkAdapter struct {
 	BaseURL       string
 	BotToken      string
 	HTTPClient    *http.Client
 	RehearsalMode bool
+	DedupCapacity int
+
+	dedup boundedDedup
+}
+
+// SeenMessage 检查并登记微信 MessageID，返回 true 表示该消息为重复投递。
+func (a *WeixinILinkAdapter) SeenMessage(messageID string) bool {
+	return a.dedup.seenOrAdd(messageID, a.DedupCapacity)
+}
+
+// DedupCount 返回当前微信幂等去重集已记录的条目数。
+func (a *WeixinILinkAdapter) DedupCount() int {
+	return a.dedup.len()
 }
 
 func (a *WeixinILinkAdapter) endpoint(path string) string {
@@ -204,6 +271,16 @@ func (a *WeixinILinkAdapter) GetUpdates(ctx context.Context, cursor string) (Wei
 	if res.Ret != 0 || res.ErrCode != 0 {
 		return res, fmt.Errorf("拉取微信消息异常（%d/%d）：%s", res.Ret, res.ErrCode, RedactText(res.ErrMsg, a.BotToken))
 	}
+	if len(res.Messages) > 0 {
+		filtered := make([]WeixinUpdateMessage, 0, len(res.Messages))
+		for _, m := range res.Messages {
+			if m.MessageID != "" && a.dedup.seenOrAdd(m.MessageID, a.DedupCapacity) {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		res.Messages = filtered
+	}
 	return res, nil
 }
 
@@ -249,10 +326,19 @@ type FeishuAdapter struct {
 	EncryptKey        string
 	HTTPClient        *http.Client
 	RehearsalMode     bool
+	NowFn             func() time.Time
+	MaxSignatureSkew  time.Duration
 
 	mu          sync.Mutex
 	cachedToken string
 	tokenExpiry time.Time
+}
+
+func (a *FeishuAdapter) now() time.Time {
+	if a.NowFn != nil {
+		return a.NowFn()
+	}
+	return time.Now()
 }
 
 func (a *FeishuAdapter) endpoint(path string) string {
@@ -313,13 +399,29 @@ func (a *FeishuAdapter) GetTenantAccessToken(ctx context.Context) (string, error
 	return res.TenantAccessToken, nil
 }
 
-// VerifyEventSignature 校验飞书事件回调 SHA256 签名（timestamp + nonce + encryptKey + body）。
+// VerifyEventSignature 校验飞书事件回调时间戳窗口（默认 ±5 分钟防重放）与 SHA256 签名（timestamp + nonce + encryptKey + body）。
 func (a *FeishuAdapter) VerifyEventSignature(timestamp, nonce string, body []byte, signature string) bool {
-	if strings.TrimSpace(a.EncryptKey) == "" || strings.TrimSpace(signature) == "" {
+	tsStr := strings.TrimSpace(timestamp)
+	if strings.TrimSpace(a.EncryptKey) == "" || strings.TrimSpace(signature) == "" || tsStr == "" {
+		return false
+	}
+	tsSec, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || tsSec <= 0 {
+		return false
+	}
+	maxSkew := a.MaxSignatureSkew
+	if maxSkew <= 0 {
+		maxSkew = defaultFeishuMaxSkew
+	}
+	skew := a.now().Sub(time.Unix(tsSec, 0))
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew > maxSkew {
 		return false
 	}
 	h := sha256.New()
-	h.Write([]byte(timestamp))
+	h.Write([]byte(tsStr))
 	h.Write([]byte(nonce))
 	h.Write([]byte(a.EncryptKey))
 	h.Write(body)
@@ -475,6 +577,22 @@ type TelegramAdapter struct {
 	BotToken      string
 	HTTPClient    *http.Client
 	RehearsalMode bool
+	DedupCapacity int
+
+	dedup boundedDedup
+}
+
+// SeenUpdate 检查并登记 Telegram UpdateID，返回 true 表示该更新为重复投递。
+func (a *TelegramAdapter) SeenUpdate(updateID int64) bool {
+	if updateID == 0 {
+		return false
+	}
+	return a.dedup.seenOrAdd(strconv.FormatInt(updateID, 10), a.DedupCapacity)
+}
+
+// DedupCount 返回当前 Telegram 幂等去重集已记录的条目数。
+func (a *TelegramAdapter) DedupCount() int {
+	return a.dedup.len()
 }
 
 func (a *TelegramAdapter) endpoint(method string) string {
@@ -509,6 +627,16 @@ func (a *TelegramAdapter) GetUpdates(ctx context.Context, offset int64, timeoutS
 			msg = RedactText(string(raw), a.BotToken)
 		}
 		return nil, fmt.Errorf("拉取 Telegram 消息失败（HTTP %d）：%s", status, msg)
+	}
+	if len(res.Result) > 0 {
+		filtered := make([]TelegramUpdate, 0, len(res.Result))
+		for _, u := range res.Result {
+			if u.UpdateID != 0 && a.dedup.seenOrAdd(strconv.FormatInt(u.UpdateID, 10), a.DedupCapacity) {
+				continue
+			}
+			filtered = append(filtered, u)
+		}
+		res.Result = filtered
 	}
 	return res.Result, nil
 }

@@ -9,9 +9,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeHandler struct {
@@ -391,6 +393,7 @@ func TestFeishuAdapter(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	fixedNow := time.Unix(1700000000, 0)
 	adapter := &FeishuAdapter{
 		BaseURL:           srv.URL,
 		AppID:             "cli_test",
@@ -398,14 +401,33 @@ func TestFeishuAdapter(t *testing.T) {
 		VerificationToken: "fs_verify_112233",
 		EncryptKey:        "fs_encrypt_445566",
 		HTTPClient:        srv.Client(),
+		NowFn:             func() time.Time { return fixedNow },
 	}
 
-	// 验证回调签名与 token
+	// 验证回调签名、防重放时间戳窗口（±5 分钟）与 token
 	body := []byte(`{"event":{"text":"hi"}}`)
-	sum := sha256.Sum256([]byte("1700000000" + "nonce1" + adapter.EncryptKey + string(body)))
-	sig := hex.EncodeToString(sum[:])
+	sign := func(ts string) string {
+		sum := sha256.Sum256([]byte(ts + "nonce1" + adapter.EncryptKey + string(body)))
+		return hex.EncodeToString(sum[:])
+	}
+	sig := sign("1700000000")
 	if !adapter.VerifyEventSignature("1700000000", "nonce1", body, sig) {
 		t.Fatal("正确的飞书回调签名校验失败")
+	}
+	if !adapter.VerifyEventSignature(strconv.FormatInt(1700000000-299, 10), "nonce1", body, sign(strconv.FormatInt(1700000000-299, 10))) {
+		t.Fatal("时间窗口内（-4m59s）的飞书回调签名应通过")
+	}
+	if !adapter.VerifyEventSignature(strconv.FormatInt(1700000000+299, 10), "nonce1", body, sign(strconv.FormatInt(1700000000+299, 10))) {
+		t.Fatal("时间窗口内（+4m59s）的飞书回调签名应通过")
+	}
+	if adapter.VerifyEventSignature(strconv.FormatInt(1700000000-301, 10), "nonce1", body, sign(strconv.FormatInt(1700000000-301, 10))) {
+		t.Fatal("超时重放（-5m01s）的飞书回调即使签名匹配也必须拒绝")
+	}
+	if adapter.VerifyEventSignature(strconv.FormatInt(1700000000+301, 10), "nonce1", body, sign(strconv.FormatInt(1700000000+301, 10))) {
+		t.Fatal("未来超窗（+5m01s）的飞书回调必须拒绝")
+	}
+	if adapter.VerifyEventSignature("not-a-timestamp", "nonce1", body, sign("not-a-timestamp")) {
+		t.Fatal("非法时间戳必须拒绝")
 	}
 	if adapter.VerifyEventSignature("1700000000", "nonce1", body, "bad-sig") {
 		t.Fatal("错误的飞书回调签名不应通过")
@@ -498,5 +520,140 @@ func TestTelegramAdapterAndRedaction(t *testing.T) {
 	adapter.RehearsalMode = true
 	if _, err := adapter.GetUpdates(context.Background(), 0, 1); !errors.Is(err, ErrRehearsalBlocked) {
 		t.Fatalf("Telegram 适配器演练模式应拦截：%v", err)
+	}
+}
+
+func TestWeixinAndTelegramBoundedDedup(t *testing.T) {
+	// 1. 微信按 MessageID 幂等去重 + 环形容量上限淘汰
+	var wxCall atomic.Int32
+	wxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch wxCall.Add(1) {
+		case 1:
+			_ = json.NewEncoder(w).Encode(WeixinUpdatesResult{
+				Cursor: "c1",
+				Messages: []WeixinUpdateMessage{
+					{MessageID: "m1", Text: "进度"},
+					{MessageID: "m2", Text: "帮助"},
+				},
+			})
+		case 2:
+			// 网络重试导致 m2 重复返回，同时携带 m3、m4
+			_ = json.NewEncoder(w).Encode(WeixinUpdatesResult{
+				Cursor: "c2",
+				Messages: []WeixinUpdateMessage{
+					{MessageID: "m2", Text: "帮助"},
+					{MessageID: "m3", Text: "搜片 沙丘"},
+					{MessageID: "m4", Text: "搜片 三体"},
+				},
+			})
+		}
+	}))
+	defer wxSrv.Close()
+
+	wx := &WeixinILinkAdapter{BaseURL: wxSrv.URL, BotToken: "tok", HTTPClient: wxSrv.Client(), DedupCapacity: 3}
+	u1, err := wx.GetUpdates(context.Background(), "")
+	if err != nil || len(u1.Messages) != 2 {
+		t.Fatalf("微信首轮拉取失败: len=%d err=%v", len(u1.Messages), err)
+	}
+	u2, err := wx.GetUpdates(context.Background(), "c1")
+	if err != nil || len(u2.Messages) != 2 || u2.Messages[0].MessageID != "m3" || u2.Messages[1].MessageID != "m4" {
+		t.Fatalf("微信幂等去重未过滤重复消息 m2: msgs=%+v err=%v", u2.Messages, err)
+	}
+	if wx.DedupCount() != 3 {
+		t.Fatalf("微信去重集未遵守容量上限 3，实际 %d", wx.DedupCount())
+	}
+
+	// 2. Telegram 按 UpdateID 幂等去重 + 容量上限淘汰
+	var tgCall atomic.Int32
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch tgCall.Add(1) {
+		case 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": []map[string]any{
+					{"update_id": 101},
+					{"update_id": 102},
+				},
+			})
+		case 2:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": []map[string]any{
+					{"update_id": 102},
+					{"update_id": 103},
+					{"update_id": 104},
+				},
+			})
+		}
+	}))
+	defer tgSrv.Close()
+
+	tg := &TelegramAdapter{BaseURL: tgSrv.URL, BotToken: "123:tok", HTTPClient: tgSrv.Client(), DedupCapacity: 3}
+	t1, err := tg.GetUpdates(context.Background(), 0, 1)
+	if err != nil || len(t1) != 2 {
+		t.Fatalf("Telegram 首轮拉取失败: len=%d err=%v", len(t1), err)
+	}
+	t2, err := tg.GetUpdates(context.Background(), 103, 1)
+	if err != nil || len(t2) != 2 || t2[0].UpdateID != 103 || t2[1].UpdateID != 104 {
+		t.Fatalf("Telegram 幂等去重未过滤重复 update_id=102: updates=%+v err=%v", t2, err)
+	}
+	if tg.DedupCount() != 3 {
+		t.Fatalf("Telegram 去重集未遵守容量上限 3，实际 %d", tg.DedupCount())
+	}
+}
+
+func TestRouterDroppedCapAndSessionTTLEviction(t *testing.T) {
+	h := &fakeHandler{}
+	r := NewRouter(h, false)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	r.SetNowFunc(func() time.Time { return now })
+	r.SetLimits(5, 3, 10*time.Minute)
+
+	// 1. 触发 12 次拦截，dropped 列表应严格裁剪在上限 5 且保留最新记录
+	for i := 0; i < 12; i++ {
+		_, _ = r.HandleMessage(context.Background(), IncomingMessage{
+			AccountID: "acct_missing",
+			Platform:  PlatformTelegram,
+			ChatType:  "private",
+			SenderID:  "sender_" + strconv.Itoa(i),
+			Text:      "hi",
+		})
+	}
+	drops := r.DroppedRecords("")
+	if len(drops) != 5 || drops[0].SenderID != "sender_7" || drops[4].SenderID != "sender_11" {
+		t.Fatalf("dropped 上限裁剪结果异常: len=%d drops=%+v", len(drops), drops)
+	}
+
+	// 2. 注册 5 个账号并产生会话，上限 3 应自动淘汰最旧会话
+	for i := 0; i < 5; i++ {
+		aid := "acct_" + strconv.Itoa(i)
+		sid := "u_" + strconv.Itoa(i)
+		r.RegisterAccount(AccountConfig{
+			AccountID: aid,
+			Enabled:   true,
+			Telegram:  TelegramBinding{Enabled: true, SenderID: sid},
+		})
+		now = now.Add(time.Minute)
+		if _, err := r.HandleMessage(context.Background(), IncomingMessage{
+			AccountID: aid,
+			Platform:  PlatformTelegram,
+			ChatType:  "private",
+			SenderID:  sid,
+			Text:      "进度",
+		}); err != nil {
+			t.Fatalf("处理账号 %s 消息失败: %v", aid, err)
+		}
+	}
+	if got := r.SessionCount(); got != 3 {
+		t.Fatalf("会话表未按上限 3 淘汰，实际 %d", got)
+	}
+
+	// 3. 超过 TTL 后应全部淘汰
+	now = now.Add(15 * time.Minute)
+	removed := r.PruneSessions(now)
+	if removed != 3 || r.SessionCount() != 0 {
+		t.Fatalf("会话 TTL 淘汰异常: removed=%d remain=%d", removed, r.SessionCount())
 	}
 }

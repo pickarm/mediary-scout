@@ -453,23 +453,41 @@ func (c *ImageUpdateChecker) startRefreshLocked(ctx context.Context, cacheKey st
 	startedGen := c.generation
 	c.inFlight[cacheKey] = flight
 
-	go func() {
-		res := c.loadRemoteImageStatus(ctx, ref)
-		flight.res = res
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 与首个请求取消信号解耦并叠加独立超时预算，避免首个请求断开连累其他并发等待者。
+	bgCtx := context.WithoutCancel(ctx)
 
-		c.mu.Lock()
-		if c.generation == startedGen {
-			c.entries[cacheKey] = imageCacheEntry{
-				at:     c.now(),
-				ttl:    ttlForResult(res),
-				result: res,
+	go func() {
+		res := makeFailure(ref, ReasonUnreachable, 0, c.now())
+		completed := false
+		defer func() {
+			if r := recover(); r != nil {
+				res = makeFailure(ref, ReasonUnreachable, 0, c.now())
+				completed = false
 			}
-		}
-		if cur, ok := c.inFlight[cacheKey]; ok && cur == flight {
-			delete(c.inFlight, cacheKey)
-		}
-		c.mu.Unlock()
-		close(flight.done)
+			flight.res = res
+
+			c.mu.Lock()
+			if completed && c.generation == startedGen {
+				c.entries[cacheKey] = imageCacheEntry{
+					at:     c.now(),
+					ttl:    ttlForResult(res),
+					result: res,
+				}
+			}
+			if cur, ok := c.inFlight[cacheKey]; ok && cur == flight {
+				delete(c.inFlight, cacheKey)
+			}
+			c.mu.Unlock()
+			close(flight.done)
+		}()
+
+		totalCtx, cancelTotal := context.WithTimeout(bgCtx, c.totalBudget)
+		defer cancelTotal()
+		res = c.loadRemoteImageStatus(totalCtx, ref)
+		completed = true
 	}()
 
 	return flight

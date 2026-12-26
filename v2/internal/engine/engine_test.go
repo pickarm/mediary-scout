@@ -480,6 +480,7 @@ func TestFingerprintAndCache(t *testing.T) {
 func TestMemStoreCoreAndAsyncFlush(t *testing.T) {
 	var flushedWorks atomic.Int32
 	var flushedKVs atomic.Int32
+	var latestKVVer atomic.Int64
 	var failOnce atomic.Bool
 	failOnce.Store(true)
 	var changes atomic.Int32
@@ -495,6 +496,11 @@ func TestMemStoreCoreAndAsyncFlush(t *testing.T) {
 			}
 			flushedWorks.Add(int32(len(batch.Works)))
 			flushedKVs.Add(int32(len(batch.KVs)))
+			for _, kv := range batch.KVs {
+				if kv.Version > latestKVVer.Load() {
+					latestKVVer.Store(kv.Version)
+				}
+			}
 			return nil
 		},
 	})
@@ -584,11 +590,167 @@ func TestMemStoreCoreAndAsyncFlush(t *testing.T) {
 	if flushedWorks.Load() != 3 {
 		t.Fatalf("预期冲刷 3 条作品（失败重试不得丢失），实际 %d", flushedWorks.Load())
 	}
-	if flushedKVs.Load() != 2 {
-		t.Fatalf("预期冲刷 2 条 KV，实际 %d", flushedKVs.Load())
+	if flushedKVs.Load() != 1 || latestKVVer.Load() != 2 {
+		t.Fatalf("同一主键 KV 失败回滚合并后应去重保留最新版本 2（共 1 条），实际 count=%d ver=%d", flushedKVs.Load(), latestKVVer.Load())
 	}
 	if changes.Load() == 0 {
 		t.Fatalf("预期触发同步 OnChange 回调")
+	}
+}
+
+func TestMemStoreDirtyBatchDedupAndCap(t *testing.T) {
+	older := DirtyBatch{
+		Accounts:       []*Account{{ID: "a1", Username: "old"}, {ID: "a2", Username: "keep"}},
+		Works:          []*Work{{ID: "w1", Title: "old"}, {ID: "w2", Title: "to_delete"}},
+		DeletedWorkIDs: []string{"w3"},
+		KVs: []*KVEntry{
+			{Namespace: "ns", AccountID: "", Key: "k1", Val: json.RawMessage(`1`), Version: 1},
+			{Namespace: "ns", AccountID: "", Key: "k2", Val: json.RawMessage(`2`), Version: 1},
+		},
+	}
+	newer := DirtyBatch{
+		Accounts:       []*Account{{ID: "a1", Username: "new"}},
+		Works:          []*Work{{ID: "w1", Title: "new"}, {ID: "w3", Title: "recreated"}},
+		DeletedWorkIDs: []string{"w2"},
+		KVs: []*KVEntry{
+			{Namespace: "ns", AccountID: "", Key: "k1", Val: json.RawMessage(`9`), Version: 2},
+		},
+		DeletedKVKeys: []KVKey{{Namespace: "ns", AccountID: "", Key: "k2"}},
+	}
+
+	merged := mergeDirtyBatchesWithCap(older, newer, 100)
+	if len(merged.Accounts) != 2 || merged.Accounts[1].ID != "a1" || merged.Accounts[1].Username != "new" {
+		t.Fatalf("账号去重合并未保留最新值: %+v", merged.Accounts)
+	}
+	if len(merged.Works) != 2 || merged.Works[0].ID != "w1" || merged.Works[0].Title != "new" || merged.Works[1].ID != "w3" {
+		t.Fatalf("作品去重及删除消解结果异常: %+v", merged.Works)
+	}
+	if !slices.Equal(merged.DeletedWorkIDs, []string{"w2"}) {
+		t.Fatalf("被重建的 w3 不应保留在 DeletedWorkIDs，实际: %v", merged.DeletedWorkIDs)
+	}
+	if len(merged.KVs) != 1 || merged.KVs[0].Key != "k1" || merged.KVs[0].Version != 2 {
+		t.Fatalf("KV 去重及删除消解结果异常: %+v", merged.KVs)
+	}
+	if len(merged.DeletedKVKeys) != 1 || merged.DeletedKVKeys[0].Key != "k2" {
+		t.Fatalf("DeletedKVKeys 应保留 k2，实际: %+v", merged.DeletedKVKeys)
+	}
+
+	// 验证超过安全上限时自动保留最新记录，防止 OOM
+	var many []*Work
+	for i := 0; i < 20; i++ {
+		many = append(many, &Work{ID: fmt.Sprintf("w-%02d", i), Title: fmt.Sprintf("T%d", i)})
+	}
+	capped := mergeDirtyBatchesWithCap(DirtyBatch{Works: many[:10]}, DirtyBatch{Works: many[10:]}, 5)
+	if len(capped.Works) != 5 || capped.Works[0].ID != "w-15" || capped.Works[4].ID != "w-19" {
+		t.Fatalf("安全上限裁剪不符合预期: %+v", capped.Works)
+	}
+}
+
+func TestMemStoreMarkAllEventsReadAndPutKVNoDrop(t *testing.T) {
+	var mu sync.Mutex
+	var flushedEvents []*Event
+	ms := NewMemStore(MemStoreOptions{
+		FlushInterval: time.Hour,
+		FlushFunc: func(ctx context.Context, batch DirtyBatch) error {
+			mu.Lock()
+			flushedEvents = append(flushedEvents, batch.Events...)
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer func() { _ = ms.Close(context.Background()) }()
+
+	ms.AppendEvent(&Event{ID: "e1", AccountID: "acct1", Category: "notify", Title: "消息1", Read: false})
+	ms.AppendEvent(&Event{ID: "e2", AccountID: "acct1", Category: "checkin", Title: "签到", Read: false})
+	if err := ms.FlushNow(context.Background()); err != nil {
+		t.Fatalf("首次 FlushNow 失败: %v", err)
+	}
+	mu.Lock()
+	flushedEvents = nil
+	mu.Unlock()
+
+	if n := ms.MarkAllEventsRead("acct1", "notify"); n != 1 {
+		t.Fatalf("预期标记 1 条已读，实际 %d", n)
+	}
+	if err := ms.FlushNow(context.Background()); err != nil {
+		t.Fatalf("标记已读后 FlushNow 失败: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(flushedEvents) != 1 || flushedEvents[0].ID != "e1" || !flushedEvents[0].Read {
+		t.Fatalf("MarkAllEventsRead 未将已读事件同步进入脏队列: %+v", flushedEvents)
+	}
+
+	// 高并发 PutKV 写入同一键，验证最终版本号严格等于总写次数（零丢写）
+	const writers = 16
+	const perWriter = 25
+	var wg sync.WaitGroup
+	for g := 0; g < writers; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				ms.PutKV(&KVEntry{
+					Namespace: "hot",
+					AccountID: "acct1",
+					Key:       "counter",
+					Val:       json.RawMessage(fmt.Sprintf(`{"g":%d,"i":%d}`, id, i)),
+				})
+			}
+		}(g)
+	}
+	wg.Wait()
+	kv, ok := ms.KVGet("hot", "acct1", "counter")
+	if !ok || kv.Version != int64(writers*perWriter) {
+		t.Fatalf("高并发 PutKV 存在丢写：ok=%v ver=%d want=%d", ok, kv.Version, writers*perWriter)
+	}
+}
+
+func TestMemStoreDeleteKVPrefixAndSessionsByAccount(t *testing.T) {
+	var deletedKeys []KVKey
+	ms := NewMemStore(MemStoreOptions{
+		FlushInterval: time.Hour,
+		FlushFunc: func(ctx context.Context, batch DirtyBatch) error {
+			deletedKeys = append(deletedKeys, batch.DeletedKVKeys...)
+			return nil
+		},
+	})
+	defer func() { _ = ms.Close(context.Background()) }()
+
+	// 写入前缀 KV 与多账号会话
+	ms.PutKV(&KVEntry{Namespace: "cache", AccountID: "acct1", Key: "tmp_a", Val: json.RawMessage(`1`)})
+	ms.PutKV(&KVEntry{Namespace: "cache", AccountID: "acct1", Key: "tmp_b", Val: json.RawMessage(`2`)})
+	ms.PutKV(&KVEntry{Namespace: "cache", AccountID: "acct1", Key: "keep_c", Val: json.RawMessage(`3`)})
+
+	ms.PutKV(&KVEntry{Namespace: "session", AccountID: "", Key: "sess_1", Val: json.RawMessage(`{"accountId":"acct1","sessionId":"sess_1"}`)})
+	ms.PutKV(&KVEntry{Namespace: "session", AccountID: "", Key: "sess_2", Val: json.RawMessage(`{"accountId":"acct1","sessionId":"sess_2"}`)})
+	ms.PutKV(&KVEntry{Namespace: "session", AccountID: "", Key: "sess_other", Val: json.RawMessage(`{"accountId":"acct2","sessionId":"sess_other"}`)})
+
+	if !ms.DeleteKV("cache", "acct1", "tmp_a") {
+		t.Fatal("DeleteKV 删除 tmp_a 失败")
+	}
+	if n := ms.DeleteKVByPrefix("cache", "acct1", "tmp_"); n != 1 {
+		t.Fatalf("DeleteKVByPrefix 预期删除剩余 1 条 tmp_b，实际 %d", n)
+	}
+	if _, ok := ms.KVGet("cache", "acct1", "keep_c"); !ok {
+		t.Fatal("非匹配前缀 keep_c 不应被误删")
+	}
+
+	if n := ms.DeleteSessionsByAccount("acct1"); n != 2 {
+		t.Fatalf("DeleteSessionsByAccount 预期清除 acct1 的 2 条会话，实际 %d", n)
+	}
+	if _, ok := ms.KVGet("session", "", "sess_1"); ok {
+		t.Fatal("sess_1 应已被删除")
+	}
+	if _, ok := ms.KVGet("session", "", "sess_other"); !ok {
+		t.Fatal("其他账号会话 sess_other 不应受影响")
+	}
+
+	if err := ms.FlushNow(context.Background()); err != nil {
+		t.Fatalf("FlushNow 失败: %v", err)
+	}
+	if len(deletedKeys) != 4 {
+		t.Fatalf("脏删除队列应包含 4 条待同步删 PG 的 KVKey，实际 %d: %+v", len(deletedKeys), deletedKeys)
 	}
 }
 
@@ -716,5 +878,45 @@ func BenchmarkFingerprintShortCircuit(b *testing.B) {
 		if !cache.Seen("dir_1001", cur) {
 			b.Fatalf("预期命中短路缓存")
 		}
+	}
+}
+
+func TestMemStoreHydrateProducesNoDirtyAndKeepsConcurrentWrites(t *testing.T) {
+	var flushed []DirtyBatch
+	ms := NewMemStore(MemStoreOptions{
+		FlushInterval: 10 * time.Second,
+		FlushFunc: func(_ context.Context, b DirtyBatch) error {
+			flushed = append(flushed, b)
+			return nil
+		},
+	})
+	defer func() { _ = ms.Close(context.Background()) }()
+
+	now := time.Now()
+	ms.HydrateAccount(&Account{ID: "a_hyd", Username: "u_hyd", CreatedAt: now, UpdatedAt: now})
+	ms.HydrateDrive(&Drive{ID: "d_hyd", AccountID: "a_hyd", Provider: "pan115", ProviderUID: "1", CreatedAt: now, UpdatedAt: now})
+	ms.HydrateWork(&Work{ID: "w_hyd", AccountID: "a_hyd", DriveID: "d_hyd", MediaType: "tv", TMDBID: 100, Title: "三体", CreatedAt: now, UpdatedAt: now})
+	ms.HydrateFile(&FileNode{ID: "f_hyd", AccountID: "a_hyd", DriveID: "d_hyd", FileID: "fid1", Path: "/a.mkv", Name: "a.mkv", UpdatedAt: now})
+	ms.HydrateJob(&Job{ID: "j_hyd", AccountID: "a_hyd", Kind: "scan", Status: "queued", StartedAt: now, UpdatedAt: now})
+	ms.HydrateEvent(&Event{ID: "e_hyd", AccountID: "a_hyd", Category: "notification", Kind: "info", CreatedAt: now})
+	ms.HydrateMessage(&Message{ID: "m_hyd", AccountID: "a_hyd", Channel: "assistant", ConversationID: "c1", Role: "user", Content: "hi", CreatedAt: now, UpdatedAt: now})
+	ms.HydrateKV(&KVEntry{Namespace: "app_setting", AccountID: "", Key: "k_hyd", Val: json.RawMessage(`"v"`), Version: 3, UpdatedAt: now})
+
+	if err := ms.FlushNow(context.Background()); err != nil {
+		t.Fatalf("FlushNow 失败: %v", err)
+	}
+	if len(flushed) != 0 {
+		t.Fatalf("Hydrate* 不应产生任何脏批次，实际刷盘 %d 次", len(flushed))
+	}
+	if kv, ok := ms.KVGet("app_setting", "", "k_hyd"); !ok || kv.Version != 3 {
+		t.Fatalf("HydrateKV 未保留版本或未加载: ok=%v kv=%+v", ok, kv)
+	}
+	ms.UpsertAccount(&Account{ID: "a_live", Username: "u_live", CreatedAt: now, UpdatedAt: now})
+	ms.HydrateAccount(&Account{ID: "a_hyd2", Username: "u_hyd2", CreatedAt: now, UpdatedAt: now})
+	if err := ms.FlushNow(context.Background()); err != nil {
+		t.Fatalf("FlushNow 失败: %v", err)
+	}
+	if len(flushed) != 1 || len(flushed[0].Accounts) != 1 || flushed[0].Accounts[0].ID != "a_live" {
+		t.Fatalf("Hydrate 不得吞掉并发业务脏写入，实际: %+v", flushed)
 	}
 }

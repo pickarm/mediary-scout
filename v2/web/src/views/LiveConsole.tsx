@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { apiFetch, formatBytes, formatTime, formatUptime, useSSE } from "../api";
-import type { ActivityJob, LogEntry, NotificationItem, NotificationMeta, SSEEvent, SystemInfo } from "../types";
+import type {
+  ActivityJob,
+  CheckinCalendarDay,
+  CheckinCalendarView,
+  CheckinLogRecord,
+  LogEntry,
+  NotificationItem,
+  NotificationMeta,
+  SSEEvent,
+  SystemInfo,
+} from "../types";
 import { Icon } from "../components/Icons";
 
 interface LiveConsoleProps {
@@ -14,6 +24,38 @@ export function LiveConsole({ mode, onNotificationsChanged }: LiveConsoleProps) 
   if (mode === "library-manage") return <LibraryManagePane />;
   if (mode === "library-tools") return <LibraryToolsPane />;
   return <SystemPane />;
+}
+
+function summarizeActionResponse(label: string, data: unknown): string {
+  if (!data || typeof data !== "object") return `已完成「${label}」`;
+  const obj = data as Record<string, unknown>;
+  const parts: string[] = [];
+  if (typeof obj.message === "string" && obj.message.trim()) {
+    parts.push(obj.message.trim());
+  }
+  const jobId = obj.jobId ?? obj.taskId ?? obj.runId;
+  if (typeof jobId === "string" && jobId.trim()) {
+    parts.push(`任务编号 ${jobId.trim()}`);
+  }
+  const countHints: Array<[string, string]> = [
+    ["scanned", "扫描"],
+    ["matched", "匹配"],
+    ["identified", "识别"],
+    ["plansCount", "整理计划"],
+    ["driftCount", "漂移项"],
+    ["updated", "更新"],
+    ["count", "处理条数"],
+  ];
+  for (const [key, title] of countHints) {
+    if (typeof obj[key] === "number") {
+      parts.push(`${title} ${obj[key]}`);
+    }
+  }
+  if (Array.isArray(obj.plans)) parts.push(`整理计划 ${obj.plans.length} 项`);
+  if (Array.isArray(obj.items)) parts.push(`返回 ${obj.items.length} 项`);
+  if (Array.isArray(obj.drifts)) parts.push(`发现漂移 ${obj.drifts.length} 项`);
+
+  return parts.length > 0 ? parts.join(" · ") : `已执行「${label}」`;
 }
 
 // ============================================================
@@ -104,16 +146,21 @@ function ActivityPane() {
 function NotificationsPane({ onChanged }: { onChanged?: () => void }) {
   const [meta, setMeta] = useState<NotificationMeta | null>(null);
   const [items, setItems] = useState<NotificationItem[]>([]);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   const load = useCallback(async () => {
     const [mRes, lRes] = await Promise.all([
       apiFetch<NotificationMeta>("/api/notifications/meta"),
-      apiFetch<{ items?: NotificationItem[] }>("/api/notifications"),
+      apiFetch<NotificationItem[] | { items?: NotificationItem[] }>("/api/notifications"),
     ]);
+    setLoading(false);
     if (mRes.ok && mRes.data) setMeta(mRes.data);
-    if (lRes.ok && lRes.data?.items) setItems(lRes.data.items);
+    if (lRes.ok && lRes.data) {
+      const list = Array.isArray(lRes.data) ? lRes.data : lRes.data.items || [];
+      setItems(list);
+    }
   }, []);
 
   useEffect(() => {
@@ -133,10 +180,10 @@ function NotificationsPane({ onChanged }: { onChanged?: () => void }) {
     const res = await apiFetch<{ updated?: number }>("/api/notifications/read-all", { method: "POST" });
     setBusy(false);
     if (!res.ok) {
-      setMsg(res.error || "一键已读失败");
+      setMsg({ kind: "err", text: res.error || "一键已读失败" });
       return;
     }
-    setMsg(`已将 ${res.data?.updated ?? 0} 条通知标记为已读`);
+    setMsg({ kind: "ok", text: `已将 ${res.data?.updated ?? 0} 条通知标记为已读` });
     await load();
     onChanged?.();
   };
@@ -147,34 +194,52 @@ function NotificationsPane({ onChanged }: { onChanged?: () => void }) {
         <div class="row">
           <h1 class="h1">通知中心</h1>
           <span class="tag tag-accent">未读 {meta?.unreadCount ?? 0}</span>
-          <span class="tag">累计 {meta?.total ?? 0}</span>
+          <span class="tag">累计 {meta?.total ?? items.length}</span>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={() => void markAllRead()}>
-          一键全部已读
-        </button>
+        <div class="row">
+          <button type="button" class="btn btn-sm" onClick={() => void load()}>
+            <Icon name="refresh" size={14} /> 刷新
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" disabled={busy} onClick={() => void markAllRead()}>
+            一键全部已读
+          </button>
+        </div>
       </div>
 
-      {msg && <div class="alert alert-ok">{msg}</div>}
+      {msg && <div class={`alert ${msg.kind === "ok" ? "alert-ok" : "alert-err"}`}>{msg.text}</div>}
 
-      {items.length === 0 ? (
+      {loading ? (
+        <div class="empty"><div class="empty-title">正在读取通知列表...</div></div>
+      ) : items.length === 0 ? (
         <div class="empty">
-          <div class="empty-title">暂无通知明细列表</div>
+          <div class="empty-title">暂无通知记录</div>
           <div class="empty-desc">
-            当前未读统计为 {meta?.unreadCount ?? 0} 条；完整历史通知分页流将在后续阶段接入。右上角按钮可立即清零未读角标。
+            追更入库、网盘登录失效预警、整理完成或签到提醒等系统消息都会实时出现在这里。
           </div>
         </div>
       ) : (
         <div class="col">
           {items.map((n) => (
             <div class="card row" key={n.id} style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
-              <div>
+              <div style={{ minWidth: 0, flex: 1 }}>
                 <div class="row">
-                  <span class="h3">{n.title || n.kind || "系统通知"}</span>
+                  <span class="h3">{n.title || n.kind || n.category || "系统通知"}</span>
+                  {n.level && (
+                    <span
+                      class={`tag ${
+                        n.level === "error" ? "tag-err" : n.level === "warn" ? "tag-warn" : "tag-cyan"
+                      }`}
+                    >
+                      {n.level}
+                    </span>
+                  )}
                   {!n.read && <span class="tag tag-accent">未读</span>}
                 </div>
-                <div class="muted mt-1" style={{ fontSize: "13px" }}>{n.message || "—"}</div>
+                <div class="muted mt-1" style={{ fontSize: "13px", wordBreak: "break-word" }}>
+                  {n.message || n.content || "—"}
+                </div>
               </div>
-              <span class="dim mono" style={{ fontSize: "11.5px" }}>{formatTime(n.createdAt)}</span>
+              <span class="dim mono" style={{ fontSize: "11.5px", flexShrink: 0 }}>{formatTime(n.createdAt)}</span>
             </div>
           ))}
         </div>
@@ -188,18 +253,35 @@ function NotificationsPane({ onChanged }: { onChanged?: () => void }) {
 // ============================================================
 function LibraryManagePane() {
   const [active, setActive] = useState<"scan" | "identify" | "template" | "organize" | "drift">("scan");
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const [template, setTemplate] = useState("{title} ({year})/Season {season:02}/{title}.S{season:02}E{episode:02}.{quality}{ext}");
+  const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [lastResult, setLastResult] = useState<Record<string, unknown> | null>(null);
+  const [template, setTemplate] = useState("{title} ({year})/Season {season:02}/{title}.S{season:02}E{episode:02}{ext}");
 
-  const trigger = async (actionPath: string, label: string) => {
+  const trigger = async (actionPath: string, label: string, payload?: unknown) => {
+    setBusyPath(actionPath);
     setFeedback(null);
-    const res = await apiFetch(actionPath, { method: "POST" });
-    setFeedback(
-      res.ok
-        ? `已下发「${label}」任务`
-        : res.notReady ? `「${label}」执行接口将在后续阶段接入` : res.error || `触发「${label}」失败`,
-    );
+    const res = await apiFetch<Record<string, unknown>>(actionPath, {
+      method: "POST",
+      json: payload,
+    });
+    setBusyPath(null);
+    if (res.ok) {
+      setLastResult(res.data && typeof res.data === "object" ? res.data : null);
+      setFeedback({ kind: "ok", text: summarizeActionResponse(label, res.data) });
+    } else {
+      setFeedback({ kind: "err", text: res.error || `触发「${label}」失败` });
+    }
   };
+
+  const driftItems =
+    active === "drift" && lastResult && Array.isArray(lastResult.items ?? lastResult.drifts)
+      ? ((lastResult.items ?? lastResult.drifts) as Array<Record<string, unknown>>)
+      : [];
+  const organizePlans =
+    active === "organize" && lastResult && Array.isArray(lastResult.plans ?? lastResult.items)
+      ? ((lastResult.plans ?? lastResult.items) as Array<Record<string, unknown>>)
+      : [];
 
   return (
     <div class="col" style={{ gap: "16px" }}>
@@ -216,21 +298,36 @@ function LibraryManagePane() {
             ["organize", "安全整理"],
             ["drift", "漂移索引"],
           ] as const).map(([k, label]) => (
-            <button key={k} type="button" class={`tab ${active === k ? "active" : ""}`} onClick={() => setActive(k)}>
+            <button
+              key={k}
+              type="button"
+              class={`tab ${active === k ? "active" : ""}`}
+              onClick={() => {
+                setActive(k);
+                setLastResult(null);
+              }}
+            >
               {label}
             </button>
           ))}
         </div>
       </div>
 
-      {feedback && <div class="alert alert-warn">{feedback}</div>}
+      {feedback && (
+        <div class={`alert ${feedback.kind === "ok" ? "alert-ok" : "alert-err"}`}>{feedback.text}</div>
+      )}
 
       {active === "scan" && (
         <section class="card col">
           <div class="row" style={{ justifyContent: "space-between" }}>
             <h2 class="h2">增量目录指纹扫描</h2>
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => void trigger("/api/library/scan", "目录扫描")}>
-              启动扫描
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={busyPath === "/api/library/scan"}
+              onClick={() => void trigger("/api/library/scan", "目录扫描")}
+            >
+              {busyPath === "/api/library/scan" ? "扫描中..." : "启动扫描"}
             </button>
           </div>
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
@@ -242,8 +339,13 @@ function LibraryManagePane() {
         <section class="card col">
           <div class="row" style={{ justifyContent: "space-between" }}>
             <h2 class="h2">TMDB / AI 智能识别</h2>
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => void trigger("/api/library/identify", "智能识别")}>
-              批量识别待匹配项
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={busyPath === "/api/library/identify"}
+              onClick={() => void trigger("/api/library/identify", "智能识别")}
+            >
+              {busyPath === "/api/library/identify" ? "识别中..." : "批量识别待匹配项"}
             </button>
           </div>
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
@@ -256,8 +358,13 @@ function LibraryManagePane() {
           <h2 class="h2">命名与归档模板</h2>
           <input class="input mono" value={template} onInput={(e) => setTemplate((e.target as HTMLInputElement).value)} />
           <div class="row" style={{ justifyContent: "flex-end" }}>
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => void trigger("/api/library/template", "保存命名模板")}>
-              保存模板
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={busyPath === "/api/library/template" || !template.trim()}
+              onClick={() => void trigger("/api/library/template", "保存命名模板", { template: template.trim() })}
+            >
+              {busyPath === "/api/library/template" ? "保存中..." : "保存模板"}
             </button>
           </div>
         </section>
@@ -266,27 +373,71 @@ function LibraryManagePane() {
         <section class="card col">
           <div class="row" style={{ justifyContent: "space-between" }}>
             <h2 class="h2">非破坏性安全整理</h2>
-            <button type="button" class="btn btn-primary btn-sm" onClick={() => void trigger("/api/library/organize/preview", "生成整理预览")}>
-              生成预览计划
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={busyPath === "/api/library/organize/preview"}
+              onClick={() => void trigger("/api/library/organize/preview", "生成整理预览")}
+            >
+              {busyPath === "/api/library/organize/preview" ? "生成中..." : "生成预览计划"}
             </button>
           </div>
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>
             全程不删除视频、不覆盖多版本；保留字幕语言与 forced 标记，写超时前先执行回读核实。
           </p>
+          {organizePlans.length > 0 && (
+            <div class="col" style={{ gap: "6px" }}>
+              {organizePlans.slice(0, 20).map((p, idx) => (
+                <div key={idx} class="switch-row">
+                  <div class="mono" style={{ fontSize: "12px", wordBreak: "break-all" }}>
+                    {String(p.sourcePath ?? p.originalPath ?? p.source ?? p.from ?? p.originalName ?? "未知源路径")} → {String(p.targetPath ?? p.targetRelPath ?? p.target ?? p.to ?? p.targetName ?? "未知目标路径")}
+                  </div>
+                  <span class="tag tag-cyan">{String(p.action ?? p.status ?? "待整理")}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
       {active === "drift" && (
         <section class="card col">
           <div class="row" style={{ justifyContent: "space-between" }}>
             <h2 class="h2">漂移索引核对</h2>
-            <button type="button" class="btn btn-sm" onClick={() => void trigger("/api/library/drift/check", "核对漂移索引")}>
-              检查本地与网盘差异
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyPath === "/api/library/drift/check"}
+              onClick={() => void trigger("/api/library/drift/check", "核对漂移索引")}
+            >
+              {busyPath === "/api/library/drift/check" ? "核对中..." : "检查本地与网盘差异"}
             </button>
           </div>
-          <div class="empty">
-            <div class="empty-title">暂无待处理漂移项</div>
-            <div class="empty-desc">检测到云端手动移动、删档或改名产生的路径漂移时，将在此列出修复建议。</div>
-          </div>
+          {lastResult && lastResult.summary && typeof lastResult.summary === "object" && (
+            <div class="row" style={{ gap: "8px", flexWrap: "wrap" }}>
+              <span class="tag">已检查 {String((lastResult.summary as Record<string, unknown>).checked ?? (lastResult.summary as Record<string, unknown>).total ?? 0)} 项</span>
+              <span class="tag tag-ok">正常 {String((lastResult.summary as Record<string, unknown>).healthy ?? (lastResult.summary as Record<string, unknown>).matched ?? 0)} 项</span>
+              <span class={`tag ${driftItems.length > 0 ? "tag-warn" : "tag-ok"}`}>
+                漂移 {String((lastResult.summary as Record<string, unknown>).drifted ?? driftItems.length)} 项
+              </span>
+            </div>
+          )}
+          {driftItems.length === 0 ? (
+            <div class="empty">
+              <div class="empty-title">{lastResult ? "已完成核对，未发现路径漂移" : "暂无待处理漂移项"}</div>
+              <div class="empty-desc">检测到云端手动移动、删档或改名产生的路径漂移时，将在此列出修复建议。</div>
+            </div>
+          ) : (
+            <div class="col" style={{ gap: "6px" }}>
+              {driftItems.slice(0, 20).map((d, idx) => (
+                <div key={idx} class="switch-row">
+                  <div class="mono" style={{ fontSize: "12px", wordBreak: "break-all" }}>
+                    {String(d.path ?? d.title ?? d.fileId ?? `漂移项 #${idx + 1}`)}
+                  </div>
+                  <span class="tag tag-warn">{String(d.reason ?? d.status ?? "路径漂移")}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
     </div>
@@ -296,24 +447,162 @@ function LibraryManagePane() {
 // ============================================================
 // /library/tools STRM / 刮削 / 14 天签到 / Emby 审计 / 115 生活事件
 // ============================================================
+
+const CHANNEL_SHORT_LABELS: Record<string, string> = {
+  pan115: "115",
+  quark: "夸克",
+  hdhive: "影巢",
+  juying: "聚影",
+  hdhaven: "HDH",
+  dian115: "点115",
+  woniu: "蜗牛",
+};
+
+function checkinStatusLabel(status?: string): string {
+  switch (status) {
+    case "success":
+    case "already_checked_in":
+    case "checked_in":
+      return "已签到";
+    case "manual_confirmed":
+      return "手动已签";
+    case "failed":
+      return "失败";
+    case "skipped":
+      return "已跳过";
+    case "running":
+      return "进行中";
+    default:
+      return "待签到";
+  }
+}
+
+function checkinDayClass(status: string, isToday: boolean): string {
+  const parts = ["checkin-day"];
+  if (status === "checked_in" || status === "success" || status === "already_checked_in" || status === "manual_confirmed") {
+    parts.push("done");
+  } else if (status === "failed") {
+    parts.push("failed");
+  } else if (status === "skipped") {
+    parts.push("skipped");
+  }
+  if (isToday) parts.push("today");
+  return parts.join(" ");
+}
+
+function summarizeDayCell(day: CheckinCalendarDay): {
+  status: string;
+  badges: Array<{ ch: string; label: string; status: string }>;
+  tooltip: string;
+} {
+  const entries = day.entries || {};
+  const records = Object.entries(entries).filter(([, rec]) => Boolean(rec)) as Array<[string, CheckinLogRecord]>;
+
+  if (records.length === 0) {
+    const st = day.status || "pending";
+    const badges = (day.channels || []).map((ch) => ({
+      ch,
+      label: CHANNEL_SHORT_LABELS[ch] || ch,
+      status: st,
+    }));
+    return {
+      status: st,
+      badges,
+      tooltip: `${day.date} · ${day.label || checkinStatusLabel(st)}`,
+    };
+  }
+
+  let hasManual = false;
+  let hasChecked = false;
+  let hasFailed = false;
+  let hasSkipped = false;
+  const badges: Array<{ ch: string; label: string; status: string }> = [];
+  const tipLines: string[] = [day.date];
+
+  for (const [ch, rec] of records) {
+    const st = rec.status || "pending";
+    if (st === "manual_confirmed") hasManual = true;
+    else if (st === "checked_in" || st === "success" || st === "already_checked_in") hasChecked = true;
+    else if (st === "failed") hasFailed = true;
+    else if (st === "skipped") hasSkipped = true;
+
+    const shortName = CHANNEL_SHORT_LABELS[ch] || ch;
+    badges.push({ ch, label: shortName, status: st });
+    const extra = rec.rewardSummary || rec.errorMessage || "";
+    tipLines.push(`${shortName}：${checkinStatusLabel(st)}${extra ? `（${extra}）` : ""}`);
+  }
+
+  const overall = hasChecked
+    ? "checked_in"
+    : hasManual
+      ? "manual_confirmed"
+      : hasFailed
+        ? "failed"
+        : hasSkipped
+          ? "skipped"
+          : "pending";
+
+  return { status: overall, badges, tooltip: tipLines.join("\n") };
+}
+
+function formatShortDate(dateStr: string): string {
+  const m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return dateStr;
+  return `${Number(m[2])}/${Number(m[3])}`;
+}
+
 function LibraryToolsPane() {
-  const [feedback, setFeedback] = useState<string | null>(null);
-  const days = useMemo(() => {
-    const out: string[] = [];
+  const [busyPath, setBusyPath] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [calendar, setCalendar] = useState<CheckinCalendarView | null>(null);
+  const [calLoading, setCalLoading] = useState(true);
+
+  const fallbackDates = useMemo<CheckinCalendarDay[]>(() => {
+    const out: CheckinCalendarDay[] = [];
     for (let i = 13; i >= 0; i--) {
       const d = new Date(Date.now() - i * 86400_000);
-      out.push(`${d.getMonth() + 1}/${d.getDate()}`);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      out.push({ date: `${y}-${m}-${day}`, entries: {} });
     }
     return out;
   }, []);
 
-  const runTool = async (path: string, label: string) => {
+  const loadCalendar = useCallback(async () => {
+    setCalLoading(true);
+    const res = await apiFetch<CheckinCalendarView>("/api/checkin/calendar");
+    setCalLoading(false);
+    if (res.ok && res.data) {
+      setCalendar(res.data);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCalendar();
+  }, [loadCalendar]);
+
+  const runTool = async (path: string, label: string, payload?: unknown, refreshCalendarAfter = false) => {
+    setBusyPath(path);
     setFeedback(null);
-    const res = await apiFetch(path, { method: "POST" });
-    setFeedback(
-      res.ok ? `已执行「${label}」` : res.notReady ? `「${label}」接口将在后续阶段接入` : res.error || `执行失败`,
-    );
+    const res = await apiFetch<Record<string, unknown>>(path, {
+      method: "POST",
+      json: payload,
+    });
+    setBusyPath(null);
+    if (res.ok) {
+      setFeedback({ kind: "ok", text: summarizeActionResponse(label, res.data) });
+      if (refreshCalendarAfter) {
+        await loadCalendar();
+      }
+    } else {
+      setFeedback({ kind: "err", text: res.error || `执行「${label}」失败` });
+    }
   };
+
+  const displayDates =
+    calendar?.dates && calendar.dates.length > 0 ? calendar.dates : fallbackDates;
+  const todayDate = calendar?.todayDate || fallbackDates[fallbackDates.length - 1]?.date;
 
   return (
     <div class="col" style={{ gap: "18px" }}>
@@ -324,53 +613,141 @@ function LibraryToolsPane() {
         </div>
       </div>
 
-      {feedback && <div class="alert alert-warn">{feedback}</div>}
+      {feedback && (
+        <div class={`alert ${feedback.kind === "ok" ? "alert-ok" : "alert-err"}`}>{feedback.text}</div>
+      )}
 
       <div class="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
         <section class="card col">
           <h2 class="h2">STRM 聚合生成</h2>
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>按统一规则为已入库多网盘视频生成轻量 STRM 索引与目录结构。</p>
-          <div><button type="button" class="btn btn-sm" onClick={() => void runTool("/api/tools/strm/sync", "STRM 聚合")}>立即同步</button></div>
+          <div>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyPath === "/api/tools/strm/sync"}
+              onClick={() => void runTool("/api/tools/strm/sync", "STRM 聚合")}
+            >
+              {busyPath === "/api/tools/strm/sync" ? "同步中..." : "立即同步"}
+            </button>
+          </div>
         </section>
 
         <section class="card col">
           <h2 class="h2">元信息刮削与海报补全</h2>
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>补齐缺失的 NFO、封面与分集简介，供 Emby / Jellyfin / Plex 秒扫。</p>
-          <div><button type="button" class="btn btn-sm" onClick={() => void runTool("/api/tools/scrape/run", "元信息刮削")}>开始补全</button></div>
+          <div>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyPath === "/api/tools/scrape/run"}
+              onClick={() => void runTool("/api/tools/scrape/run", "元信息刮削")}
+            >
+              {busyPath === "/api/tools/scrape/run" ? "刮削中..." : "开始补全"}
+            </button>
+          </div>
         </section>
 
         <section class="card col">
           <h2 class="h2">Emby / Jellyfin 缺集与洗版审计</h2>
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>核对媒体服务器实际可播放集数与网盘事实库差异。</p>
-          <div><button type="button" class="btn btn-sm" onClick={() => void runTool("/api/tools/media-audit/run", "媒体审计")}>发起审计</button></div>
+          <div>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyPath === "/api/tools/media-audit/run"}
+              onClick={() => void runTool("/api/tools/media-audit/run", "媒体审计")}
+            >
+              {busyPath === "/api/tools/media-audit/run" ? "审计中..." : "发起审计"}
+            </button>
+          </div>
         </section>
 
         <section class="card col">
           <h2 class="h2">115 生活事件流</h2>
           <p class="muted" style={{ margin: 0, fontSize: "13px" }}>基于游标增量同步云端新增/移动/删除事件，快速触发局部刷新。</p>
-          <div><button type="button" class="btn btn-sm" onClick={() => void runTool("/api/tools/pan115-life/sync", "115 生活事件同步")}>查看与同步</button></div>
+          <div>
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={busyPath === "/api/tools/pan115-life/sync"}
+              onClick={() => void runTool("/api/tools/pan115-life/sync", "115 生活事件同步")}
+            >
+              {busyPath === "/api/tools/pan115-life/sync" ? "同步中..." : "查看与同步"}
+            </button>
+          </div>
         </section>
       </div>
 
       <section class="card col">
-        <div class="row" style={{ justifyContent: "space-between" }}>
+        <div class="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
           <div>
-            <h2 class="h2">近 14 天签到日历</h2>
-            <div class="dim" style={{ fontSize: "12px", marginTop: "2px" }}>
-              说明：<strong style={{ color: "var(--amber)" }}>115 网盘仅支持手动确认签到</strong>，不执行自动静默签到。
+            <div class="row" style={{ gap: "8px" }}>
+              <h2 class="h2">近 14 天签到日历</h2>
+              {calendar?.summary && (
+                <span class="tag tag-cyan">
+                  今日已签 {calendar.summary.totalSuccessToday ?? 0} / 启用 {calendar.summary.enabledCount ?? 0}
+                </span>
+              )}
+            </div>
+            <div class="dim" style={{ fontSize: "12px", marginTop: "4px" }}>
+              说明：<strong style={{ color: "var(--amber)" }}>115 网盘严守零外呼红线，仅支持本地手动确认签到</strong>，不执行自动静默签到。
             </div>
           </div>
-          <button type="button" class="btn btn-primary btn-sm" onClick={() => void runTool("/api/tools/checkin/pan115-confirm", "115 手动签到确认")}>
-            手动确认 115 今日已签
-          </button>
+          <div class="row" style={{ gap: "8px" }}>
+            <button type="button" class="btn btn-sm" disabled={calLoading} onClick={() => void loadCalendar()}>
+              <Icon name="refresh" size={14} /> 刷新日历
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              disabled={busyPath === "/api/tools/checkin/pan115-confirm"}
+              onClick={() =>
+                void runTool(
+                  "/api/tools/checkin/pan115-confirm",
+                  "115 手动签到确认",
+                  { channel: "pan115", manual: true },
+                  true,
+                )
+              }
+            >
+              {busyPath === "/api/tools/checkin/pan115-confirm" ? "确认中..." : "手动确认 115 今日已签"}
+            </button>
+          </div>
         </div>
+
         <div class="checkin-grid">
-          {days.map((d, idx) => (
-            <div key={d} class={`checkin-day ${idx === 13 ? "" : ""}`}>
-              <div class="mono" style={{ fontWeight: 600 }}>{d}</div>
-              <div class="dim" style={{ fontSize: "11px", marginTop: "2px" }}>待同步</div>
-            </div>
-          ))}
+          {displayDates.slice(-14).map((day) => {
+            const summary = summarizeDayCell(day);
+            const isToday = day.date === todayDate;
+            return (
+              <div
+                key={day.date}
+                class={checkinDayClass(summary.status, isToday)}
+                title={summary.tooltip}
+              >
+                <div class="mono" style={{ fontWeight: 600 }}>
+                  {formatShortDate(day.date)}
+                  {isToday ? " · 今日" : ""}
+                </div>
+                <div style={{ fontSize: "11px", marginTop: "3px", opacity: summary.status === "pending" ? 0.65 : 1 }}>
+                  {calLoading && !calendar ? "同步中..." : checkinStatusLabel(summary.status)}
+                </div>
+                {summary.badges.length > 0 && (
+                  <div class="checkin-channels">
+                    {summary.badges.slice(0, 3).map((b) => (
+                      <span key={b.ch} class="checkin-ch-pill">
+                        {b.label}
+                      </span>
+                    ))}
+                    {summary.badges.length > 3 && (
+                      <span class="checkin-ch-pill">+{summary.badges.length - 3}</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
     </div>
@@ -407,9 +784,15 @@ function SystemPane() {
       return;
     }
     setLogErr(null);
-    const ordered = [...(res.data || [])].reverse();
-    setLogs(ordered);
-    setSelected((prev) => prev || ordered[ordered.length - 1] || null);
+    const seen = new Set<string>();
+    const deduped: LogEntry[] = [];
+    for (const item of [...(res.data || [])].reverse()) {
+      if (!item || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      deduped.push(item);
+    }
+    setLogs(deduped);
+    setSelected((prev) => prev || deduped[deduped.length - 1] || null);
   }, [scope, level, query]);
 
   useEffect(() => {
@@ -436,8 +819,14 @@ function SystemPane() {
         const lvl = entry.level || "info";
         if (scope === "errors" && lvl === "info") return;
         if (level && lvl !== level) return;
+        const q = query.trim().toLowerCase();
+        if (q) {
+          const hay = `${entry.category || ""} ${entry.action || ""} ${entry.message || ""} ${entry.path || ""}`.toLowerCase();
+          if (!hay.includes(q)) return;
+        }
+        const entryId = entry.id || evt.id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const normalized: LogEntry = {
-          id: entry.id || `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          id: entryId,
           timestamp: entry.timestamp || evt.timestamp || new Date().toISOString(),
           dateKey: entry.dateKey || new Date().toISOString().slice(0, 10),
           level: lvl,
@@ -451,9 +840,15 @@ function SystemPane() {
           stack: entry.stack,
           context: entry.context,
         };
-        setLogs((prev) => [...prev.slice(-299), normalized]);
+        setLogs((prev) => {
+          // 严格按 entry.id 去重，防止初次拉取与 SSE 并发到达出现重复行
+          if (prev.some((item) => item.id === normalized.id)) {
+            return prev;
+          }
+          return [...prev.slice(-299), normalized];
+        });
       },
-      [scope, level],
+      [scope, level, query],
     ),
     ["log"],
   );

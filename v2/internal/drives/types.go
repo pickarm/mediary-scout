@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -56,7 +57,7 @@ type QRSession struct {
 	ImageURL  string            `json:"imageUrl,omitempty"`
 	ImageData string            `json:"imageData,omitempty"` // data:image/png;base64,... 或二维码内容
 	QRContent string            `json:"qrContent,omitempty"`
-	Extra     map[string]string `json:"extra,omitempty"`
+	Extra     map[string]string `json:"-"`
 	CreatedAt time.Time         `json:"createdAt"`
 	ExpiresAt time.Time         `json:"expiresAt"`
 }
@@ -225,13 +226,49 @@ func (e *SafeExecutor) Delete(ctx context.Context, cred string, fileIDs []string
 	return e.Driver.Delete(ctx, cred, fileIDs)
 }
 
-// Guard115Host 物理拦截高风控端点 proapi.115.com（含尾点规范化与大小写归一化）。
+// Guard115Host 物理拦截高风控端点 proapi.115.com（含多尾点规范化与大小写归一化）。
 func Guard115Host(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("非法 115 URL: %w", err)
 	}
-	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	return guard115HostValue(u.Hostname())
+}
+
+// Guard115Request 对完整 HTTP 请求执行物理拦截，同时校验 URL 主机名与覆盖后的 req.Host / Host 请求头。
+func Guard115Request(req *http.Request) error {
+	if req == nil {
+		return nil
+	}
+	if req.URL != nil {
+		if err := Guard115Host(req.URL.String()); err != nil {
+			return err
+		}
+	}
+	if host := strings.TrimSpace(req.Host); host != "" {
+		if err := guard115HostValue(host); err != nil {
+			return err
+		}
+	}
+	if hdrHost := strings.TrimSpace(req.Header.Get("Host")); hdrHost != "" {
+		if err := guard115HostValue(hdrHost); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func guard115HostValue(rawHost string) error {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return nil
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
+		h = parsedHost
+	} else if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
 	if host == "proapi.115.com" || strings.HasSuffix(host, ".proapi.115.com") {
 		return fmt.Errorf("安全红线拦截：严禁访问高风控端点 proapi.115.com（%s）", host)
 	}

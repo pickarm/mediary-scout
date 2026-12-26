@@ -174,6 +174,12 @@ type TaskCompletionNotice struct {
 	Detail    string
 }
 
+const (
+	defaultMaxDropped  = 200
+	defaultMaxSessions = 1024
+	defaultSessionTTL  = 24 * time.Hour
+)
+
 type sessionState struct {
 	LastAction IntentKind
 	LastQuery  string
@@ -188,6 +194,10 @@ type Router struct {
 	accounts        map[string]AccountConfig
 	sessions        map[string]sessionState
 	dropped         []DropRecord
+	maxDropped      int
+	maxSessions     int
+	sessionTTL      time.Duration
+	nowFn           func() time.Time
 }
 
 // NewRouter 创建机器人路由器。
@@ -197,7 +207,119 @@ func NewRouter(handler ActionHandler, rehearsalGlobal bool) *Router {
 		rehearsalGlobal: rehearsalGlobal,
 		accounts:        make(map[string]AccountConfig),
 		sessions:        make(map[string]sessionState),
+		maxDropped:      defaultMaxDropped,
+		maxSessions:     defaultMaxSessions,
+		sessionTTL:      defaultSessionTTL,
+		nowFn:           time.Now,
 	}
+}
+
+// SetLimits 调整拦截审计列表上限、会话表上限及会话 TTL（<=0 保持当前值）。
+func (r *Router) SetLimits(maxDropped, maxSessions int, sessionTTL time.Duration) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if maxDropped > 0 {
+		r.maxDropped = maxDropped
+		if len(r.dropped) > r.maxDropped {
+			keep := r.maxDropped
+			copy(r.dropped, r.dropped[len(r.dropped)-keep:])
+			clear(r.dropped[keep:])
+			r.dropped = r.dropped[:keep]
+		}
+	}
+	if maxSessions > 0 {
+		r.maxSessions = maxSessions
+	}
+	if sessionTTL > 0 {
+		r.sessionTTL = sessionTTL
+	}
+	r.pruneSessionsLocked(r.nowLocked(), "")
+}
+
+// SetNowFunc 注入自定义时钟（便于单测确定性验证 TTL 淘汰）。
+func (r *Router) SetNowFunc(fn func() time.Time) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if fn == nil {
+		r.nowFn = time.Now
+	} else {
+		r.nowFn = fn
+	}
+	r.mu.Unlock()
+}
+
+func (r *Router) nowLocked() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+// SessionCount 返回当前内存中活跃会话状态数量。
+func (r *Router) SessionCount() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return len(r.sessions)
+}
+
+// PruneSessions 主动清理超时及超出上限的会话状态，返回清理数量。
+func (r *Router) PruneSessions(now time.Time) int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pruneSessionsLocked(now, "")
+}
+
+func (r *Router) pruneSessionsLocked(now time.Time, incomingKey string) int {
+	removed := 0
+	ttl := r.sessionTTL
+	if ttl <= 0 {
+		ttl = defaultSessionTTL
+	}
+	for k, st := range r.sessions {
+		if !now.Before(st.UpdatedAt.Add(ttl)) {
+			delete(r.sessions, k)
+			removed++
+		}
+	}
+	maxSess := r.maxSessions
+	if maxSess <= 0 {
+		maxSess = defaultMaxSessions
+	}
+	targetCap := maxSess
+	if incomingKey != "" {
+		if _, exists := r.sessions[incomingKey]; !exists && targetCap > 0 {
+			targetCap = maxSess - 1
+		}
+	}
+	for len(r.sessions) > targetCap {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, st := range r.sessions {
+			if first || st.UpdatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = st.UpdatedAt
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(r.sessions, oldestKey)
+		removed++
+	}
+	return removed
 }
 
 // RegisterAccount 注册或更新某个账号的机器人配置。
@@ -239,8 +361,20 @@ func (r *Router) DroppedRecords(accountID string) []DropRecord {
 
 func (r *Router) recordDrop(msg IncomingMessage, reason string) ReplyMessage {
 	r.mu.Lock()
-	if len(r.dropped) >= 200 {
-		r.dropped = r.dropped[len(r.dropped)-199:]
+	maxDrop := r.maxDropped
+	if maxDrop <= 0 {
+		maxDrop = defaultMaxDropped
+	}
+	if len(r.dropped) >= maxDrop {
+		keep := maxDrop - 1
+		if keep > 0 {
+			copy(r.dropped, r.dropped[len(r.dropped)-keep:])
+			clear(r.dropped[keep:])
+			r.dropped = r.dropped[:keep]
+		} else {
+			clear(r.dropped)
+			r.dropped = r.dropped[:0]
+		}
 	}
 	r.dropped = append(r.dropped, DropRecord{
 		AccountID: msg.AccountID,
@@ -248,7 +382,7 @@ func (r *Router) recordDrop(msg IncomingMessage, reason string) ReplyMessage {
 		SenderID:  msg.SenderID,
 		ChatType:  msg.ChatType,
 		Reason:    reason,
-		At:        time.Now(),
+		At:        r.nowLocked(),
 	})
 	r.mu.Unlock()
 	return ReplyMessage{Silent: true, Reason: reason}
@@ -295,10 +429,12 @@ func (r *Router) HandleMessage(ctx context.Context, msg IncomingMessage) (ReplyM
 	intent := ParseIntent(raw, cfg.DefaultMagnetDrive, cfg.LandingDir)
 	sessionKey := cfg.AccountID + ":" + strings.ToLower(msg.Platform) + ":" + boundSender
 	r.mu.Lock()
+	now := r.nowLocked()
+	r.pruneSessionsLocked(now, sessionKey)
 	r.sessions[sessionKey] = sessionState{
 		LastAction: intent.Kind,
 		LastQuery:  intent.Query,
-		UpdatedAt:  time.Now(),
+		UpdatedAt:  now,
 	}
 	r.mu.Unlock()
 

@@ -15,12 +15,32 @@ func TestGuard115HostBlocksProapi(t *testing.T) {
 		"https://proapi.115.com/files",
 		"https://PROAPI.115.COM/files",
 		"https://proapi.115.com./files",
+		"https://proapi.115.com.../files",
 		"https://sub.proapi.115.com./open/api",
+		"https://sub.proapi.115.com..../open/api",
 	}
 	for _, u := range blocked {
 		if err := Guard115Host(u); err == nil {
 			t.Fatalf("期望拦截高风控地址 %s，但未被拦截", u)
 		}
+	}
+
+	// 验证覆盖 req.Host 或 Host 请求头试图绕过 URL 域名检查时同样被物理拦截。
+	hostSpoofReq, err := http.NewRequest(http.MethodGet, "https://webapi.115.com/files", nil)
+	if err != nil {
+		t.Fatalf("构造测试请求失败：%v", err)
+	}
+	hostSpoofReq.Host = "PROAPI.115.COM..:443"
+	if err := Guard115Request(hostSpoofReq); err == nil {
+		t.Fatal("期望拦截重写 req.Host 为 proapi.115.com..:443 的请求")
+	}
+	hdrSpoofReq, err := http.NewRequest(http.MethodGet, "https://webapi.115.com/files", nil)
+	if err != nil {
+		t.Fatalf("构造测试请求失败：%v", err)
+	}
+	hdrSpoofReq.Header.Set("Host", "sub.proapi.115.com...")
+	if err := Guard115Request(hdrSpoofReq); err == nil {
+		t.Fatal("期望拦截 Host 请求头指向 sub.proapi.115.com... 的请求")
 	}
 
 	d := NewPan115Driver(nil)
@@ -335,5 +355,34 @@ func TestSafeExecutorWriteScopeAndRehearsal(t *testing.T) {
 	rehearsalExec := NewSafeExecutor(d, true, "root-ok")
 	if err := rehearsalExec.Move(ctx, "UID=1_A_1", []string{"f1"}, "root-ok"); err == nil {
 		t.Fatal("演练模式下应拦截 Move 写入操作")
+	}
+}
+
+func TestQRSessionExtraNotSerializedToJSON(t *testing.T) {
+	sess := &QRSession{
+		Provider:  "pan115",
+		SessionID: "sid-1",
+		UID:       "uid-1",
+		QRContent: "https://115.com/scan/dg-1",
+		Extra: map[string]string{
+			"sign":  "secret-sign-xyz",
+			"time":  "1700000000",
+			"token": "secret-quark-token",
+			"state": `{"uuid":"secret-tianyi-state"}`,
+		},
+	}
+	raw, err := json.Marshal(sess)
+	if err != nil {
+		t.Fatalf("序列化 QRSession 失败：%v", err)
+	}
+	text := string(raw)
+	for _, forbidden := range []string{`"extra"`, "secret-sign-xyz", "secret-quark-token", "secret-tianyi-state"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("QRSession 序列化 JSON 不得包含内部字段或敏感值 %q，实际输出：%s", forbidden, text)
+		}
+	}
+	// Go 进程内存读取仍保持完好
+	if sess.Extra["sign"] != "secret-sign-xyz" {
+		t.Fatalf("进程内仍应可读取 QRSession.Extra，实际=%q", sess.Extra["sign"])
 	}
 }

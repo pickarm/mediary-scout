@@ -413,6 +413,7 @@ func (d *Pan123Driver) TransferShare(ctx context.Context, cred string, req Share
 
 	var items []Entry
 	next := "0"
+	completed := false
 	for guard := 0; guard < 100; guard++ {
 		resp, err := d.signed(ctx, cred, http.MethodGet, "/share/get", map[string]string{
 			"ShareKey":       shareKey,
@@ -434,9 +435,13 @@ func (d *Pan123Driver) TransferShare(ctx context.Context, cred string, req Share
 		}
 		nextRaw := data["Next"]
 		if isPan123StopCursor(nextRaw) {
+			completed = true
 			break
 		}
 		next = guangYaString(nextRaw)
+	}
+	if !completed {
+		return nil, fmt.Errorf("123网盘分享分页超过上限（100 页）且仍有下一页（next=%s），已拒绝不完整转存", next)
 	}
 	if len(items) == 0 {
 		return nil, fmt.Errorf("123网盘分享为空或已失效")

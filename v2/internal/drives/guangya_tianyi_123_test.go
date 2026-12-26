@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -515,5 +517,424 @@ func TestPan123ShareOfflineTrashAndAuth(t *testing.T) {
 	_, err = drv.ListDir(context.Background(), cred, "0", PageReq{Limit: 10})
 	if !drv.IsAuthError(err) {
 		t.Fatalf("123 code=20101 应判定为 ErrAuthExpired，实际 err=%v", err)
+	}
+}
+
+func TestTianyiWebCallErrorRedactsSecrets(t *testing.T) {
+	// 制造必然失败的网络错误（连接被拒或 RoundTrip 失败），触发 *url.Error 包含完整 query URL
+	rawSessionKey := "sk+secret/key=9988&foo"
+	escapedSessionKey := url.QueryEscape(rawSessionKey)
+	rawAccessToken := "at_super_secret_123"
+	rawRefreshToken := "rt_super_secret_456"
+
+	failClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("dial tcp: connection refused; token=" + rawAccessToken + " rt=" + rawRefreshToken)
+		}),
+	}
+	drv := NewTianyiDriver(failClient)
+	drv.SetBaseURLs("https://cloud.189.cn", "https://api.cloud.189.cn", "https://open.e.189.cn")
+
+	credBytes, _ := json.Marshal(TianyiCredential{
+		SessionKey:   rawSessionKey,
+		AccessToken:  rawAccessToken,
+		RefreshToken: rawRefreshToken,
+		LoginName:    "13800009999",
+	})
+	_, err := drv.ListDir(context.Background(), string(credBytes), "-11", PageReq{Limit: 10})
+	if err == nil {
+		t.Fatal("预期网络故障返回错误")
+	}
+	msg := err.Error()
+	for _, secret := range []string{rawSessionKey, escapedSessionKey, rawAccessToken, rawRefreshToken} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("天翼网络错误信息泄露敏感凭据 %q，实际错误：%s", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Fatalf("预期错误信息中包含脱敏标记 [REDACTED]，实际：%s", msg)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestTianyiQRRedirectWhitelistAndCrossOriginCookieStrip(t *testing.T) {
+	// 场景 1：非法域重定向劫持拦截（evil.example.com / 明文 http://cloud.189.cn / 后缀欺骗 189.cn.evil.com）
+	for _, badTarget := range []string{
+		"https://evil.example.com/steal",
+		"http://cloud.189.cn/plain-http",
+		"https://189.cn.evil.com/phish",
+		"http://127.0.0.1:6379/unconfigured-port",
+	} {
+		target := badTarget
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target, http.StatusFound)
+		}))
+		drv := NewTianyiDriver(srv.Client())
+		drv.SetBaseURLs(srv.URL, srv.URL, srv.URL)
+		if _, err := drv.StartQRLogin(context.Background()); err == nil {
+			srv.Close()
+			t.Fatalf("期望拦截非法重定向目标 %s，但未被拦截", target)
+		}
+		srv.Close()
+	}
+
+	// 场景 2：两个已配置的合法 loopback 测试服务间跨源跳转（webSrv -> authSrv）必须剥离 Cookie 头，同源跳转保留本源 Cookie
+	var authStep1Cookie, authStep2Cookie string
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login-step1":
+			authStep1Cookie = r.Header.Get("Cookie")
+			http.SetCookie(w, &http.Cookie{Name: "auth_sid", Value: "auth_ok"})
+			http.Redirect(w, r, "/login-step2", http.StatusFound)
+		case "/login-step2":
+			authStep2Cookie = r.Header.Get("Cookie")
+			_, _ = w.Write([]byte(`lt = "lt1"; paramId = "p1"; reqId = "r1";`))
+		case "/api/logbox/oauth2/getUUID.do":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"uuid":"u-99","encryuuid":"eu-99"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer authSrv.Close()
+
+	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "web_secret", Value: "must_not_leak"})
+		http.Redirect(w, r, authSrv.URL+"/login-step1", http.StatusFound)
+	}))
+	defer webSrv.Close()
+
+	drv := NewTianyiDriver(webSrv.Client())
+	drv.SetBaseURLs(webSrv.URL, webSrv.URL, authSrv.URL)
+	sess, err := drv.StartQRLogin(context.Background())
+	if err != nil || sess.SessionID != "u-99" {
+		t.Fatalf("合法白名单跨源跳转应成功初始化扫码：sess=%+v err=%v", sess, err)
+	}
+	if authStep1Cookie != "" {
+		t.Fatalf("跨源跳转到 authSrv 时必须剥离上一源 Cookie，实际收到 Cookie=%q", authStep1Cookie)
+	}
+	if !strings.Contains(authStep2Cookie, "auth_sid=auth_ok") || strings.Contains(authStep2Cookie, "web_secret") {
+		t.Fatalf("同源跳转应保留本源 Cookie 且不含上一源 Cookie，实际=%q", authStep2Cookie)
+	}
+}
+
+func TestTianyiConcurrentRenewSingleFlightAndExternalCredUpdate(t *testing.T) {
+	var (
+		refreshTokenCalls atomic.Int32
+		getSessionCalls   atomic.Int32
+		callbackCalls     atomic.Int32
+	)
+	var curActiveSK atomic.Value
+	curActiveSK.Store("sk-v2")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/open/file/listFiles.action":
+			gotSK := r.URL.Query().Get("sessionKey")
+			wantSK, _ := curActiveSK.Load().(string)
+			if gotSK != wantSK {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"errorCode":"InvalidSessionKey","errorMsg":"sessionKey invalid"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"res_code":0,"fileListAO":{"folderList":[],"fileList":[{"id":1001,"name":"ok.mkv","size":10}]}}`))
+		case "/getSessionForPC.action":
+			getSessionCalls.Add(1)
+			at := r.URL.Query().Get("accessToken")
+			if at == "at-v1" {
+				// 迫使走 refreshToken.do 轮转链路
+				_, _ = w.Write([]byte(`{"res_code":100,"res_message":"accessToken expired"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"sessionKey":"sk-v2","accessToken":"at-v2","refreshToken":"rt-v2","loginName":"13800002222"}`))
+		case "/api/oauth2/refreshToken.do":
+			refreshTokenCalls.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"accessToken":"at-v2","refreshToken":"rt-v2"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv := NewTianyiDriver(srv.Client())
+	drv.SetBaseURLs(srv.URL, srv.URL, srv.URL)
+	drv.SetOnCredentialRefresh(func(uid string, creds TianyiCredential) {
+		callbackCalls.Add(1)
+	})
+
+	credV1 := `{"sessionKey":"sk-v1","accessToken":"at-v1","refreshToken":"rt-v1","loginName":"13800002222"}`
+
+	// 1. 并发 6 个请求同时命中 InvalidSessionKey -> refreshToken.do 严格只调用 1 次（单飞 + CAS）
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dp, err := drv.ListDir(context.Background(), credV1, "-11", PageReq{Limit: 10})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(dp.Items) != 1 || dp.Items[0].FileID != "1001" {
+				errs <- errors.New("列表结果不符")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("天翼并发续期失败：%v", err)
+	}
+	if refreshTokenCalls.Load() != 1 {
+		t.Fatalf("天翼并发过期刷新应仅触发 1 次 refreshToken.do，实际=%d", refreshTokenCalls.Load())
+	}
+	if callbackCalls.Load() != 1 {
+		t.Fatalf("天翼刷新回调应仅触发 1 次，实际=%d", callbackCalls.Load())
+	}
+
+	// 2. 外部换绑全新凭据（sk-v3）必须生效而非永久忽略，且随后传旧淘汰凭据 sk-v1/sk-v2 不得回退
+	curActiveSK.Store("sk-v3")
+	credV3 := `{"sessionKey":"sk-v3","accessToken":"at-v3","refreshToken":"rt-v3","loginName":"13800002222"}`
+	if _, err := drv.ListDir(context.Background(), credV3, "-11", PageReq{Limit: 10}); err != nil {
+		t.Fatalf("传入外部全新凭据 sk-v3 应自动切换生效，实际报错：%v", err)
+	}
+	// 用已淘汰的 v1 再次调用，不得覆盖回 v1，应继续使用权威 sk-v3 成功返回
+	if _, err := drv.ListDir(context.Background(), credV1, "-11", PageReq{Limit: 10}); err != nil {
+		t.Fatalf("传入已淘汰旧凭据不得覆盖权威最新凭据 sk-v3，实际报错：%v", err)
+	}
+
+	// 3. 显式 ResetCredentialState / UpdateCredential 可强制切到 sk-v4
+	curActiveSK.Store("sk-v4")
+	drv.UpdateCredential("13800002222", TianyiCredential{
+		SessionKey: "sk-v4", AccessToken: "at-v4", RefreshToken: "rt-v4", LoginName: "13800002222",
+	})
+	if _, err := drv.ListDir(context.Background(), credV1, "-11", PageReq{Limit: 10}); err != nil {
+		t.Fatalf("UpdateCredential 更新至 sk-v4 后应使用新凭据成功，实际报错：%v", err)
+	}
+	drv.ResetCredentialState("13800002222")
+	curActiveSK.Store("sk-v5")
+	credV5 := `{"sessionKey":"sk-v5","accessToken":"at-v5","refreshToken":"rt-v5","loginName":"13800002222"}`
+	if _, err := drv.ListDir(context.Background(), credV5, "-11", PageReq{Limit: 10}); err != nil {
+		t.Fatalf("ResetCredentialState 后传入 sk-v5 应生效，实际报错：%v", err)
+	}
+	_ = getSessionCalls.Load()
+}
+
+func TestGuangYaNoRollbackV2ToV3AndResetAndLockFreeCallback(t *testing.T) {
+	jwtV1 := makeTestJWT(t, map[string]any{"sub": "gy-rollback-user", "v": 1})
+	jwtV2 := makeTestJWT(t, map[string]any{"sub": "gy-rollback-user", "v": 2})
+	jwtV3 := makeTestJWT(t, map[string]any{"sub": "gy-rollback-user", "v": 3})
+	jwtV4 := makeTestJWT(t, map[string]any{"sub": "gy-rollback-user", "v": 4})
+
+	var activeJWT atomic.Value
+	activeJWT.Store(jwtV2)
+	var refreshSeq atomic.Int32
+	var seenAuthHeaders sync.Map
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/auth/token":
+			step := refreshSeq.Add(1)
+			if step == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": jwtV2, "refresh_token": "rt-v2"})
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": jwtV3, "refresh_token": "rt-v3"})
+			}
+		case "/userres/v1/file/get_file_list":
+			auth := r.Header.Get("Authorization")
+			seenAuthHeaders.Store(auth, true)
+			want, _ := activeJWT.Load().(string)
+			if auth != "Bearer "+want {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 110, "msg": "expired"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"msg":  "ok",
+				"data": map[string]any{"list": []map[string]any{}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv := NewGuangYaDriver(srv.Client())
+	drv.SetBaseURLs(srv.URL, srv.URL)
+	drv.SetMinInterval(0)
+
+	// 验证刷新回调在 state.mu 锁外执行：回调内重入调用 currentAuthTokens 绝不死锁
+	cbDone := make(chan struct{}, 2)
+	drv.SetOnTokensRefreshed(func(acct string, tok GuangYaTokens) {
+		// 如果回调持有 state.mu，此处调用 currentAuthTokens 会立即死锁
+		got, _ := drv.currentAuthTokens(acct, tok)
+		if got.AccessToken != tok.AccessToken {
+			t.Errorf("回调重入读取权威令牌不一致")
+		}
+		cbDone <- struct{}{}
+	})
+
+	credV1 := `{"accessToken":"` + jwtV1 + `","refreshToken":"rt-v1","deviceId":"dev1"}`
+	credV2 := `{"accessToken":"` + jwtV2 + `","refreshToken":"rt-v2","deviceId":"dev1"}`
+
+	// 第一次刷新：v1 -> v2
+	if _, err := drv.ListDir(context.Background(), credV1, "root", PageReq{Limit: 10}); err != nil {
+		t.Fatalf("v1->v2 刷新失败：%v", err)
+	}
+	<-cbDone
+
+	// 第二次刷新：v2 -> v3
+	activeJWT.Store(jwtV3)
+	if _, err := drv.ListDir(context.Background(), credV1, "root", PageReq{Limit: 10}); err != nil {
+		t.Fatalf("v2->v3 刷新失败：%v", err)
+	}
+	<-cbDone
+	if refreshSeq.Load() != 2 {
+		t.Fatalf("预期累计刷新 2 次，实际=%d", refreshSeq.Load())
+	}
+
+	// 此时权威令牌为 v3：并发大量携旧令牌 v2 的普通请求绝不能反向覆写回 v2，也不应触发额外刷新
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := drv.ListDir(context.Background(), credV2, "root", PageReq{Limit: 10}); err != nil {
+				t.Errorf("携旧令牌 v2 并发调用时应沿用权威 v3，不应回退报错：%v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if refreshSeq.Load() != 2 {
+		t.Fatalf("旧令牌 v2 不得反向回退权威 v3 触发额外刷新，实际刷新次数=%d", refreshSeq.Load())
+	}
+
+	// 显式调用 ResetAuthTokens 切换至 v4 后应立刻生效
+	activeJWT.Store(jwtV4)
+	drv.ResetAuthTokens("gy-rollback-user", GuangYaTokens{
+		AccessToken: jwtV4, RefreshToken: "rt-v4", DeviceID: "dev1",
+	})
+	if _, err := drv.ListDir(context.Background(), credV2, "root", PageReq{Limit: 10}); err != nil {
+		t.Fatalf("ResetAuthTokens 切换至 v4 后应成功：%v", err)
+	}
+}
+
+func TestGuangYaRefreshErrorClassificationAndOKMsg(t *testing.T) {
+	jwt := makeTestJWT(t, map[string]any{"sub": "gy-err-user"})
+	cred := `{"accessToken":"` + jwt + `","refreshToken":"rt-1","deviceId":"dev1"}`
+
+	cases := []struct {
+		name        string
+		status      int
+		body        string
+		wantExpired bool
+	}{
+		{name: "502 HTML 网关错误不得误冻结", status: http.StatusBadGateway, body: "<html>502 Bad Gateway</html>", wantExpired: false},
+		{name: "429 限流不得误冻结", status: http.StatusTooManyRequests, body: `{"error":"rate_limit","error_description":"too many requests"}`, wantExpired: false},
+		{name: "500 服务端错误不得误冻结", status: http.StatusInternalServerError, body: `{"error":"invalid_grant"}`, wantExpired: false},
+		{name: "400 非令牌错误不得误冻结", status: http.StatusBadRequest, body: `{"error":"temporarily_unavailable","error_description":"try later"}`, wantExpired: false},
+		{name: "400 invalid_grant 必须报 ErrAuthExpired", status: http.StatusBadRequest, body: `{"error":"invalid_grant","error_description":"refresh token expired"}`, wantExpired: true},
+		{name: "401 invalid_token 必须报 ErrAuthExpired", status: http.StatusUnauthorized, body: `{"error":"invalid_token"}`, wantExpired: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/userres/v1/file/get_file_list":
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"code":110,"msg":"expired"}`))
+				case "/v1/auth/token":
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}
+			}))
+			defer srv.Close()
+
+			drv := NewGuangYaDriver(srv.Client())
+			drv.SetBaseURLs(srv.URL, srv.URL)
+			drv.SetMinInterval(0)
+
+			_, err := drv.ListDir(context.Background(), cred, "root", PageReq{Limit: 10})
+			if err == nil {
+				t.Fatal("预期返回错误")
+			}
+			gotExpired := errors.Is(err, ErrAuthExpired)
+			if gotExpired != tc.wantExpired {
+				t.Fatalf("用例 %s: errors.Is(err, ErrAuthExpired)=%v，期望 %v，err=%v", tc.name, gotExpired, tc.wantExpired, err)
+			}
+		})
+	}
+
+	// 验证响应 msg="OK" 兼容成功判定
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"totalSpaceSize":"5000","usedSpaceSize":"1000"}}`))
+	}))
+	defer okSrv.Close()
+	drv := NewGuangYaDriver(okSrv.Client())
+	drv.SetBaseURLs(okSrv.URL, okSrv.URL)
+	drv.SetMinInterval(0)
+	sp, err := drv.ProbeSpace(context.Background(), cred)
+	if err != nil || sp.TotalBytes != 5000 || sp.UsedBytes != 1000 {
+		t.Fatalf("光鸭 msg=OK 应被判定成功：sp=%+v err=%v", sp, err)
+	}
+}
+
+func TestPan123TransferShareRejectsOverPageLimit(t *testing.T) {
+	jwt := makeTestJWT(t, map[string]any{"id": 654321})
+	var pageCalls atomic.Int32
+	var copyCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/b/api/share/get":
+			n := pageCalls.Add(1)
+			// 持续返回非停止游标，模拟超过 100 页的超大型分享
+			nextCursor := "page-" + strconv.Itoa(int(n)+1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"Next": nextCursor,
+					"InfoList": []map[string]any{
+						{"FileId": 10000 + int(n), "FileName": "f.mkv", "Size": 100, "Etag": "e", "Type": 0},
+					},
+				},
+			})
+		case "/b/api/file/copy/async":
+			copyCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv := NewPan123Driver(srv.Client())
+	drv.SetBaseURLs(srv.URL+"/b/api", srv.URL)
+	cred := `{"token":"` + jwt + `"}`
+
+	_, err := drv.TransferShare(context.Background(), cred, ShareTransferReq{
+		ShareURL:    "https://www.123pan.com/s/BigShare-1234",
+		TargetDirID: "0",
+	})
+	if err == nil {
+		t.Fatal("123 分享超过 100 页且仍有下一页时必须返回错误，严禁静默截断转存")
+	}
+	if pageCalls.Load() != 100 {
+		t.Fatalf("预期翻页达到上限 100 次后终止，实际=%d", pageCalls.Load())
+	}
+	if copyCalls.Load() != 0 {
+		t.Fatalf("超页拒绝时绝不能调用 /file/copy/async，实际调用次数=%d", copyCalls.Load())
 	}
 }

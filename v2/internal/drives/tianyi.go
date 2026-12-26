@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -41,6 +42,7 @@ var (
 	tianyiReqIDRe       = regexp.MustCompile(`reqId = "(.+?)"`)
 	tianyiShareShortRe  = regexp.MustCompile(`cloud\.189\.cn/t/([0-9a-zA-Z]+)`)
 	tianyiShareWebRe    = regexp.MustCompile(`cloud\.189\.cn/web/share\?[^#]*\bcode=([0-9a-zA-Z]+)`)
+	tianyiSecretQueryRe = regexp.MustCompile(`(?i)([?&](?:sessionKey|accessToken|refreshToken|familySessionKey)=)([^&\s"'` + "`" + `]+)`)
 )
 
 // TianyiCredential 天翼云盘会话凭据。
@@ -70,6 +72,14 @@ type tianyiQRState struct {
 	Cookies   [][]string `json:"cookies"`
 }
 
+type tianyiCredState struct {
+	mu      sync.Mutex
+	gen     uint64
+	initial TianyiCredential
+	current TianyiCredential
+	retired map[string]struct{}
+}
+
 // TianyiDriver 天翼云盘活插件驱动（支持分享转存与扫码登录，不支持磁力离线）。
 type TianyiDriver struct {
 	httpClient          *http.Client
@@ -80,7 +90,7 @@ type TianyiDriver struct {
 	onCredentialRefresh TianyiRefreshCallback
 
 	mu         sync.Mutex
-	credStates map[string]*TianyiCredential
+	credStates map[string]*tianyiCredState
 	itemCache  map[string]tianyiItemMeta
 }
 
@@ -94,7 +104,7 @@ func NewTianyiDriver(httpClient *http.Client) *TianyiDriver {
 		webHost:    defaultTianyiWebHost,
 		apiHost:    defaultTianyiAPIHost,
 		authHost:   defaultTianyiAuthHost,
-		credStates: make(map[string]*TianyiCredential),
+		credStates: make(map[string]*tianyiCredState),
 		itemCache:  make(map[string]tianyiItemMeta),
 	}
 }
@@ -119,6 +129,57 @@ func (d *TianyiDriver) SetOnCredentialRefresh(cb TianyiRefreshCallback) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onCredentialRefresh = cb
+}
+
+// ResetCredentialState 清除指定天翼账号的内存会话状态（用于解绑或强制重登）。
+func (d *TianyiDriver) ResetCredentialState(accountKey string) {
+	key := strings.TrimSpace(accountKey)
+	if key == "" {
+		return
+	}
+	d.mu.Lock()
+	delete(d.credStates, key)
+	d.mu.Unlock()
+}
+
+// UpdateCredential 显式切换天翼账号的权威凭据并推进代次（用于重新扫码绑定或手动更新凭据）。
+func (d *TianyiDriver) UpdateCredential(accountKey string, creds TianyiCredential) {
+	creds.SessionKey = strings.TrimSpace(creds.SessionKey)
+	creds.AccessToken = strings.TrimSpace(creds.AccessToken)
+	creds.RefreshToken = strings.TrimSpace(creds.RefreshToken)
+	creds.FamilySessionKey = strings.TrimSpace(creds.FamilySessionKey)
+	creds.LoginName = strings.TrimSpace(creds.LoginName)
+
+	key := strings.TrimSpace(accountKey)
+	if key == "" {
+		key = tianyiAccountKey(creds)
+	}
+	if key == "" {
+		return
+	}
+
+	d.mu.Lock()
+	state, ok := d.credStates[key]
+	if !ok {
+		d.credStates[key] = &tianyiCredState{
+			gen:     1,
+			initial: creds,
+			current: creds,
+			retired: make(map[string]struct{}),
+		}
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Unlock()
+
+	state.mu.Lock()
+	state.recordRetiredLocked(state.initial)
+	state.recordRetiredLocked(state.current)
+	delete(state.retired, tianyiCredFingerprint(creds))
+	state.initial = creds
+	state.current = creds
+	state.gen++
+	state.mu.Unlock()
 }
 
 // Meta 返回天翼云盘品牌静态能力声明。
@@ -549,26 +610,75 @@ func (d *TianyiDriver) nextNoCach() string {
 	return fmt.Sprintf("%d-%d", time.Now().UnixMilli(), d.noCachSeq.Add(1))
 }
 
-func (d *TianyiDriver) resolveCred(raw string) (string, TianyiCredential, error) {
+func tianyiAccountKey(creds TianyiCredential) string {
+	if creds.LoginName != "" {
+		return creds.LoginName
+	}
+	if creds.RefreshToken != "" {
+		return creds.RefreshToken
+	}
+	return creds.SessionKey
+}
+
+func sameTianyiCredential(a, b TianyiCredential) bool {
+	return a.SessionKey == b.SessionKey &&
+		a.AccessToken == b.AccessToken &&
+		a.RefreshToken == b.RefreshToken &&
+		a.FamilySessionKey == b.FamilySessionKey
+}
+
+func tianyiCredFingerprint(c TianyiCredential) string {
+	return c.SessionKey + "\x00" + c.AccessToken + "\x00" + c.RefreshToken
+}
+
+func (s *tianyiCredState) recordRetiredLocked(c TianyiCredential) {
+	if s.retired == nil {
+		s.retired = make(map[string]struct{})
+	}
+	if len(s.retired) >= 64 {
+		s.retired = make(map[string]struct{})
+	}
+	s.retired[tianyiCredFingerprint(c)] = struct{}{}
+}
+
+func (d *TianyiDriver) resolveCred(raw string) (string, TianyiCredential, uint64, error) {
 	creds, err := parseTianyiCredential(raw)
 	if err != nil {
-		return "", TianyiCredential{}, err
+		return "", TianyiCredential{}, 0, err
 	}
-	key := creds.LoginName
-	if key == "" {
-		key = creds.RefreshToken
-	}
-	if key == "" {
-		key = creds.SessionKey
-	}
+	key := tianyiAccountKey(creds)
+
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if cached, ok := d.credStates[key]; ok {
-		return key, *cached, nil
+	state, ok := d.credStates[key]
+	if !ok {
+		state = &tianyiCredState{
+			gen:     1,
+			initial: creds,
+			current: creds,
+			retired: make(map[string]struct{}),
+		}
+		d.credStates[key] = state
+		d.mu.Unlock()
+		return key, creds, 1, nil
 	}
-	copied := creds
-	d.credStates[key] = &copied
-	return key, copied, nil
+	d.mu.Unlock()
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if sameTianyiCredential(creds, state.current) || sameTianyiCredential(creds, state.initial) {
+		return key, state.current, state.gen, nil
+	}
+	if _, isRetired := state.retired[tianyiCredFingerprint(creds)]; isRetired {
+		// 外部仍持有历史已淘汰凭据，拒绝回退，继续使用权威最新凭据
+		return key, state.current, state.gen, nil
+	}
+	// 外部传入了非淘汰的新凭据（例如重新扫码/换绑），切换权威状态并把旧凭据记入已淘汰集合
+	state.recordRetiredLocked(state.initial)
+	state.recordRetiredLocked(state.current)
+	state.initial = creds
+	state.current = creds
+	state.gen++
+	return key, state.current, state.gen, nil
 }
 
 func (d *TianyiDriver) webGet(ctx context.Context, rawCred, path string, params url.Values) (map[string]any, error) {
@@ -580,7 +690,7 @@ func (d *TianyiDriver) webPost(ctx context.Context, rawCred, path string, form u
 }
 
 func (d *TianyiDriver) webCall(ctx context.Context, rawCred, method, path string, query url.Values, form url.Values) (map[string]any, error) {
-	key, creds, err := d.resolveCred(rawCred)
+	key, creds, gen, err := d.resolveCred(rawCred)
 	if err != nil {
 		return nil, err
 	}
@@ -602,7 +712,7 @@ func (d *TianyiDriver) webCall(ctx context.Context, rawCred, method, path string
 		}
 		req, reqErr := http.NewRequestWithContext(ctx, method, webHost+path+"?"+q.Encode(), bodyReader)
 		if reqErr != nil {
-			return nil, fmt.Errorf("构造天翼请求失败: %w", reqErr)
+			return nil, fmt.Errorf("构造天翼请求失败: %w", sanitizeTianyiErr(reqErr, creds))
 		}
 		req.Header.Set("User-Agent", tianyiUserAgent)
 		req.Header.Set("Accept", "application/json;charset=UTF-8")
@@ -613,12 +723,12 @@ func (d *TianyiDriver) webCall(ctx context.Context, rawCred, method, path string
 
 		resp, doErr := d.httpClient.Do(req)
 		if doErr != nil {
-			return nil, fmt.Errorf("请求天翼接口 %s 失败: %w", path, doErr)
+			return nil, fmt.Errorf("请求天翼接口 %s 失败: %w", path, sanitizeTianyiErr(doErr, creds))
 		}
 		raw, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if readErr != nil {
-			return nil, fmt.Errorf("读取天翼接口 %s 响应失败: %w", path, readErr)
+			return nil, fmt.Errorf("读取天翼接口 %s 响应失败: %w", path, sanitizeTianyiErr(readErr, creds))
 		}
 
 		data, parseErr := parseTianyiJSON(raw)
@@ -635,22 +745,23 @@ func (d *TianyiDriver) webCall(ctx context.Context, rawCred, method, path string
 		}
 		if isTianyiSessionDead(code, msg) {
 			if attempt == 1 {
-				return nil, fmt.Errorf("%w: 天翼会话续期后仍失效（%s）", ErrAuthExpired, msg)
+				return nil, fmt.Errorf("%w: 天翼会话续期后仍失效（%s）", ErrAuthExpired, redactTianyiSecrets(msg, creds))
 			}
-			renewed, renewErr := d.renewSession(ctx, key, creds)
+			renewed, nextGen, renewErr := d.renewSession(ctx, key, gen, creds)
 			if renewErr != nil {
 				return nil, renewErr
 			}
 			creds = renewed
+			gen = nextGen
 			continue
 		}
 		if resp.StatusCode >= 400 && code == nil {
-			return nil, fmt.Errorf("天翼接口 %s 请求失败（HTTP %d）：%s", path, resp.StatusCode, msg)
+			return nil, fmt.Errorf("天翼接口 %s 请求失败（HTTP %d）：%s", path, resp.StatusCode, redactTianyiSecrets(msg, creds))
 		}
 		if code != nil {
 			codeStr := strings.TrimSpace(fmt.Sprint(code))
 			if codeStr != "" && codeStr != "0" {
-				return nil, fmt.Errorf("天翼接口 %s 返回错误（code=%s）：%s", path, codeStr, msg)
+				return nil, fmt.Errorf("天翼接口 %s 返回错误（code=%s）：%s", path, codeStr, redactTianyiSecrets(msg, creds))
 			}
 		}
 		return data, nil
@@ -658,19 +769,44 @@ func (d *TianyiDriver) webCall(ctx context.Context, rawCred, method, path string
 	return nil, fmt.Errorf("%w: 天翼会话已失效", ErrAuthExpired)
 }
 
-func (d *TianyiDriver) renewSession(ctx context.Context, key string, creds TianyiCredential) (TianyiCredential, error) {
-	session, ok := d.exchangeAccessTokenForSession(ctx, creds.AccessToken)
-	if !ok && creds.RefreshToken != "" {
+func (d *TianyiDriver) renewSession(ctx context.Context, key string, usedGen uint64, usedCreds TianyiCredential) (TianyiCredential, uint64, error) {
+	d.mu.Lock()
+	state, ok := d.credStates[key]
+	if !ok {
+		state = &tianyiCredState{
+			gen:     usedGen,
+			initial: usedCreds,
+			current: usedCreds,
+			retired: make(map[string]struct{}),
+		}
+		d.credStates[key] = state
+	}
+	d.mu.Unlock()
+
+	state.mu.Lock()
+	// 单飞 + 代次 CAS：若其他并发请求已推进代次或更新凭据，直接复用最新会话，避免重复轮转 refreshToken 互踢
+	if state.gen != usedGen || !sameTianyiCredential(state.current, usedCreds) {
+		cur := state.current
+		curGen := state.gen
+		state.mu.Unlock()
+		return cur, curGen, nil
+	}
+
+	creds := state.current
+	session, renewedOK := d.exchangeAccessTokenForSession(ctx, creds.AccessToken)
+	if !renewedOK && creds.RefreshToken != "" {
 		if refreshedAT, refreshedRT, rOK := d.refreshAccessToken(ctx, creds.RefreshToken); rOK {
 			creds.AccessToken = refreshedAT
 			if refreshedRT != "" {
 				creds.RefreshToken = refreshedRT
 			}
-			session, ok = d.exchangeAccessTokenForSession(ctx, creds.AccessToken)
+			session, renewedOK = d.exchangeAccessTokenForSession(ctx, creds.AccessToken)
 		}
 	}
-	if !ok {
-		return TianyiCredential{}, fmt.Errorf("%w: 天翼会话续期失败，请重新扫码登录", ErrAuthExpired)
+	if !renewedOK {
+		curGen := state.gen
+		state.mu.Unlock()
+		return TianyiCredential{}, curGen, fmt.Errorf("%w: 天翼会话续期失败，请重新扫码登录", ErrAuthExpired)
 	}
 	creds.SessionKey = session.SessionKey
 	if session.AccessToken != "" {
@@ -686,15 +822,19 @@ func (d *TianyiDriver) renewSession(ctx context.Context, key string, creds Tiany
 		creds.LoginName = session.LoginName
 	}
 
+	state.recordRetiredLocked(state.current)
+	state.current = creds
+	state.gen++
+	newGen := state.gen
+	state.mu.Unlock()
+
 	d.mu.Lock()
-	copied := creds
-	d.credStates[key] = &copied
 	cb := d.onCredentialRefresh
 	d.mu.Unlock()
 	if cb != nil {
 		cb(creds.LoginName, creds)
 	}
-	return creds, nil
+	return creds, newGen, nil
 }
 
 func (d *TianyiDriver) exchangeAccessTokenForSession(ctx context.Context, accessToken string) (TianyiCredential, bool) {
@@ -810,21 +950,103 @@ func (d *TianyiDriver) exchangeQRSession(ctx context.Context, redirectURL string
 	}, nil
 }
 
+func (d *TianyiDriver) isAllowedRedirectURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" {
+		return false
+	}
+
+	// 仅当显式配置了指向 loopback 的自定义测试基地址时，允许重定向到对应测试服务
+	webHost, apiHost, authHost := d.getHosts()
+	customPairs := [][2]string{
+		{webHost, defaultTianyiWebHost},
+		{apiHost, defaultTianyiAPIHost},
+		{authHost, defaultTianyiAuthHost},
+	}
+	for _, pair := range customPairs {
+		if pair[0] == pair[1] {
+			continue
+		}
+		baseU, parseErr := url.Parse(pair[0])
+		if parseErr != nil {
+			continue
+		}
+		baseHost := strings.TrimRight(strings.ToLower(strings.TrimSpace(baseU.Hostname())), ".")
+		if !isLoopbackHost(baseHost) {
+			continue
+		}
+		if (scheme == "http" || scheme == "https") && strings.EqualFold(u.Host, baseU.Host) && isLoopbackHost(host) {
+			return true
+		}
+	}
+
+	if scheme != "https" {
+		return false
+	}
+	return host == "189.cn" || strings.HasSuffix(host, ".189.cn")
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func tianyiURLOrigin(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
 func (d *TianyiDriver) qrFollowGet(ctx context.Context, startURL string, jar map[string]string) (string, error) {
 	client := *d.httpClient
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 	current := startURL
+	originJars := make(map[string]map[string]string)
+	startOrigin := tianyiURLOrigin(startURL)
+	if len(jar) > 0 && startOrigin != "" {
+		copied := make(map[string]string, len(jar))
+		for k, v := range jar {
+			copied[k] = v
+		}
+		originJars[startOrigin] = copied
+	}
+
+	prevOrigin := startOrigin
 	for hop := 0; hop <= tianyiMaxRedirectHops; hop++ {
+		if !d.isAllowedRedirectURL(current) {
+			return "", fmt.Errorf("天翼登录初始化重定向被安全白名单拒绝: %s", current)
+		}
+		curOrigin := tianyiURLOrigin(current)
+		curJar := originJars[curOrigin]
+		if curJar == nil {
+			curJar = make(map[string]string)
+			originJars[curOrigin] = curJar
+		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
 		if err != nil {
 			return "", fmt.Errorf("构造天翼登录初始化请求失败: %w", err)
 		}
 		req.Header.Set("User-Agent", tianyiUserAgent)
 		req.Header.Set("Accept", "application/json;charset=UTF-8, text/plain, */*")
-		if cookie := formatCookieJar(jar); cookie != "" {
-			req.Header.Set("Cookie", cookie)
+		// 仅在同源时携带该源自己的 Cookie，跨源跳转一律剥离 Cookie 头
+		if curOrigin == prevOrigin {
+			if cookie := formatCookieJar(curJar); cookie != "" {
+				req.Header.Set("Cookie", cookie)
+			}
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -832,26 +1054,91 @@ func (d *TianyiDriver) qrFollowGet(ctx context.Context, startURL string, jar map
 		}
 		raw, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		harvestSetCookies(resp.Header.Values("Set-Cookie"), jar)
+		harvestSetCookies(resp.Header.Values("Set-Cookie"), curJar)
 
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			loc := resp.Header.Get("Location")
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
 			if loc == "" {
+				syncTianyiJar(jar, curJar)
 				return string(raw), nil
 			}
-			base, err := url.Parse(current)
-			if err == nil {
-				if next, err := url.Parse(loc); err == nil {
-					current = base.ResolveReference(next).String()
-					continue
-				}
+			base, baseErr := url.Parse(current)
+			nextU, locErr := url.Parse(loc)
+			if baseErr != nil || locErr != nil {
+				return "", fmt.Errorf("天翼登录初始化重定向目标非法: %s", loc)
 			}
-			current = loc
+			nextURL := base.ResolveReference(nextU).String()
+			if !d.isAllowedRedirectURL(nextURL) {
+				return "", fmt.Errorf("天翼登录初始化重定向被安全白名单拒绝: %s", nextURL)
+			}
+			prevOrigin = curOrigin
+			current = nextURL
 			continue
 		}
+		syncTianyiJar(jar, curJar)
 		return string(raw), nil
 	}
 	return "", fmt.Errorf("天翼登录初始化重定向次数过多")
+}
+
+func syncTianyiJar(dst, src map[string]string) {
+	if dst == nil {
+		return
+	}
+	for k := range dst {
+		delete(dst, k)
+	}
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+func redactTianyiSecrets(s string, creds TianyiCredential) string {
+	if s == "" {
+		return s
+	}
+	out := s
+	for _, secret := range []string{creds.SessionKey, creds.AccessToken, creds.RefreshToken, creds.FamilySessionKey} {
+		sec := strings.TrimSpace(secret)
+		if sec == "" {
+			continue
+		}
+		out = strings.ReplaceAll(out, sec, "[REDACTED]")
+		if escaped := url.QueryEscape(sec); escaped != "" && escaped != sec {
+			out = strings.ReplaceAll(out, escaped, "[REDACTED]")
+		}
+	}
+	out = tianyiSecretQueryRe.ReplaceAllString(out, "${1}[REDACTED]")
+	return out
+}
+
+func sanitizeTianyiErr(err error, creds TianyiCredential) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		safeURL := redactTianyiSecrets(ue.URL, creds)
+		inner := ue.Err
+		if inner != nil {
+			innerMsg := inner.Error()
+			safeInnerMsg := redactTianyiSecrets(innerMsg, creds)
+			if safeInnerMsg != innerMsg {
+				inner = errors.New(safeInnerMsg)
+			}
+		}
+		return &url.Error{
+			Op:  ue.Op,
+			URL: safeURL,
+			Err: inner,
+		}
+	}
+	rawMsg := err.Error()
+	safeMsg := redactTianyiSecrets(rawMsg, creds)
+	if safeMsg != rawMsg {
+		return errors.New(safeMsg)
+	}
+	return err
 }
 
 func (d *TianyiDriver) qrRequest(ctx context.Context, method, targetURL string, headers map[string]string, body string, jar map[string]string) (*http.Response, []byte, error) {

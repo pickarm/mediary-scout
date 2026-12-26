@@ -392,15 +392,23 @@ func WriteStrmFileAtomic(localAbsPath, strmURL string) (written bool, shaHex str
 	return true, nextHash, nil
 }
 
-// CleanupDeletedStrmArtifacts 删除失效 `.strm` 及同名附属文件，并向上清理空片目目录（严禁越界与触碰暗哨）。
-func CleanupDeletedStrmArtifacts(strmRoot, mappingLocalSubpath, localStrmRelPath string, removeStrmItself bool) (removedFiles []string, removedDirs []string, err error) {
+// CleanupDeletedStrmArtifacts 删除失效 `.strm` 及同名附属文件，并按需向上清理空片目目录（严禁越界与触碰暗哨）。
+// 可选参数 cleanupEmptyDirs 默认 true；传 false 时仅删除目标 `.strm` 文件，绝不向上清理目录。
+func CleanupDeletedStrmArtifacts(strmRoot, mappingLocalSubpath, localStrmRelPath string, removeStrmItself bool, cleanupEmptyDirs ...bool) (removedFiles []string, removedDirs []string, err error) {
+	shouldCleanupDirs := true
+	if len(cleanupEmptyDirs) > 0 {
+		shouldCleanupDirs = cleanupEmptyDirs[0]
+	}
 	rootAbs, err := filepath.Abs(strmRoot)
 	if err != nil {
 		return nil, nil, err
 	}
-	mappingRootAbs, err := ResolveSafeStrmPath(rootAbs, mappingLocalSubpath)
-	if err != nil {
-		return nil, nil, err
+	var mappingRootAbs string
+	if shouldCleanupDirs {
+		mappingRootAbs, err = ResolveSafeStrmPath(rootAbs, mappingLocalSubpath)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	strmAbs, err := ResolveSafeStrmPath(rootAbs, localStrmRelPath)
 	if err != nil {
@@ -412,6 +420,9 @@ func CleanupDeletedStrmArtifacts(strmRoot, mappingLocalSubpath, localStrmRelPath
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return removedFiles, removedDirs, err
 		}
+	}
+	if !shouldCleanupDirs {
+		return removedFiles, removedDirs, nil
 	}
 	parentDir := filepath.Dir(strmAbs)
 	baseName := filepath.Base(strmAbs)
@@ -640,30 +651,30 @@ func EvaluateDeleteSafety(in DeleteSafetyInput) DeleteSafetyDecision {
 	if abortRatio <= 0 {
 		abortRatio = DefaultAbortThresholdRatio
 	}
-	if in.TotalActive > 0 && (in.MissingCount > abortCount || ratio > abortRatio) {
+	if in.TotalActive > 0 && (in.MissingCount >= abortCount || ratio >= abortRatio) {
 		return DeleteSafetyDecision{
 			Action:       DeleteActionFuseAbort,
 			TrippedLayer: "mapping_empty_ratio",
 			Reason: fmt.Sprintf(
-				"第三层突空熔断：缺失 %d/%d（%.1f%%）超过阈值（数量>%d 或比例>%.0f%%），已立即中止同步",
+				"第三层突空熔断：缺失 %d/%d（%.1f%%）达到或超过阈值（数量>=%d 或比例>=%.0f%%），已立即中止同步",
 				in.MissingCount, in.TotalActive, ratio*100, abortCount, abortRatio*100,
 			),
 			MissingRatio: ratio,
 		}
 	}
 
-	// 第二层：批量删片阈值熔断（超过 DeleteBatchFuseCount 挂起待人工确认）
+	// 第二层：批量删片阈值熔断（达到或超过 DeleteBatchFuseCount 挂起待人工确认）
 	batchLimit := in.DeleteBatchFuseCount
 	if batchLimit <= 0 {
 		batchLimit = DefaultDeleteBatchFuseCount
 	}
 	pendingTotal := in.MissingCount + in.RecentDeletedCount
-	if pendingTotal > batchLimit {
+	if pendingTotal >= batchLimit {
 		return DeleteSafetyDecision{
 			Action:       DeleteActionSuspendApproval,
 			TrippedLayer: "batch_threshold",
 			Reason: fmt.Sprintf(
-				"第二层批量熔断：待删数量 %d 超过阈值 %d，已挂起等待人工确认",
+				"第二层批量熔断：待删数量 %d 达到或超过阈值 %d，已挂起等待人工确认",
 				pendingTotal, batchLimit,
 			),
 			MissingRatio: ratio,
@@ -746,6 +757,7 @@ type StrmConflict struct {
 // SyncItemInput 单条视频同步输入。
 type SyncItemInput struct {
 	Mapping       StrmMapping
+	KnownMappings []StrmMapping
 	OpenListPath  string
 	RemoteFileID  string
 	FileName      string
@@ -974,6 +986,9 @@ type SyncEngine struct {
 	onRefresh    func(ctx context.Context, embyPaths []string)
 	now          func() time.Time
 	listPageSize int
+
+	mappingsMu sync.RWMutex
+	mappings   map[string]StrmMapping
 }
 
 // SyncEngineOptions 配置 STRM 同步引擎依赖。
@@ -982,6 +997,7 @@ type SyncEngineOptions struct {
 	Store        StrmStore
 	OpenList     *OpenListClient
 	DirCache     *DirIndexCache
+	Mappings     []StrmMapping
 	OnRefresh    func(ctx context.Context, embyPaths []string)
 	Now          func() time.Time
 	ListPageSize int
@@ -1005,7 +1021,7 @@ func NewSyncEngine(opts SyncEngineOptions) *SyncEngine {
 	if pageSize <= 0 {
 		pageSize = 200
 	}
-	return &SyncEngine{
+	eng := &SyncEngine{
 		strmRoot:     opts.StrmRoot,
 		store:        store,
 		openlist:     opts.OpenList,
@@ -1013,7 +1029,46 @@ func NewSyncEngine(opts SyncEngineOptions) *SyncEngine {
 		onRefresh:    opts.OnRefresh,
 		now:          nowFn,
 		listPageSize: pageSize,
+		mappings:     make(map[string]StrmMapping, len(opts.Mappings)),
 	}
+	eng.RegisterMappings(opts.Mappings...)
+	return eng
+}
+
+// RegisterMappings 注册或更新已知的 STRM 映射，供跨映射清理与 Webhook 判定查询边界。
+func (s *SyncEngine) RegisterMappings(mappings ...StrmMapping) {
+	if len(mappings) == 0 {
+		return
+	}
+	s.mappingsMu.Lock()
+	defer s.mappingsMu.Unlock()
+	if s.mappings == nil {
+		s.mappings = make(map[string]StrmMapping, len(mappings))
+	}
+	for _, m := range mappings {
+		if id := strings.TrimSpace(m.ID); id != "" {
+			s.mappings[id] = m
+		}
+	}
+}
+
+func (s *SyncEngine) resolveMappingForID(mappingID string, current StrmMapping, extra []StrmMapping) (StrmMapping, bool) {
+	id := strings.TrimSpace(mappingID)
+	if id == "" {
+		return StrmMapping{}, false
+	}
+	for _, m := range extra {
+		if m.ID == id {
+			return m, true
+		}
+	}
+	if current.ID == id {
+		return current, true
+	}
+	s.mappingsMu.RLock()
+	m, ok := s.mappings[id]
+	s.mappingsMu.RUnlock()
+	return m, ok
 }
 
 func deriveLocalRelPath(mapping StrmMapping, openlistPath string) (string, error) {
@@ -1105,6 +1160,8 @@ func conflictSideMatches(s ConflictSide, storageID, remoteFileID, openlistPath s
 
 // SyncMediaItem 同步单条视频：检测跨盘冲突、无损路径迁移、原子写盘（哈希一致零冗余写入）。
 func (s *SyncEngine) SyncMediaItem(settings StrmSettings, in SyncItemInput) (SyncItemResult, error) {
+	s.RegisterMappings(in.Mapping)
+	s.RegisterMappings(in.KnownMappings...)
 	normPath, err := NormalizeOpenListPath(in.OpenListPath)
 	if err != nil {
 		return SyncItemResult{}, err
@@ -1268,17 +1325,25 @@ func (s *SyncEngine) SyncMediaItem(settings StrmSettings, in SyncItemInput) (Syn
 		LastSeenAt:         s.now().UTC(),
 	})
 
-	// 路径变更无损同步：清理旧 `.strm` 残余
+	// 路径变更无损同步：清理旧 `.strm` 残余（按旧映射查找边界，缺失旧映射时仅删目标文件不删空目录）
 	if oldLocalRel != "" {
-		_, _, _ = CleanupDeletedStrmArtifacts(s.strmRoot, in.Mapping.LocalSubpath, oldLocalRel, true)
+		if oldMap, ok := s.resolveMappingForID(relocatedOld.MappingID, in.Mapping, in.KnownMappings); ok {
+			_, _, _ = CleanupDeletedStrmArtifacts(s.strmRoot, oldMap.LocalSubpath, oldLocalRel, true, true)
+		} else {
+			_, _, _ = CleanupDeletedStrmArtifacts(s.strmRoot, "", oldLocalRel, true, false)
+		}
 	}
-	// replace 裁决：停用并清理被替换的旧 `.strm`
+	// replace 裁决：停用并清理被替换的旧 `.strm`（按 old.MappingID 查找旧映射 LocalSubpath，防跨映射越界清理）
 	for _, old := range displaced {
 		if old.ID == saved.ID {
 			continue
 		}
 		if !strings.EqualFold(old.LocalStrmPath, targetRel) {
-			_, _, _ = CleanupDeletedStrmArtifacts(s.strmRoot, in.Mapping.LocalSubpath, old.LocalStrmPath, true)
+			if oldMap, ok := s.resolveMappingForID(old.MappingID, in.Mapping, in.KnownMappings); ok {
+				_, _, _ = CleanupDeletedStrmArtifacts(s.strmRoot, oldMap.LocalSubpath, old.LocalStrmPath, true, true)
+			} else {
+				_, _, _ = CleanupDeletedStrmArtifacts(s.strmRoot, "", old.LocalStrmPath, true, false)
+			}
 		}
 		s.store.MarkEntriesStatus(settings.AccountID, []string{old.ID}, "deleted_local")
 	}
@@ -1313,6 +1378,7 @@ func (s *SyncEngine) ResolveConflict(accountID, conflictID, resolution string) (
 
 // ReconcileMapping 执行单映射全量/增量扫描，集成目录环境特征跳过与三层防误删闸门。
 func (s *SyncEngine) ReconcileMapping(ctx context.Context, settings StrmSettings, mapping StrmMapping, forceRefresh bool) ReconcileResult {
+	s.RegisterMappings(mapping)
 	res := ReconcileResult{MappingID: mapping.ID}
 	startDir, err := NormalizeOpenListPath(mapping.OpenListPath)
 	if err != nil {
@@ -1617,9 +1683,19 @@ func (s *SyncEngine) HandleEmbyWebhook(ctx context.Context, settings StrmSetting
 	if ev == nil {
 		return http.StatusOK, DeleteSafetyDecision{Action: DeleteActionAllow}, nil
 	}
+	s.RegisterMappings(mappings...)
+	matchedMappingID := ""
+	normItemPath := strings.ReplaceAll(strings.TrimSpace(ev.ItemPath), "\\", "/")
+	for _, m := range mappings {
+		prefix := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(m.EmbyPathPrefix), "\\", "/"), "/")
+		if prefix != "" && (normItemPath == prefix || strings.HasPrefix(normItemPath, prefix+"/")) {
+			matchedMappingID = m.ID
+			break
+		}
+	}
 	decision = EvaluateDeleteSafety(DeleteSafetyInput{
 		StrmRoot:             s.strmRoot,
-		TotalActive:          len(s.store.ListActiveEntries(settings.AccountID, "")),
+		TotalActive:          len(s.store.ListActiveEntries(settings.AccountID, matchedMappingID)),
 		MissingCount:         1,
 		DeleteBatchFuseCount: settings.DeleteBatchFuseCount,
 		AbortThresholdCount:  settings.AbortThresholdCount,
@@ -1631,6 +1707,5 @@ func (s *SyncEngine) HandleEmbyWebhook(ctx context.Context, settings StrmSetting
 	if s.onRefresh != nil {
 		s.onRefresh(ctx, []string{ev.ItemPath})
 	}
-	_ = mappings
 	return http.StatusOK, decision, nil
 }

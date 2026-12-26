@@ -1,6 +1,6 @@
 # Mediary Scout v2 (巡影 v2)
 
-Self-hosted, agent-driven multi-drive media library rewritten as a **single static Go binary + in-memory hot engine + embedded Preact SPA** (~22 MB Docker image, zero Node.js runtime).
+Self-hosted, agent-driven multi-drive media library rewritten as a **single static Go binary + in-memory hot engine + embedded Preact SPA** (~35.5 MB Docker image, zero Node.js runtime).
 
 ## Key Highlights
 

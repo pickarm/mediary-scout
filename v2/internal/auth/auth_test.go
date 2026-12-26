@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -371,5 +373,86 @@ func TestCookieSecureAndSafeNextAndMasterSecret(t *testing.T) {
 	}
 	if _, err := ResolveMasterSecret("", "", ""); err == nil {
 		t.Fatal("全空时应返回错误")
+	}
+}
+
+func TestSessionCacheClearConcurrent(t *testing.T) {
+	cache := NewSessionCache(time.Minute)
+	exp := time.Now().Add(time.Hour)
+	for i := 0; i < 64; i++ {
+		cache.Set(SessionEntry{SessionID: "sess_" + strconv.Itoa(i), AccountID: "acct", ExpiresAt: exp})
+	}
+	if cache.Len() != 64 {
+		t.Fatalf("预期缓存 64 条，实际 %d", cache.Len())
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				cache.Set(SessionEntry{SessionID: "s_" + strconv.Itoa(id) + "_" + strconv.Itoa(i), AccountID: "acct", ExpiresAt: exp})
+				_, _ = cache.Get("s_" + strconv.Itoa(id) + "_" + strconv.Itoa(i))
+				if i%10 == 0 {
+					cache.Clear()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	cache.Clear()
+	if cache.Len() != 0 {
+		t.Fatalf("Clear 后缓存应归零，实际 %d", cache.Len())
+	}
+}
+
+func TestBuildThrottleKeyProxyTrustAndAntiSpoof(t *testing.T) {
+	// 1. 公网直连伪造 X-Forwarded-For / CF-Connecting-IP 不得绕过限流
+	th := NewLoginThrottle(WithMaxFailures(5), WithLockBounds(time.Minute, time.Minute))
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+		req.RemoteAddr = "203.0.113.9:54321"
+		req.Header.Set("X-Forwarded-For", "198.51.100."+strconv.Itoa(i+1))
+		req.Header.Set("CF-Connecting-IP", "198.51.100."+strconv.Itoa(i+100))
+		key := BuildThrottleKey(req, "admin")
+		if key != "admin|203.0.113.9" {
+			t.Fatalf("公网直连应忽略伪造转发头，期望 admin|203.0.113.9，实际 %s", key)
+		}
+		th.RecordFailure(key, now)
+	}
+	// 第 6 次继续换伪造 X-Forwarded-For 依然被同一个真实 RemoteAddr 桶拦截
+	spoofedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	spoofedReq.RemoteAddr = "203.0.113.9:60000"
+	spoofedReq.Header.Set("X-Forwarded-For", "1.2.3.4")
+	if v := th.Check(BuildThrottleKey(spoofedReq, "admin"), now.Add(5*time.Second)); v.Allowed {
+		t.Fatal("公网直连伪造 X-Forwarded-For 绕过了登录限流")
+	}
+
+	// 2. 本地回环与私网反代地址才采信转发头
+	for _, proxyAddr := range []string{"127.0.0.1:4321", "[::1]:4321", "172.18.0.2:4321", "192.168.1.2:4321", "10.0.0.5:4321"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+		req.RemoteAddr = proxyAddr
+		req.Header.Set("X-Forwarded-For", "198.51.100.77, 10.0.0.1")
+		if got := BuildThrottleKey(req, "owner"); got != "owner|198.51.100.77" {
+			t.Fatalf("可信反代 %s 应采信 X-Forwarded-For，实际 %s", proxyAddr, got)
+		}
+	}
+
+	// 3. 显式开启 trustProxy 时允许公网边缘反代（如 Cloudflare）采信 CF-Connecting-IP
+	cfReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	cfReq.RemoteAddr = "173.245.48.1:443"
+	cfReq.Header.Set("CF-Connecting-IP", "198.51.100.88")
+	if got := BuildThrottleKeyWithTrust(cfReq, "owner", true); got != "owner|198.51.100.88" {
+		t.Fatalf("显式 trustProxy=true 应采信 CF-Connecting-IP，实际 %s", got)
+	}
+
+	// 4. 畸形转发头安全回退到 RemoteAddr
+	badHdr := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	badHdr.RemoteAddr = "127.0.0.1:4321"
+	badHdr.Header.Set("X-Forwarded-For", "not-an-ip")
+	if got := BuildThrottleKey(badHdr, "owner"); got != "owner|127.0.0.1" {
+		t.Fatalf("畸形转发头应回退 RemoteAddr，实际 %s", got)
 	}
 }

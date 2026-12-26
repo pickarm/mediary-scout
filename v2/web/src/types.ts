@@ -26,6 +26,44 @@ export interface DriveBrandMeta {
   configSchema?: ConfigFieldSchema[];
 }
 
+export interface BoundDriveInfo {
+  id?: string;
+  provider: string;
+  label?: string;
+  uid?: string;
+  status?: string;
+  bound?: boolean;
+  hasCredential?: boolean;
+  updatedAt?: string;
+}
+
+export interface SettingsValuesResponse {
+  values?: Record<string, unknown>;
+  drives?: BoundDriveInfo[] | Record<string, BoundDriveInfo>;
+}
+
+export interface QRSessionResponse {
+  provider?: string;
+  sessionId?: string;
+  uid?: string;
+  imageUrl?: string;
+  imageData?: string;
+  qrContent?: string;
+  userCode?: string;
+  verificationUrl?: string;
+  expiresAt?: string;
+  message?: string;
+}
+
+export interface QRPollResponse {
+  status: "waiting" | "scanned" | "confirmed" | "expired" | "error" | string;
+  uid?: string;
+  label?: string;
+  message?: string;
+  bound?: boolean;
+  error?: string;
+}
+
 export interface PluginMeta {
   id: string;
   kind: string;
@@ -143,16 +181,64 @@ export interface WallResult {
   etag?: string;
 }
 
+export interface TMDBSeasonSummary {
+  seasonNumber: number;
+  episodeCount: number;
+  latestAiredEpisode?: number;
+}
+
+export interface TMDBCastMember {
+  id?: number;
+  name: string;
+  character?: string;
+  profilePath?: string;
+}
+
+export interface TMDBEpisodePointer {
+  seasonNumber: number;
+  episodeNumber: number;
+}
+
+export interface TMDBShowDetail {
+  id?: number;
+  tmdbId?: number;
+  mediaType?: string;
+  name?: string;
+  title?: string;
+  originalName?: string;
+  originalTitle?: string;
+  firstAirDate?: string;
+  releaseDate?: string;
+  year?: number;
+  numberOfEpisodes?: number;
+  overview?: string;
+  posterPath?: string;
+  backdropPath?: string;
+  lastEpisodeToAir?: TMDBEpisodePointer | null;
+  seasons?: TMDBSeasonSummary[];
+  genres?: number[];
+  genreNames?: string[];
+  originCountry?: string[];
+  voteAverage?: number | null;
+  runtime?: number | null;
+  cast?: TMDBCastMember[];
+  creators?: string[];
+}
+
 export interface SearchResultItem {
   tmdbId: number;
   mediaType: string;
   title: string;
   originalTitle?: string;
   year?: number;
+  releaseDate?: string;
   overview?: string;
   posterPath?: string;
+  backdropPath?: string;
   voteAverage?: number;
+  voteCount?: number;
   inLibrary?: boolean;
+  seasons?: TMDBSeasonSummary[];
 }
 
 export interface ActivityJob {
@@ -180,8 +266,10 @@ export interface NotificationItem {
   id: string;
   title?: string;
   message?: string;
+  content?: string;
   level?: string;
   kind?: string;
+  category?: string;
   read?: boolean;
   createdAt?: string;
 }
@@ -258,13 +346,32 @@ export interface SSEEvent {
 }
 
 export interface UpdateStatus {
+  status?: "available" | "latest" | "unknown" | "offline" | "disabled" | "unreachable" | string;
+  state?: string;
   currentVersion?: string;
   currentCommit?: string;
-  latestVersion?: string;
-  latestCommit?: string;
-  hasUpdate?: boolean;
+  remoteVersion?: string;
+  remoteCommit?: string;
+  remoteDigest?: string;
+  manifestDigest?: string;
+  remoteCreatedAt?: string;
+  updateCommand?: string;
+  compareUrl?: string;
+  reason?: string;
   checkedAt?: string;
   message?: string;
+  remote?: {
+    ok?: boolean;
+    checkedAt?: string;
+    version?: string;
+    commit?: string;
+    manifestDigest?: string;
+    fullRef?: string;
+  };
+  // 向后兼容字段
+  hasUpdate?: boolean;
+  latestVersion?: string;
+  latestCommit?: string;
 }
 
 export interface ChatMessage {
@@ -274,4 +381,50 @@ export interface ChatMessage {
   content: string;
   createdAt: string;
   archived?: boolean;
+  conversationId?: string;
+  toolHint?: string;
+}
+
+export interface CheckinLogRecord {
+  id?: string;
+  channel: string;
+  checkinDate?: string;
+  status: string;
+  rewardSummary?: string;
+  errorMessage?: string;
+  manualExternalUrl?: string;
+  blockedByRiskPolicy?: boolean;
+}
+
+export interface CheckinChannelMeta {
+  id: string;
+  label: string;
+  description?: string;
+  automationPolicy?: string;
+  enabled?: boolean;
+  configured?: boolean;
+  todayStatus?: string;
+  riskNotice?: string;
+  manualExternalUrl?: string;
+}
+
+export interface CheckinCalendarDay {
+  date: string;
+  entries?: Record<string, CheckinLogRecord | null>;
+  status?: string;
+  channels?: string[];
+  label?: string;
+}
+
+export interface CheckinCalendarView {
+  days?: number;
+  timeZone?: string;
+  todayDate?: string;
+  channels?: CheckinChannelMeta[];
+  dates?: CheckinCalendarDay[];
+  summary?: {
+    totalSuccessToday?: number;
+    enabledCount?: number;
+    streakDaysByChannel?: Record<string, number>;
+  };
 }

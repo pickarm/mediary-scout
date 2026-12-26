@@ -41,7 +41,8 @@ var (
 		117: true,
 		118: true,
 	}
-	guangYaShareURLRe = regexp.MustCompile(`^https?://(?:www\.)?guangyapan\.com/s/([0-9A-Za-z_-]+)/?(?:\?|$)`)
+	guangYaShareURLRe         = regexp.MustCompile(`^https?://(?:www\.)?guangyapan\.com/s/([0-9A-Za-z_-]+)/?(?:\?|$)`)
+	guangYaTokenExpiredTextRe = regexp.MustCompile(`(?i)invalid_grant|invalid.?refresh.?token|refresh.?token.*(?:expired|invalid|revoked)|token.*(?:expired|invalid|revoked)|令牌失效|令牌过期|刷新令牌无效|重新登录`)
 )
 
 // GuangYaTokens 光鸭云盘 OAuth 凭据对及绑定设备标识。
@@ -116,6 +117,53 @@ func (d *GuangYaDriver) SetOnTokensRefreshed(cb GuangYaRefreshCallback) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onTokensRefreshed = cb
+}
+
+// ResetAuthTokens 供重登或换号时显式更新权威令牌并推进代次；不传 tokens 时清除该账号内存状态。
+func (d *GuangYaDriver) ResetAuthTokens(accountKey string, tokens ...GuangYaTokens) {
+	key := strings.TrimSpace(accountKey)
+	if key == "" {
+		return
+	}
+	var next GuangYaTokens
+	hasNext := false
+	if len(tokens) > 0 {
+		t := tokens[0]
+		t.AccessToken = strings.TrimSpace(t.AccessToken)
+		t.RefreshToken = strings.TrimSpace(t.RefreshToken)
+		t.DeviceID = strings.TrimSpace(t.DeviceID)
+		if t.AccessToken != "" || t.RefreshToken != "" {
+			if t.DeviceID == "" {
+				t.DeviceID = generateGuangYaDeviceID()
+			}
+			next = t
+			hasNext = true
+		}
+	}
+
+	d.mu.Lock()
+	if !hasNext {
+		delete(d.authStates, key)
+		d.mu.Unlock()
+		return
+	}
+	state, ok := d.authStates[key]
+	if !ok {
+		d.authStates[key] = &guangYaAuthState{
+			gen:     1,
+			initial: next,
+			tokens:  next,
+		}
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Unlock()
+
+	state.mu.Lock()
+	state.initial = next
+	state.tokens = next
+	state.gen++
+	state.mu.Unlock()
 }
 
 // Meta 返回光鸭云盘品牌静态能力声明。
@@ -947,12 +995,8 @@ func (d *GuangYaDriver) currentAuthTokens(accountKey string, supplied GuangYaTok
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	// 如果调用方显式传入了与旧初始凭据及当前权威凭据都不同的新凭据（如重新扫码绑定），则切换代次
-	if !sameGuangYaTokens(supplied, state.initial) && !sameGuangYaTokens(supplied, state.tokens) {
-		state.initial = supplied
-		state.tokens = supplied
-		state.gen++
-	}
+	// 始终以内存权威最新令牌为准，禁止普通调用方凭历史旧令牌（如 v1->v2->v3 中的 v2）反向覆盖回退；
+	// 重登/换号需显式调用 ResetAuthTokens。
 	return state.tokens, state.gen
 }
 
@@ -967,23 +1011,29 @@ func (d *GuangYaDriver) refreshTokensCAS(ctx context.Context, accountKey string,
 	d.mu.Unlock()
 
 	state.mu.Lock()
-	defer state.mu.Unlock()
-
 	// 代次已推进或令牌已变更，说明其他并发请求已完成刷新，直接复用最新令牌
 	if state.gen != usedGen || !sameGuangYaTokens(state.tokens, usedTokens) {
-		return state.tokens, state.gen, nil
+		curTokens := state.tokens
+		curGen := state.gen
+		state.mu.Unlock()
+		return curTokens, curGen, nil
 	}
 	if strings.TrimSpace(state.tokens.RefreshToken) == "" {
-		return GuangYaTokens{}, state.gen, fmt.Errorf("%w: 光鸭缺少 refreshToken，无法续期", ErrAuthExpired)
+		curGen := state.gen
+		state.mu.Unlock()
+		return GuangYaTokens{}, curGen, fmt.Errorf("%w: 光鸭缺少 refreshToken，无法续期", ErrAuthExpired)
 	}
 
 	refreshed, err := d.exchangeRefreshToken(ctx, accountKey, state.tokens)
 	if err != nil {
-		return GuangYaTokens{}, state.gen, err
+		curGen := state.gen
+		state.mu.Unlock()
+		return GuangYaTokens{}, curGen, err
 	}
 	state.tokens = refreshed
 	state.gen++
 	newGen := state.gen
+	state.mu.Unlock()
 
 	d.mu.Lock()
 	cb := d.onTokensRefreshed
@@ -992,6 +1042,23 @@ func (d *GuangYaDriver) refreshTokensCAS(ctx context.Context, accountKey string,
 		cb(accountKey, refreshed)
 	}
 	return refreshed, newGen, nil
+}
+
+func isGuangYaRefreshAuthExpired(statusCode int, body map[string]any) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusUnauthorized && statusCode != http.StatusForbidden {
+		return false
+	}
+	errCode := strings.ToLower(strings.TrimSpace(guangYaString(body["error"])))
+	switch errCode {
+	case "invalid_grant", "invalid_token", "expired_token", "unauthorized", "unauthorized_client":
+		return true
+	}
+	if envCode, hasCode := parseGuangYaEnvelopeCode(body["code"]); hasCode && guangYaAuthExpiredCodes[envCode] {
+		return true
+	}
+	desc := guangYaString(body["error_description"])
+	msg := guangYaString(body["msg"])
+	return guangYaTokenExpiredTextRe.MatchString(desc) || guangYaTokenExpiredTextRe.MatchString(msg)
 }
 
 func (d *GuangYaDriver) exchangeRefreshToken(ctx context.Context, accountKey string, current GuangYaTokens) (GuangYaTokens, error) {
@@ -1021,13 +1088,17 @@ func (d *GuangYaDriver) exchangeRefreshToken(ctx context.Context, accountKey str
 
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return GuangYaTokens{}, fmt.Errorf("%w: 光鸭刷新响应不是合法 JSON（HTTP %d）", ErrAuthExpired, resp.StatusCode)
+		// 非 JSON 响应（如 5xx/429/HTML 网关错误页）属于临时故障，绝不包装 ErrAuthExpired 误冻结账号
+		return GuangYaTokens{}, fmt.Errorf("光鸭刷新响应不是合法 JSON（HTTP %d），请稍后重试", resp.StatusCode)
 	}
 	accessToken := guangYaString(body["access_token"])
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || accessToken == "" {
 		errMsg := guangYaString(body["error"])
 		desc := guangYaString(body["error_description"])
-		return GuangYaTokens{}, fmt.Errorf("%w: 光鸭刷新令牌失败（%s %s）", ErrAuthExpired, errMsg, desc)
+		if isGuangYaRefreshAuthExpired(resp.StatusCode, body) {
+			return GuangYaTokens{}, fmt.Errorf("%w: 光鸭刷新令牌失败（HTTP %d %s %s）", ErrAuthExpired, resp.StatusCode, errMsg, desc)
+		}
+		return GuangYaTokens{}, fmt.Errorf("光鸭刷新令牌临时失败（HTTP %d %s %s）", resp.StatusCode, errMsg, desc)
 	}
 	nextRefresh := guangYaString(body["refresh_token"])
 	if nextRefresh == "" {
@@ -1105,7 +1176,7 @@ func (d *GuangYaDriver) postAPIWithEnvelope(ctx context.Context, cred, path stri
 		}
 
 		msg := guangYaString(top["msg"])
-		if isOKHTTP && (!hasCode || code == 0) && (msg == "" || strings.EqualFold(msg, "success")) {
+		if isOKHTTP && (!hasCode || code == 0) && (msg == "" || strings.EqualFold(msg, "success") || strings.EqualFold(msg, "ok")) {
 			return top["data"], top, nil
 		}
 		if hasCode && code != 0 {

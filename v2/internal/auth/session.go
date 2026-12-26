@@ -4,7 +4,9 @@ import (
 	"errors"
 	"hash/fnv"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -126,6 +128,19 @@ func (c *SessionCache) InvalidateAccount(accountID string) {
 				delete(sh.entries, k)
 			}
 		}
+		sh.mu.Unlock()
+	}
+}
+
+// Clear 并发安全地清空全部分片中的会话缓存（用于老库迁移重载或密钥轮换等场景）。
+func (c *SessionCache) Clear() {
+	if c == nil {
+		return
+	}
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		sh.entries = make(map[string]SessionEntry)
 		sh.mu.Unlock()
 	}
 }
@@ -416,21 +431,72 @@ func NormalizeThrottleKey(key string) string {
 	return boundedThrottlePart(trimmed[:sep]) + "|" + boundedThrottlePart(trimmed[sep+1:])
 }
 
+func extractRemoteIP(remoteAddr string) (string, netip.Addr, bool) {
+	ra := strings.TrimSpace(remoteAddr)
+	if ra == "" {
+		return "unknown", netip.Addr{}, false
+	}
+	host := ra
+	if h, _, err := net.SplitHostPort(ra); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(ra, "[]")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		u := addr.Unmap()
+		return u.String(), u, true
+	}
+	return host, netip.Addr{}, false
+}
+
+func isTrustedProxyAddr(addr netip.Addr, valid bool) bool {
+	if !valid {
+		return false
+	}
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+}
+
+func extractForwardedIP(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if comma := strings.IndexByte(s, ','); comma >= 0 {
+		s = strings.TrimSpace(s[:comma])
+	}
+	if s == "" {
+		return "", false
+	}
+	host := s
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		host = h
+	} else {
+		host = strings.Trim(s, "[]")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String(), true
+	}
+	return "", false
+}
+
 // BuildThrottleKey 从 HTTP 请求与用户名组装限流键（username|ip，保留用户名大小写语义）。
+// 仅当 r.RemoteAddr 为回环或私网/链路本地反代地址时才采信转发头，公网直连强制忽略伪造的转发头。
 func BuildThrottleKey(r *http.Request, identity string) string {
+	return BuildThrottleKeyWithTrust(r, identity, false)
+}
+
+// BuildThrottleKeyWithTrust 根据可信代理开关从 HTTP 请求与用户名组装限流键。
+// 当 trustProxy 为 true 或 r.RemoteAddr 属于回环/私网地址时采信 CF-Connecting-IP / X-Forwarded-For，否则固定使用 RemoteAddr 的 IP。
+func BuildThrottleKeyWithTrust(r *http.Request, identity string, trustProxy bool) string {
 	ip := "unknown"
 	if r != nil {
-		if cf := strings.TrimSpace(r.Header.Get("cf-connecting-ip")); cf != "" {
-			ip = cf
-		} else if xff := strings.TrimSpace(r.Header.Get("x-forwarded-for")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if first != "" {
-				ip = first
-			}
-		} else if ra := strings.TrimSpace(r.RemoteAddr); ra != "" {
-			ip = ra
-			if idx := strings.LastIndex(ra, ":"); idx > 0 && !strings.Contains(ra[idx+1:], "]") {
-				ip = strings.Trim(ra[:idx], "[]")
+		remoteIP, parsedAddr, ok := extractRemoteIP(r.RemoteAddr)
+		ip = remoteIP
+		if trustProxy || isTrustedProxyAddr(parsedAddr, ok) {
+			if cf, valid := extractForwardedIP(r.Header.Get("cf-connecting-ip")); valid {
+				ip = cf
+			} else if xff, valid := extractForwardedIP(r.Header.Get("x-forwarded-for")); valid {
+				ip = xff
 			}
 		}
 	}

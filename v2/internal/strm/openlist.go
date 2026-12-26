@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -313,35 +314,35 @@ func RedactOpenListSecrets(text string, secrets []string) string {
 	return redactCommonAuthPatterns(out)
 }
 
+var reOpenListBearer = regexp.MustCompile(`(?i)(bearer\s+)([^\s"';,}\]]+)`)
+
 func redactCommonAuthPatterns(s string) string {
-	// 轻量脱敏常见 Bearer 与查询参数令牌，避免引入昂贵复杂正则。
-	lower := strings.ToLower(s)
-	if idx := strings.Index(lower, "bearer "); idx >= 0 {
-		start := idx + len("bearer ")
-		end := start
-		for end < len(s) && !strings.ContainsRune(" \t\r\n,;'\"}]", rune(s[end])) {
-			end++
-		}
-		if end > start {
-			s = s[:start] + "[REDACTED]" + s[end:]
-		}
-	}
+	// 循环脱敏文本中全部 Bearer 令牌以及查询参数中的敏感字段。
+	s = reOpenListBearer.ReplaceAllString(s, "${1}[REDACTED]")
 	for _, key := range []string{"token=", "password=", "pwd=", "access_token=", "secret="} {
-		for {
-			l := strings.ToLower(s)
-			pos := strings.Index(l, key)
-			if pos < 0 {
+		offset := 0
+		for offset < len(s) {
+			l := strings.ToLower(s[offset:])
+			rel := strings.Index(l, key)
+			if rel < 0 {
 				break
 			}
+			pos := offset + rel
 			valStart := pos + len(key)
 			if strings.HasPrefix(s[valStart:], "[REDACTED]") {
-				break
+				offset = valStart + len("[REDACTED]")
+				continue
 			}
 			valEnd := valStart
-			for valEnd < len(s) && !strings.ContainsRune("&# \t\r\n", rune(s[valEnd])) {
+			for valEnd < len(s) && !strings.ContainsRune("&# \t\r\n,;'\"}]", rune(s[valEnd])) {
 				valEnd++
 			}
+			if valEnd == valStart {
+				offset = valStart
+				continue
+			}
 			s = s[:valStart] + "[REDACTED]" + s[valEnd:]
+			offset = valStart + len("[REDACTED]")
 		}
 	}
 	return s

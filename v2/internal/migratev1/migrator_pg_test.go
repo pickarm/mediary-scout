@@ -564,6 +564,13 @@ func TestFullEndToEndMigrationAndReadOnlyGuarantee(t *testing.T) {
 	if err != nil {
 		t.Fatalf("插入账号失败: %v", err)
 	}
+	_, err = pool.Exec(ctx, `
+		INSERT INTO public.sessions (id, account_id, expires_at, created_at) VALUES
+		('sess_v1_01', 'acct_owner', '2026-12-31T00:00:00Z', $1)
+	`, nowISO)
+	if err != nil {
+		t.Fatalf("插入 sessions 失败: %v", err)
+	}
 
 	// 全局设置（验证 session_secret 逐字节保留）
 	const sessionSecret = "v1-raw-session-secret-0011223344==\nwith-special-bytes"
@@ -841,6 +848,19 @@ func TestFullEndToEndMigrationAndReadOnlyGuarantee(t *testing.T) {
 	}
 	if len(res1.Warnings) == 0 {
 		t.Fatalf("期望存在孤儿数据中文告警，实际为空")
+	}
+
+	// 校验 session 统一写入 account_id='' 且保留全部关键字段
+	var gotSessAcct, gotSessID, gotSessExp string
+	if err := pool.QueryRow(ctx, `
+		SELECT val->>'accountId', val->>'sessionId', val->>'expiresAt'
+		FROM xunying_v2.kv_cache
+		WHERE ns='session' AND account_id='' AND k='sess_v1_01'
+	`).Scan(&gotSessAcct, &gotSessID, &gotSessExp); err != nil {
+		t.Fatalf("查询迁移后 session 失败: %v", err)
+	}
+	if gotSessAcct != "acct_owner" || gotSessID != "sess_v1_01" || gotSessExp != "2026-12-31T00:00:00Z" {
+		t.Fatalf("迁移后 session 字段不符: acct=%q sid=%q exp=%q", gotSessAcct, gotSessID, gotSessExp)
 	}
 
 	// 校验 session_secret 逐字节一致

@@ -392,3 +392,105 @@ func TestUpdateHoldControllerEndpoints(t *testing.T) {
 		t.Fatalf("解除 hold 失败: code=%d active=%v", recRel.Code, ctrl.IsHoldActive())
 	}
 }
+
+func TestGHCRSingleflightCallerCancelAndPanicRecovery(t *testing.T) {
+	// 1. 首个请求取消不得连累共享同一 Singleflight 的后续并发等待者
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": "tok"})
+		case "/v2/pickarm/mediary-scout/manifests/latest":
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"config": map[string]string{"digest": testCfgDigest},
+			})
+		case "/v2/pickarm/mediary-scout/blobs/" + testCfgDigest:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"config": map[string]any{
+					"Labels": map[string]string{"org.opencontainers.image.revision": testNewCommit},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	checker := NewImageUpdateChecker(ImageUpdateCheckerOptions{
+		BuildCommit:       testOldCommit,
+		AllowInsecureHTTP: true,
+		RegistryScheme:    "http",
+		TotalBudget:       5 * time.Second,
+		HTTPClient: &http.Client{
+			Transport: &rewriteHostTransport{targets: map[string]string{"ghcr.io": srv.URL}},
+		},
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	res1Ch := make(chan RemoteImageStatus, 1)
+	res2Ch := make(chan RemoteImageStatus, 1)
+
+	go func() { res1Ch <- checker.Check(ctx1, CheckOptions{Force: true}) }()
+	<-entered
+	go func() { res2Ch <- checker.Check(context.Background(), CheckOptions{}) }()
+	time.Sleep(15 * time.Millisecond)
+
+	// 取消首个调用方
+	cancel1()
+	res1 := <-res1Ch
+	if res1.OK {
+		t.Fatalf("已取消的首个调用方不应返回成功: %+v", res1)
+	}
+	close(release)
+	res2 := <-res2Ch
+	if !res2.OK || res2.Commit != testNewCommit {
+		t.Fatalf("首个调用方取消不应连累并发等待者，期望拿到 %s，实际: %+v", testNewCommit, res2)
+	}
+
+	// 2. 后台协程发生 panic 时必须释放 inFlight 并关闭 done，绝不死锁
+	var shouldPanic atomic.Bool
+	shouldPanic.Store(true)
+	panicChecker := NewImageUpdateChecker(ImageUpdateCheckerOptions{
+		BuildCommit:       testOldCommit,
+		AllowInsecureHTTP: true,
+		RegistryScheme:    "http",
+		TotalBudget:       3 * time.Second,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if shouldPanic.Load() {
+					panic("simulated transport panic")
+				}
+				return (&rewriteHostTransport{targets: map[string]string{"ghcr.io": srv.URL}}).RoundTrip(req)
+			}),
+		},
+	})
+
+	doneCh := make(chan RemoteImageStatus, 1)
+	go func() {
+		doneCh <- panicChecker.Check(context.Background(), CheckOptions{Force: true})
+	}()
+	select {
+	case r := <-doneCh:
+		if r.OK {
+			t.Fatalf("panic 场景应返回失败状态，实际: %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Singleflight 发生 panic 后未关闭 done 导致永久死锁")
+	}
+
+	// 恢复正常传输后再次检查应立即成功，证明 inFlight 已被清理
+	shouldPanic.Store(false)
+	okRes := panicChecker.Check(context.Background(), CheckOptions{Force: true})
+	if !okRes.OK || okRes.Commit != testNewCommit {
+		t.Fatalf("panic 恢复后再次查询失败: %+v", okRes)
+	}
+}

@@ -149,9 +149,6 @@ var (
 		".flv": true, ".ts": true, ".m2ts": true, ".rmvb": true, ".webm": true,
 		".iso": true, ".mpg": true, ".mpeg": true, ".m4v": true,
 	}
-	pan115LifeSubtitleExts = map[string]bool{
-		".srt": true, ".ass": true, ".ssa": true, ".sub": true, ".vtt": true, ".sup": true,
-	}
 )
 
 // Pan115LifeRateLimitError 表示 115 生活事件接口触发 405/429/WAF/合规校验拦截。
@@ -529,7 +526,7 @@ func wrapGuarded115Client(base *http.Client) *http.Client {
 	cp := *base
 	prevCheck := base.CheckRedirect
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := Guard115Host(req.URL.String()); err != nil {
+		if err := Guard115Request(req); err != nil {
 			return err
 		}
 		if prevCheck != nil {
@@ -813,6 +810,9 @@ func (c *Pan115LifeClient) requestAndParse(
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	if err := Guard115Request(req); err != nil {
+		return nil, err
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -820,9 +820,9 @@ func (c *Pan115LifeClient) requestAndParse(
 	}
 	defer resp.Body.Close()
 
-	// 二次确认最终响应 URL（防御某些自定义 RoundTripper 跳过 CheckRedirect）
-	if resp.Request != nil && resp.Request.URL != nil {
-		if guardErr := Guard115Host(resp.Request.URL.String()); guardErr != nil {
+	// 二次确认最终响应请求（防御某些自定义 RoundTripper 跳过 CheckRedirect 或重写 Host）
+	if resp.Request != nil {
+		if guardErr := Guard115Request(resp.Request); guardErr != nil {
 			return nil, guardErr
 		}
 	}
@@ -1627,6 +1627,10 @@ func (c *Pan115LifeSyncCoordinator) getCachedAncestors(dirID string) ([]Pan115Li
 }
 
 func (c *Pan115LifeSyncCoordinator) setCachedAncestors(dirID string, anc []Pan115LifeDirectoryAncestor) {
+	if len(anc) == 0 {
+		// 严禁把空/nil 结果写入永久负缓存或覆盖已有正常路径
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.ancestorCache[dirID]; !exists {
@@ -1636,10 +1640,6 @@ func (c *Pan115LifeSyncCoordinator) setCachedAncestors(dirID string, anc []Pan11
 			delete(c.ancestorCache, oldest)
 		}
 		c.ancestorCacheOrder = append(c.ancestorCacheOrder, dirID)
-	}
-	if anc == nil {
-		c.ancestorCache[dirID] = nil
-		return
 	}
 	cp := make([]Pan115LifeDirectoryAncestor, len(anc))
 	copy(cp, anc)
@@ -1663,6 +1663,10 @@ func (c *Pan115LifeSyncCoordinator) resolveAncestors(ctx context.Context, parent
 	fetched, err := fetcher.GetDirectoryAncestors(ctx, trimmed)
 	if err != nil {
 		return nil, err
+	}
+	if len(fetched) == 0 {
+		// 瞬时失败或接口返回 state:false 时不得写入永久负缓存
+		return nil, nil
 	}
 	c.setCachedAncestors(trimmed, fetched)
 	return fetched, nil
@@ -2116,8 +2120,14 @@ func (c *Pan115LifeSyncCoordinator) flushBucket(ctx context.Context, b *pan115Li
 		} else {
 			prepended := make([]string, 0, len(b.orderedKeys))
 			for _, k := range b.orderedKeys {
-				if _, dup := existing.eventsByKey[k]; !dup {
-					existing.eventsByKey[k] = b.eventsByKey[k]
+				oldEv, hasOld := b.eventsByKey[k]
+				if !hasOld {
+					continue
+				}
+				if curEv, dup := existing.eventsByKey[k]; dup {
+					existing.eventsByKey[k] = mergeMatchedLifeEvent(oldEv, curEv)
+				} else {
+					existing.eventsByKey[k] = oldEv
 					prepended = append(prepended, k)
 				}
 			}
@@ -2341,26 +2351,35 @@ func FlushLifeSyncBatch(
 						if !ok {
 							continue
 						}
-						openPrefix := normalizeLifePath(derived.OpenlistPath) + "/"
-						remotePrefix := derived.RemotePath + "/"
+						normDerivedOpen := normalizeLifePath(derived.OpenlistPath)
+						normDerivedRemote := normalizeLifePath(derived.RemotePath)
+						if normDerivedOpen == "/" || normDerivedRemote == "/" {
+							continue
+						}
+						openPrefix := normDerivedOpen + "/"
+						remotePrefix := normDerivedRemote + "/"
 						for _, e := range activeByMappingID[m.ID] {
 							eOpen := normalizeLifePath(e.OpenlistPath)
-							if eOpen == normalizeLifePath(derived.OpenlistPath) ||
+							eRemote := normalizeLifePath(e.RemotePath)
+							if eOpen == normDerivedOpen ||
 								strings.HasPrefix(eOpen, openPrefix) ||
-								e.RemotePath == derived.RemotePath ||
-								strings.HasPrefix(e.RemotePath, remotePrefix) {
+								eRemote == normDerivedRemote ||
+								strings.HasPrefix(eRemote, remotePrefix) {
 								pendingCloudDeletions[e.ID] = e
 							}
 						}
 					}
 				}
-				if matched.MatchedScanLedgerRow != nil && matched.MatchedScanLedgerRow.Path != "" {
-					scanPath := matched.MatchedScanLedgerRow.Path
-					scanPrefix := scanPath + "/"
-					for _, entries := range activeByMappingID {
-						for _, e := range entries {
-							if e.RemotePath == scanPath || strings.HasPrefix(e.RemotePath, scanPrefix) {
-								pendingCloudDeletions[e.ID] = e
+				if matched.MatchedScanLedgerRow != nil && strings.TrimSpace(matched.MatchedScanLedgerRow.Path) != "" {
+					scanPath := normalizeLifePath(matched.MatchedScanLedgerRow.Path)
+					if scanPath != "/" {
+						scanPrefix := scanPath + "/"
+						for _, entries := range activeByMappingID {
+							for _, e := range entries {
+								eRemote := normalizeLifePath(e.RemotePath)
+								if eRemote == scanPath || strings.HasPrefix(eRemote, scanPrefix) {
+									pendingCloudDeletions[e.ID] = e
+								}
 							}
 						}
 					}
@@ -2399,20 +2418,29 @@ func FlushLifeSyncBatch(
 					var dirPaths Pan115LifeDerivedPaths
 					var ok bool
 					if isSelfRoot {
-						remotePath := "/" + strings.TrimSpace(ev.FileName)
+						remotePath := ""
 						if strings.TrimSpace(m.RemoteRootPath) != "" {
 							remotePath = normalizeLifePath(m.RemoteRootPath)
+						} else if isSafeLifePathSegment(ev.FileName) {
+							remotePath = "/" + strings.TrimSpace(ev.FileName)
 						}
-						dirPaths = Pan115LifeDerivedPaths{
-							OpenlistPath:      normalizeLifePath(m.OpenlistPath),
-							ParentOpenlistDir: normalizeLifePath(m.OpenlistPath),
-							RemotePath:        remotePath,
+						if remotePath != "" && remotePath != "/" {
+							dirPaths = Pan115LifeDerivedPaths{
+								OpenlistPath:      normalizeLifePath(m.OpenlistPath),
+								ParentOpenlistDir: normalizeLifePath(m.OpenlistPath),
+								RemotePath:        remotePath,
+							}
+							ok = true
 						}
-						ok = true
 					} else {
 						dirPaths, ok = DeriveOpenlistPathsFor115Event(matched.Ancestors, ev.FileName, m)
 					}
 					if !ok {
+						continue
+					}
+
+					mappingBase := normalizeLifePath(m.OpenlistPath)
+					if !isWithinLifeBasePath(mappingBase, dirPaths.OpenlistPath) {
 						continue
 					}
 
@@ -2445,14 +2473,25 @@ func FlushLifeSyncBatch(
 						}
 
 						for _, it := range listing.Items {
+							if !isSafeLifePathSegment(it.Name) {
+								// OpenList 返回非法或含穿越片段的名称时立即拒绝，并置遍历不完整防止触发清理
+								traversalComplete = false
+								continue
+							}
+							safeName := strings.TrimSpace(it.Name)
 							if it.IsDir {
-								if isIgnoredLifeEntryName(it.Name) {
+								if isIgnoredLifeEntryName(safeName) {
+									continue
+								}
+								childOpen := joinLifePath(cur.openlistDir, safeName)
+								if !isWithinLifeBasePath(mappingBase, childOpen) {
+									traversalComplete = false
 									continue
 								}
 								if cur.depth < DefaultPan115LifeDirMaxDepth {
 									queue = append(queue, bfsNode{
-										openlistDir: joinLifePath(cur.openlistDir, it.Name),
-										remoteDir:   strings.TrimRight(cur.remoteDir, "/") + "/" + it.Name,
+										openlistDir: childOpen,
+										remoteDir:   strings.TrimRight(cur.remoteDir, "/") + "/" + safeName,
 										depth:       cur.depth + 1,
 									})
 								} else {
@@ -2460,17 +2499,21 @@ func FlushLifeSyncBatch(
 								}
 								continue
 							}
-							if isIgnoredLifeEntryName(it.Name) || !isLifeVideoFile(it.Name) {
+							if isIgnoredLifeEntryName(safeName) || !isLifeVideoFile(safeName) {
 								continue
 							}
 							if syncedVideos >= DefaultPan115LifeDirMaxVideos {
 								traversalComplete = false
 								break
 							}
-							videoOpen := joinLifePath(cur.openlistDir, it.Name)
-							videoRemote := strings.TrimRight(cur.remoteDir, "/") + "/" + it.Name
+							videoOpen := joinLifePath(cur.openlistDir, safeName)
+							if !isWithinLifeBasePath(mappingBase, videoOpen) {
+								traversalComplete = false
+								continue
+							}
+							videoRemote := strings.TrimRight(cur.remoteDir, "/") + "/" + safeName
 							if deps.SyncVideoItem != nil {
-								res, err := deps.SyncVideoItem(ctx, m, videoOpen, videoRemote, "", it.Name, it.Size)
+								res, err := deps.SyncVideoItem(ctx, m, videoOpen, videoRemote, "", safeName, it.Size)
 								if err != nil {
 									return outcome, err
 								}
@@ -2526,8 +2569,8 @@ func FlushLifeSyncBatch(
 							if err == nil && parentListing != nil && (!parentListing.HasTotal || len(parentListing.Items) >= parentListing.Total) {
 								existingSubdirs := make(map[string]bool)
 								for _, it := range parentListing.Items {
-									if it.IsDir {
-										existingSubdirs[it.Name] = true
+									if it.IsDir && isSafeLifePathSegment(it.Name) {
+										existingSubdirs[strings.TrimSpace(it.Name)] = true
 									}
 								}
 								parentNorm := normalizeLifePath(dirPaths.ParentOpenlistDir)
@@ -2696,18 +2739,44 @@ func FlushLifeSyncBatch(
 	return outcome, nil
 }
 
+// isSafeLifePathSegment 统一校验单个目录/文件名段，严防空串、当前/上级目录及分隔符/NUL 注入。
+func isSafeLifePathSegment(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return false
+	}
+	return !strings.ContainsAny(trimmed, "/\\\x00")
+}
+
+// isWithinLifeBasePath 校验目标路径是否严格位于基准前缀路径之下（含自身），严防跳出映射根目录。
+func isWithinLifeBasePath(basePath, candidatePath string) bool {
+	normBase := normalizeLifePath(basePath)
+	normCand := normalizeLifePath(candidatePath)
+	if normBase == "/" {
+		return strings.HasPrefix(normCand, "/")
+	}
+	return normCand == normBase || strings.HasPrefix(normCand, normBase+"/")
+}
+
 // DeriveOpenlistPathsFor115Event 根据 115 祖先链推导 OpenList 路径与远端路径，严防路径穿越。
 func DeriveOpenlistPathsFor115Event(
 	ancestors []Pan115LifeDirectoryAncestor,
 	fileName string,
 	mapping Pan115LifeStrmMapping,
 ) (Pan115LifeDerivedPaths, bool) {
-	trimmed := strings.TrimSpace(fileName)
-	if trimmed == "" || trimmed == "." || trimmed == ".." {
+	if !isSafeLifePathSegment(fileName) {
 		return Pan115LifeDerivedPaths{}, false
 	}
-	if strings.ContainsAny(trimmed, "/\\\x00") {
-		return Pan115LifeDerivedPaths{}, false
+	trimmed := strings.TrimSpace(fileName)
+
+	withoutRoot := ancestors
+	if len(ancestors) > 0 && ancestors[0].CID == "0" {
+		withoutRoot = ancestors[1:]
+	}
+	for _, a := range withoutRoot {
+		if !isSafeLifePathSegment(a.Name) {
+			return Pan115LifeDerivedPaths{}, false
+		}
 	}
 
 	remoteRootID := strings.TrimSpace(mapping.RemoteRootID)
@@ -2718,26 +2787,20 @@ func DeriveOpenlistPathsFor115Event(
 			if a.CID == remoteRootID {
 				foundByID = true
 				for _, seg := range ancestors[i+1:] {
-					if name := strings.TrimSpace(seg.Name); name != "" {
-						subDirs = append(subDirs, name)
+					if !isSafeLifePathSegment(seg.Name) {
+						return Pan115LifeDerivedPaths{}, false
 					}
+					subDirs = append(subDirs, strings.TrimSpace(seg.Name))
 				}
 				break
 			}
 		}
 	}
 
-	withoutRoot := ancestors
-	if len(ancestors) > 0 && ancestors[0].CID == "0" {
-		withoutRoot = ancestors[1:]
-	}
-
 	if !foundByID {
 		cloudNames := make([]string, 0, len(withoutRoot))
 		for _, a := range withoutRoot {
-			if name := strings.TrimSpace(a.Name); name != "" {
-				cloudNames = append(cloudNames, name)
-			}
+			cloudNames = append(cloudNames, strings.TrimSpace(a.Name))
 		}
 		cloudDir := "/"
 		if len(cloudNames) > 0 {
@@ -2756,9 +2819,13 @@ func DeriveOpenlistPathsFor115Event(
 		} else if strings.HasPrefix(cloudDir, normRoot+"/") {
 			rest := strings.TrimPrefix(cloudDir, normRoot+"/")
 			for _, seg := range strings.Split(rest, "/") {
-				if seg != "" {
-					subDirs = append(subDirs, seg)
+				if seg == "" {
+					continue
 				}
+				if !isSafeLifePathSegment(seg) {
+					return Pan115LifeDerivedPaths{}, false
+				}
+				subDirs = append(subDirs, seg)
 			}
 		} else {
 			return Pan115LifeDerivedPaths{}, false
@@ -2767,15 +2834,16 @@ func DeriveOpenlistPathsFor115Event(
 
 	parentRemoteSegs := make([]string, 0, len(withoutRoot)+1)
 	for _, a := range withoutRoot {
-		if name := strings.TrimSpace(a.Name); name != "" {
-			parentRemoteSegs = append(parentRemoteSegs, name)
-		}
+		parentRemoteSegs = append(parentRemoteSegs, strings.TrimSpace(a.Name))
 	}
 	parentRemoteSegs = append(parentRemoteSegs, trimmed)
 	remotePath := "/" + strings.Join(parentRemoteSegs, "/")
 
 	parentOpenlist := joinLifePath(mapping.OpenlistPath, subDirs...)
 	openlistPath := joinLifePath(parentOpenlist, trimmed)
+	if !isWithinLifeBasePath(mapping.OpenlistPath, parentOpenlist) || !isWithinLifeBasePath(mapping.OpenlistPath, openlistPath) {
+		return Pan115LifeDerivedPaths{}, false
+	}
 	rel := append(append([]string(nil), subDirs...), trimmed)
 
 	return Pan115LifeDerivedPaths{
@@ -2946,10 +3014,6 @@ func hasIgnoredLifeAncestor(ancestors []Pan115LifeDirectoryAncestor, fileName st
 
 func isLifeVideoFile(name string) bool {
 	return pan115LifeVideoExts[strings.ToLower(path.Ext(strings.TrimSpace(name)))]
-}
-
-func isLifeSubtitleFile(name string) bool {
-	return pan115LifeSubtitleExts[strings.ToLower(path.Ext(strings.TrimSpace(name)))]
 }
 
 func normalizeLifePath(raw string) string {
