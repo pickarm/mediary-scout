@@ -19,6 +19,7 @@
 3. **Emby/Jellyfin 审计红线**：物理拦截 `/Shows/Missing`；硬过滤 `Virtual`/`IsMissing`；PT 官组与 ASS/SSA/特效字幕永不自动删旧；演练模式双重 403 拦截与 `apiKey` 脱敏。
 4. **整理与 STRM 红线**：`autoAcquire` 默认关闭；整理永不删视频、不覆盖多版本；先重命名后刮削硬门禁；STRM 三层防误删双向删片与突空熔断。
 5. **双零报错底线**：变更后必须验证编译、测试、页面零报错与 `errors-*.jsonl` 严格 0 条 `error`。
+6. **分级本地自测门禁（严禁未测裸推）**：修 BUG 须先在本地跑最小必要验证（受影响 Go 包 `vet` + `test`、前端 `npx tsc --noEmit`），全绿后再推送至 GitHub 跑全量 CI；新功能、重构或迭代须先在本地跑完前端 `tsc + build` 与后端全量 `go vet + go test -count=1 ./... + go build` 全绿后再推送（仅当本机游戏本体运行或 CPU > 50% 时改由远端验证环境先验绿再推送）。
 
 ## 四、常用命令与文档索引
 ```bash

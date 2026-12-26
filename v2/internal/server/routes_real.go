@@ -1223,7 +1223,7 @@ func (s *Server) loadStrmMappings(acctID string) []strm.StrmMapping {
 		list = append(list, m)
 	}
 	// 自动补全缺失的网盘显示标签
-	drvs := s.deps.Store.ListDrivesByAccount(acctID)
+	drvs := s.listAccountDrives(context.Background(), acctID)
 	labelByID := make(map[string]string, len(drvs)*2)
 	for _, d := range drvs {
 		lbl := strings.TrimSpace(d.Label)
