@@ -44,8 +44,10 @@ jobs:
       - name: 检查 Cloudflare Worker 类型
         run: |
           mkdir -p /tmp/worker-tsc
-          npm --prefix /tmp/worker-tsc install --no-save typescript @types/node
-          /tmp/worker-tsc/node_modules/.bin/tsc -p workers/tmdb-proxy/tsconfig.json --typeRoots /tmp/worker-tsc/node_modules/@types --noEmit
+          npm --prefix /tmp/worker-tsc install --no-save typescript @types/node vitest
+          ln -s /tmp/worker-tsc/node_modules workers/tmdb-proxy/node_modules
+          /tmp/worker-tsc/node_modules/.bin/tsc -p workers/tmdb-proxy/tsconfig.json --noEmit
+          rm -f workers/tmdb-proxy/node_modules
       - name: Go 静态检查与竞态全测（含 PG 59 表一键迁移）
         working-directory: v2
         env:
