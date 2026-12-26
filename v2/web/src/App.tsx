@@ -174,13 +174,20 @@ export function App() {
       break;
   }
 
+  const topTitle =
+    route.name === "home"
+      ? route.query.get("tab") === "library"
+        ? "媒体库"
+        : "搜索与发现"
+      : ROUTE_TITLES[route.name] || "巡影 v2";
+
   return (
     <ErrorBoundary>
       <AppShell
         route={route}
         navItems={navItems}
         unreadCount={unreadCount}
-        title={ROUTE_TITLES[route.name] || "巡影 v2"}
+        title={topTitle}
         onOpenCommand={() => setCmdOpen(true)}
       >
         {view}

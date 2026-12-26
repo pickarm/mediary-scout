@@ -18,9 +18,6 @@ export function LoginView({ onAuthed }: LoginViewProps) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [migUser, setMigUser] = useState("");
-  const [migPass, setMigPass] = useState("");
-  const [migNewPass, setMigNewPass] = useState("");
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -52,7 +49,7 @@ export function LoginView({ onAuthed }: LoginViewProps) {
     setBusy(true);
     const res = await apiFetch<MigrateReport>("/api/migrate/v1/preview", {
       method: "POST",
-      json: { username: migUser.trim(), password: migPass },
+      json: {},
       skipAuthRedirect: true,
     });
     setBusy(false);
@@ -67,15 +64,10 @@ export function LoginView({ onAuthed }: LoginViewProps) {
   const handleExecuteMigrate = async () => {
     setError(null);
     setNotice(null);
-    if (!migStatus?.hasOwnerPassword && migNewPass.length > 0 && migNewPass.length < 8) {
-      setError("新站主密码长度至少需要 8 位");
-      return;
-    }
     setBusy(true);
     const res = await apiFetch<MigrateResult & { authed?: boolean }>("/api/migrate/v1/execute", {
       method: "POST",
       json: {
-        newPassword: migNewPass,
         confirmWithoutPassword: true,
       },
       skipAuthRedirect: true,

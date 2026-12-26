@@ -18,9 +18,8 @@ const TRENDING_TABS: Array<{ kind: TrendingKind; label: string }> = [
 ];
 
 export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
-  const [tab, setTab] = useState<"discover" | "library">(
-    mode === "workspace" || mode === "demo" || initialTab === "library" ? "library" : "discover",
-  );
+  const tab: "discover" | "library" =
+    mode === "workspace" || mode === "demo" || initialTab === "library" ? "library" : "discover";
 
   // 搜索发现与热门榜单状态
   const [searchText, setSearchText] = useState("");
@@ -41,16 +40,6 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
   const [wall, setWall] = useState<WallResult | null>(null);
   const [wallLoading, setWallLoading] = useState(false);
   const [wallErr, setWallErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (mode === "workspace" || mode === "demo") {
-      setTab("library");
-    } else if (initialTab === "library") {
-      setTab("library");
-    } else if (initialTab !== undefined) {
-      setTab("discover");
-    }
-  }, [mode, initialTab]);
 
   const loadTrending = useCallback(async () => {
     setTrendingLoading(true);
@@ -145,23 +134,18 @@ export function MediaGrid({ mode, storageId, initialTab }: MediaGridProps) {
 
   return (
     <div class="col" style={{ gap: "18px" }}>
-      <div class="panel-head" style={{ marginBottom: 0 }}>
-        <div class="row">
-          <div class="tabs">
-            <button type="button" class={`tab ${tab === "discover" ? "active" : ""}`} onClick={() => setTab("discover")}>
-              搜索与发现
-            </button>
-            <button type="button" class={`tab ${tab === "library" ? "active" : ""}`} onClick={() => setTab("library")}>
-              媒体库海报墙
-            </button>
+      {(tab === "library" || storageId || mode === "demo") && (
+        <div class="panel-head" style={{ marginBottom: 0 }}>
+          <div class="row">
+            <h1 class="h1">{mode === "demo" ? "演示海报墙" : "媒体库海报墙"}</h1>
+            {storageId && <span class="tag tag-cyan">网盘工作区：{storageId}</span>}
+            {mode === "demo" && <span class="tag tag-accent">演示模式</span>}
           </div>
-          {storageId && <span class="tag tag-cyan">网盘工作区：{storageId}</span>}
-          {mode === "demo" && <span class="tag tag-accent">演示海报墙</span>}
+          {wall && (
+            <span class="muted" style={{ fontSize: "12.5px" }}>共 {wall.total} 部作品</span>
+          )}
         </div>
-        {tab === "library" && wall && (
-          <span class="muted" style={{ fontSize: "12.5px" }}>共 {wall.total} 部作品</span>
-        )}
-      </div>
+      )}
 
       {tab === "discover" ? (
         <>
