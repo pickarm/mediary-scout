@@ -89,6 +89,7 @@ func (s *Server) routes() {
 	r.Post("/api/migrate/v1/execute", s.handleMigrateExecute)
 	r.Post("/api/migrate/v1/skip", s.handleMigrateSkip)
 	s.registerStage2Routes(r)
+	s.registerFullCompatRoutes(r, nil)
 
 	// 需登录态保护的 API 组（全环境 Fail-Closed）
 	r.Group(func(pr chi.Router) {
@@ -105,6 +106,7 @@ func (s *Server) routes() {
 		pr.Post("/api/notifications/read-all", s.handleNotificationsReadAll)
 		s.registerStage2AuthedRoutes(pr)
 		s.registerDriveQRRoutes(pr)
+		s.registerFullCompatAuthedRoutes(pr)
 	})
 
 	// 动态注册全部 ActionRegistry 端点

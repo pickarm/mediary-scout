@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pickarm/mediary-scout/v2/internal/assistant"
 	"github.com/pickarm/mediary-scout/v2/internal/auth"
 	"github.com/pickarm/mediary-scout/v2/internal/config"
 	"github.com/pickarm/mediary-scout/v2/internal/db"
@@ -152,6 +153,17 @@ func runServe() error {
 
 	hub := registry.NewHub()
 	registerCoreMeta(hub)
+	server.RegisterAllPlugins(hub)
+	llmClient := assistant.NewLLMClient(assistant.LLMConfig{
+		BaseURL:       cfg.AgentModelBaseURL,
+		ModelID:       cfg.AgentModelID,
+		APIKey:        cfg.AgentModelAPIKey,
+		RehearsalMode: cfg.RehearsalMode,
+		HTTPClient:    &http.Client{Transport: cfg.ConfigureHTTPTransport(), Timeout: 60 * time.Second},
+	})
+	if _, aerr := assistant.NewService(hub, store, llmClient, assistant.ServiceHooks{}); aerr != nil {
+		logHub.Record(syslog.Entry{Level: "warn", Category: "system", Source: "server", Action: "AI 助手初始化告警", Message: aerr.Error()})
+	}
 
 	sched := scheduler.New(scheduler.Options{
 		RehearsalMode: cfg.RehearsalMode,
