@@ -663,6 +663,9 @@ describe("波次 3 自动签到配置与夸克参数脱敏读写校验", () => {
         hdhive: true,
         juying: false,
         quark: true,
+        hdhaven: false,
+        dian115: false,
+        woniu: false,
         pan115: false,
       },
       juyingLuckyEnabled: false,
@@ -738,7 +741,15 @@ describe("波次 3 自动签到配置与夸克参数脱敏读写校验", () => {
       enabled: true,
       windowStartHour: 9,
       windowEndHour: 12,
-      channels: { hdhive: true, juying: false, quark: true, pan115: false },
+      channels: {
+        hdhive: true,
+        juying: false,
+        quark: true,
+        hdhaven: false,
+        dian115: false,
+        woniu: false,
+        pan115: false,
+      },
     });
     expect(view.checkin.quarkParams).toEqual({
       configured: true,
